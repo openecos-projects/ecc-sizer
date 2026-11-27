@@ -68,14 +68,31 @@ bool enabled() noexcept {
 }
 
 namespace {
+long long replayOffset() noexcept {
+    const char* text = std::getenv("ECC_REPLAY_OFFSET_NS");
+    if(!text || !*text)
+        return 0LL;
+    try {
+        std::size_t end = 0;
+        const auto offset = std::stoll(text, &end);
+        if(text[end] == '\0')
+            return offset;
+    } catch(const std::exception&) {
+        // Malformed and out-of-range offsets both use the default clock.
+    }
+    try {
+        std::cerr << "Warning: invalid ECC_REPLAY_OFFSET_NS, using 0\n";
+    } catch(...) {
+        // A failed warning must not prevent writer initialization.
+    }
+    return 0LL;
+}
+
 struct WriterState {
     std::mutex mutex;
     std::chrono::steady_clock::time_point started =
         std::chrono::steady_clock::now();
-    long long offset = [] {
-        const auto* text = std::getenv("ECC_REPLAY_OFFSET_NS");
-        return text ? std::stoll(text) : 0LL;
-    }();
+    long long offset = replayOffset();
     unsigned long sequence = 0;
 };
 WriterState& writerState() {
@@ -85,11 +102,28 @@ WriterState& writerState() {
 template < typename Content >
 void write(const char* phase, const char* domain, const char* scope,
            Content&& content) noexcept {
-    if(!enabled())
-        return;
+    const char* dir_env = nullptr;
+    std::filesystem::path temp;
+    std::unique_lock< std::mutex > lock;
+    const auto reportFailure = [&](const char* message) noexcept {
+        try {
+            if(!temp.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(temp, ec);
+            }
+            std::cerr << "Replay capture failed: " << message << '\n';
+            if(lock.owns_lock() && dir_env && *dir_env)
+                std::ofstream(std::filesystem::path(dir_env) / "error.json")
+                    << "{\"error\":\"sizer capture failed\"}";
+        } catch(...) {
+        }
+    };
     try {
+        dir_env = std::getenv("ECC_REPLAY_CAPTURE_DIR");
+        if(!dir_env || !*dir_env)
+            return;
         auto& state = writerState();
-        std::lock_guard< std::mutex > lock(state.mutex);
+        lock = std::unique_lock< std::mutex >(state.mutex);
         const auto started = state.started;
         const auto offset = state.offset;
         auto& sequence = state.sequence;
@@ -97,16 +131,14 @@ void write(const char* phase, const char* domain, const char* scope,
             offset + std::chrono::duration_cast< std::chrono::nanoseconds >(
                          std::chrono::steady_clock::now() - started)
                          .count();
-        const auto directory =
-            std::filesystem::path(std::getenv("ECC_REPLAY_CAPTURE_DIR"));
+        const auto directory = std::filesystem::path(dir_env);
         const auto target =
             directory / ("sizer-" + std::to_string(offset) + "-" +
                          std::to_string(sequence) + ".json");
-        auto temp = target;
-        temp += ".tmp";
+        temp = target.string() + ".tmp";
         std::ofstream stream(temp);
         stream.exceptions(std::ios::badbit | std::ios::failbit);
-        stream << "{\"sequence\":" << sequence++
+        stream << "{\"sequence\":" << sequence
                << ",\"elapsed_ns\":" << elapsed;
         stream << ",\"phase\":";
         quote(stream, phase);
@@ -118,17 +150,13 @@ void write(const char* phase, const char* domain, const char* scope,
         stream << '}';
         stream.close();
         std::filesystem::rename(temp, target);
+        ++sequence;
     }
     catch(const std::exception& error) {
-        std::cerr << "Replay capture failed: " << error.what() << '\n';
-        try {
-            std::ofstream(
-                std::filesystem::path(std::getenv("ECC_REPLAY_CAPTURE_DIR")) /
-                "error.json")
-                << "{\"error\":\"sizer capture failed\"}";
-        }
-        catch(...) {
-        }
+        reportFailure(error.what());
+    }
+    catch(...) {
+        reportFailure("unknown error");
     }
 }
 }  // namespace

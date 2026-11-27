@@ -12,6 +12,10 @@ with tempfile.TemporaryDirectory() as temporary:
     env.pop("ECC_REPLAY_CAPTURE_DIR", None)
     subprocess.run([sys.argv[1]], env=env, cwd=root, check=True)
     assert not list(root.iterdir())
+    env["ECC_REPLAY_CAPTURE_DIR"] = ""
+    subprocess.run([sys.argv[1]], env=env, cwd=root, check=True)
+    assert not list(root.iterdir())
+
     env.update(ECC_REPLAY_CAPTURE_DIR=str(root), ECC_REPLAY_OFFSET_NS="123456")
     subprocess.run([sys.argv[1]], env=env, cwd=root, check=True)
     frames = sorted((json.loads(p.read_text()) for p in root.glob("*.json")), key=lambda f: f["sequence"])
@@ -38,3 +42,25 @@ with tempfile.TemporaryDirectory() as temporary:
     assert all(f["metrics"]["decisions"][0]["instance"].startswith('u"\\\n') for f in decisions)
     env["ECC_REPLAY_CAPTURE_DIR"] = str(root / "missing")
     subprocess.run([sys.argv[1]], env=env, cwd=root, check=True)
+    assert not list(root.rglob("*.tmp"))
+
+    for index, offset in enumerate(("", "not_a_number", "12ns", "9" * 30)):
+        directory = root / f"offset-{index}"
+        directory.mkdir()
+        env.update(ECC_REPLAY_CAPTURE_DIR=str(directory), ECC_REPLAY_OFFSET_NS=offset)
+        result = subprocess.run([sys.argv[1]], env=env, cwd=root, check=True, stderr=subprocess.PIPE)
+        if offset:
+            assert b"invalid ECC_REPLAY_OFFSET_NS" in result.stderr
+        expected = [directory / f"sizer-0-{seq}.json" for seq in range(6)]
+        assert sorted(directory.iterdir()) == expected
+        for seq, path in enumerate(expected):
+            assert json.loads(path.read_text())["sequence"] == seq
+
+    # Block the second rename. Every later writer must retry sequence 1.
+    directory = root / "rename-failure"
+    directory.mkdir()
+    (directory / "sizer-0-1.json").mkdir()
+    env.update(ECC_REPLAY_CAPTURE_DIR=str(directory), ECC_REPLAY_OFFSET_NS="0")
+    subprocess.run([sys.argv[1]], env=env, cwd=root, check=True)
+    assert {p.name for p in directory.iterdir()} == {"sizer-0-0.json", "sizer-0-1.json", "error.json"}
+    assert json.loads((directory / "error.json").read_text())["error"] == "sizer capture failed"
