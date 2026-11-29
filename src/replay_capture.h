@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -8,6 +9,7 @@ class dbBlock;
 namespace ecc::replay {
 bool enabled() noexcept;
 void initialize() noexcept;
+void flushDecisionSummary() noexcept;
 }  // namespace ecc::replay
 
 namespace ecc::replay {
@@ -34,9 +36,7 @@ class Decisions {
     ~Decisions();
     Decisions(const Decisions&) = delete;
     Decisions& operator=(const Decisions&) = delete;
-    bool active() const noexcept {
-        return active_;
-    }
+    bool wantsDetails() noexcept;
     void record(const std::string& name, const std::string& before,
                 const std::string& proposed, bool accepted) noexcept;
 
@@ -47,6 +47,8 @@ class Decisions {
     };
     void flush() noexcept;
     bool active_;
+    bool capped_ = false;
+    std::uint64_t total_ = 0, accepted_ = 0, suppressed_ = 0;
     const char* algorithm_;
     unsigned worker_;
     std::vector< Row > rows_;

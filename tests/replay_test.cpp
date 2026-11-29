@@ -2,7 +2,7 @@
 #include "odb/db.h"
 #include <thread>
 
-int main()
+int main(int argc, char**)
 {
   auto* db = odb::dbDatabase::create();
   auto* tech = odb::dbTech::create(db, "tech");
@@ -19,6 +19,7 @@ int main()
   auto* block = odb::dbBlock::create(chip, "test");
   odb::dbInst::create(block, master, "untouched");
   auto* moved = odb::dbInst::create(block, master, "moved");
+  auto* rewired = odb::dbInst::create(block, master, "rewired");
   auto* removed = odb::dbInst::create(block, master, "removed");
   auto* reverted = odb::dbInst::create(block, master, "reverted");
   auto* renamed = odb::dbInst::create(block, master, "old_name");
@@ -34,6 +35,7 @@ int main()
     odb::dbDatabase::undoEco(block);
     session.capture("rolled_back");
 
+    rewired->findITerm("A")->connect(other_net);
     moved->setLocation(300, 400);
     moved->findITerm("A")->connect(other_net);
     odb::dbInst::destroy(removed);
@@ -41,6 +43,10 @@ int main()
     session.capture("changed");
     moved->setLocation(0, 0);
     session.capture("next_stage");
+    moved->setLocation(10, 20);
+    moved->setLocation(0, 0);
+    moved->findITerm("A")->connect(original_net);
+    moved->findITerm("A")->connect(other_net);
     session.capture("unchanged");
   }
   const auto worker = [](unsigned id) {
@@ -52,5 +58,18 @@ int main()
   std::thread first(worker, 0), second(worker, 1);
   first.join();
   second.join();
+  if (argc > 1) {
+    const auto stress = [](unsigned worker) {
+      for (const char* algorithm : {"Attack", "FinalPowerOpt", "IncrTNS", "IncrSlack"}) {
+        ecc::replay::Decisions decisions(algorithm, worker);
+        for (unsigned i = 0; i < 1000; ++i)
+          decisions.record("u", "small", "large", i % 2 == 0);
+      }
+    };
+    std::thread a(stress, 0), b(stress, 1);
+    a.join();
+    b.join();
+  }
+  ecc::replay::flushDecisionSummary();
   odb::dbDatabase::destroy(db);
 }

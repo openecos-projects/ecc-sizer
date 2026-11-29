@@ -2,7 +2,10 @@
 #include "odb/db.h"
 #include "odb/dbBlockCallBackObj.h"
 #include <algorithm>
+#include <atomic>
+#include <charconv>
 #include <chrono>
+#include <unordered_map>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -11,10 +14,11 @@
 #include <mutex>
 #include <map>
 #include <optional>
-#include <sstream>
 
 namespace ecc::replay {
 namespace {
+std::atomic<bool> disabled{false};
+
 void quote(std::ostream& stream, const std::string& text) {
     stream << '"';
     for(unsigned char c : text) {
@@ -28,8 +32,51 @@ void quote(std::ostream& stream, const std::string& text) {
     }
     stream << '"';
 }
-std::string instance(odb::dbInst* inst, const std::string& name) {
-    std::ostringstream stream;
+// Pin coordinates follow the master, orientation and bounding box. Only
+// edits that can change connectivity need a baseline for the terminal nets.
+using TerminalNets = std::vector<std::string>;
+
+const char* netName(odb::dbITerm* term) {
+    auto* net = term->getNet();
+    return net ? net->getConstName() : "";
+}
+
+TerminalNets terminalNets(odb::dbInst* inst) {
+    TerminalNets nets;
+    for(auto* term : inst->getITerms()) {
+        nets.emplace_back(netName(term));
+    }
+    return nets;
+}
+
+struct InstanceState {
+    explicit InstanceState(odb::dbInst* inst)
+        : master_name(inst->getMaster()->getName()), orient(inst->getOrient()),
+          status(inst->getPlacementStatus()), bbox(inst->getBBox()->getBox()) {}
+
+    bool matches(odb::dbInst* inst) const {
+        if(master_name != inst->getMaster()->getConstName() ||
+           orient != inst->getOrient() || status != inst->getPlacementStatus() ||
+           bbox != inst->getBBox()->getBox())
+            return false;
+        if(!original_nets)
+            return true;
+        auto terms = inst->getITerms();
+        return std::equal(original_nets->begin(), original_nets->end(),
+                          terms.begin(), terms.end(),
+                          [](const std::string& name, odb::dbITerm* term) {
+                              return name == netName(term);
+                          });
+    }
+
+    std::string master_name;
+    odb::dbOrientType orient;
+    odb::dbPlacementStatus status;
+    odb::Rect bbox;
+    std::unique_ptr<TerminalNets> original_nets;
+};
+
+void writeInstance(std::ostream& stream, odb::dbInst* inst, const std::string& name) {
     const auto bbox = inst->getBBox()->getBox();
     stream << "{\"kind\":";
     quote(stream, inst->getMaster()->isBlock() ? "macro" : "instance");
@@ -43,6 +90,8 @@ std::string instance(odb::dbInst* inst, const std::string& name) {
     stream << ",\"fixed\":" << (inst->isFixed() ? "true" : "false");
     stream << ",\"bbox\":[" << bbox.xMin() << ',' << bbox.yMin() << ','
            << bbox.xMax() << ',' << bbox.yMax() << ']';
+    // ECC's patch scope replaces the object. It derives a translate delta
+    // only when the incoming absolute pin positions match the movement.
     stream << ",\"pins\":{";
     bool first = true;
     for(auto* term : inst->getITerms()) {
@@ -54,17 +103,16 @@ std::string instance(odb::dbInst* inst, const std::string& name) {
         first = false;
         quote(stream, term->getMTerm()->getName());
         stream << ":{\"net\":";
-        quote(stream, term->getNet() ? term->getNet()->getName() : "");
+        quote(stream, netName(term));
         stream << ",\"position\":[" << x << ',' << y << "]}";
     }
     stream << "}}";
-    return stream.str();
 }
 }  // namespace
 
 bool enabled() noexcept {
     const auto* directory = std::getenv("ECC_REPLAY_CAPTURE_DIR");
-    return directory && *directory;
+    return directory && *directory && !disabled.load(std::memory_order_relaxed);
 }
 
 namespace {
@@ -107,6 +155,8 @@ void write(const char* phase, const char* domain, const char* scope,
     std::unique_lock< std::mutex > lock;
     const auto reportFailure = [&](const char* message) noexcept {
         try {
+            if(disabled.exchange(true))
+                return;
             if(!temp.empty()) {
                 std::error_code ec;
                 std::filesystem::remove(temp, ec);
@@ -124,6 +174,8 @@ void write(const char* phase, const char* domain, const char* scope,
             return;
         auto& state = writerState();
         lock = std::unique_lock< std::mutex >(state.mutex);
+        if(disabled.load())
+            return;
         const auto started = state.started;
         const auto offset = state.offset;
         auto& sequence = state.sequence;
@@ -159,6 +211,39 @@ void write(const char* phase, const char* domain, const char* scope,
         reportFailure("unknown error");
     }
 }
+
+constexpr unsigned kMaxDecisionBatches = 16;
+constexpr unsigned kMaxBatchesPerAlgorithm = 4;
+
+unsigned decisionLimit() {
+    const char* text = std::getenv("ECC_REPLAY_MAX_DECISION_BATCHES");
+    if(!text)
+        return kMaxDecisionBatches;
+    const auto end = text + std::char_traits<char>::length(text);
+    unsigned value = 0;
+    const auto result = std::from_chars(text, end, value);
+    return result.ec == std::errc{} && result.ptr == end
+               ? std::min(value, kMaxDecisionBatches) : kMaxDecisionBatches;
+}
+
+struct DecisionBudget {
+    std::mutex mutex;
+    unsigned remaining = decisionLimit();
+    std::map<std::string, unsigned, std::less<>> batches;
+    std::uint64_t total = 0, accepted = 0, suppressed = 0;
+
+    bool available(const char* algorithm) const {
+        if(!remaining)
+            return false;
+        auto it = batches.find(algorithm);
+        return it == batches.end() || it->second < kMaxBatchesPerAlgorithm;
+    }
+};
+
+DecisionBudget& decisionBudget() {
+    static DecisionBudget budget;
+    return budget;
+}
 }  // namespace
 
 void initialize() noexcept {
@@ -177,12 +262,61 @@ Decisions::Decisions(const char* algorithm, unsigned worker) noexcept
 }
 Decisions::~Decisions() {
     flush();
+    if(total_) {
+        auto& budget = decisionBudget();
+        std::lock_guard lock(budget.mutex);
+        budget.total += total_;
+        budget.accepted += accepted_;
+        budget.suppressed += suppressed_;
+    }
+}
+
+void flushDecisionSummary() noexcept {
+    if(!enabled())
+        return;
+    auto& budget = decisionBudget();
+    std::lock_guard lock(budget.mutex);
+    if(!budget.suppressed)
+        return;
+    write("cell_candidate_summary", "candidate", "patch", [&](std::ostream& stream) {
+        stream << ",\"objects\":{},\"metrics\":{\"total_trials\":" << budget.total
+               << ",\"accepted_trials\":" << budget.accepted
+               << ",\"reverted_trials\":" << budget.total - budget.accepted
+               << ",\"suppressed_trials\":" << budget.suppressed << '}';
+    });
+    budget.suppressed = 0;
+}
+
+bool Decisions::wantsDetails() noexcept {
+    if(!active_ || capped_ || disabled.load(std::memory_order_relaxed))
+        return false;
+    if(rows_.empty()) {
+        auto& budget = decisionBudget();
+        std::lock_guard lock(budget.mutex);
+        capped_ = !budget.available(algorithm_);
+    }
+    return !capped_;
 }
 void Decisions::record(const std::string& name, const std::string& before,
                        const std::string& proposed, bool accepted) noexcept {
-    if(!active_ || before == proposed)
+    if(!active_ || disabled.load(std::memory_order_relaxed) || before == proposed)
         return;
+    ++total_;
+    accepted_ += accepted;
     try {
+        if(!capped_ && rows_.empty()) {
+            auto& budget = decisionBudget();
+            std::lock_guard lock(budget.mutex);
+            capped_ = !budget.available(algorithm_);
+            if(!capped_) {
+                ++budget.batches[algorithm_];
+                --budget.remaining;
+            }
+        }
+        if(capped_) {
+            ++suppressed_;
+            return;
+        }
         rows_.push_back({name, before, proposed, accepted});
         if(rows_.size() >= 128)
             flush();
@@ -232,28 +366,30 @@ class Session::Changes : public odb::dbBlockCallBackObj {
         decltype(before_) before;
         before.swap(before_);
         try {
-            std::vector<std::pair<std::string, std::string>> objects;
+            std::vector<std::pair<std::string, odb::dbInst*>> objects;
             std::vector<std::string> removed;
             for(const auto& [name, original] : before) {
                 if(auto* inst = block_->findInst(name.c_str())) {
-                    auto current = instance(inst, name);
-                    if(!original || current != *original)
-                        objects.emplace_back(name, std::move(current));
+                    if(!original || !original->matches(inst))
+                        objects.emplace_back(name, inst);
                 } else if(original) {
                     removed.push_back(name);
                 }
             }
             if(objects.empty() && removed.empty())
                 return;
+            std::sort(objects.begin(), objects.end());
+            std::sort(removed.begin(), removed.end());
             write(phase, "native_committed", "patch", [&](std::ostream& stream) {
                 stream << ",\"objects\":{";
                 bool first = true;
-                for(const auto& [name, value] : objects) {
+                for(const auto& [name, inst] : objects) {
                     if(!first)
                         stream << ',';
                     first = false;
                     quote(stream, "inst:" + name);
-                    stream << ':' << value;
+                    stream << ':';
+                    writeInstance(stream, inst, name);
                 }
                 stream << "},\"remove\":[";
                 first = true;
@@ -273,35 +409,41 @@ class Session::Changes : public odb::dbBlockCallBackObj {
    private:
     // Record the first state only. A missing instance can be created and then
     // removed again by the same repair call without leaving a visible change.
-    void remember(const char* name, odb::dbInst* inst) noexcept {
+    void remember(const char* name, odb::dbInst* inst, bool pins_dirty) noexcept {
+        if(disabled.load(std::memory_order_relaxed))
+            return;
         try {
-            if(before_.find(name) == before_.end())
-                before_.emplace(name, inst ? std::optional{instance(inst, name)}
-                                           : std::nullopt);
+            auto [it, inserted] = before_.try_emplace(name);
+            auto& original = it->second;
+            if(inserted && inst)
+                original.emplace(inst);
+            if(original && inst && pins_dirty && !original->original_nets)
+                original->original_nets =
+                    std::make_unique<TerminalNets>(terminalNets(inst));
         } catch(const std::exception& error) {
             std::cerr << "Replay change tracking failed: " << error.what() << '\n';
         }
     }
 
-    void remember(odb::dbInst* inst) noexcept {
-        remember(inst->getConstName(), inst);
+    void remember(odb::dbInst* inst, bool pins_dirty = false) noexcept {
+        remember(inst->getConstName(), inst, pins_dirty);
     }
 
-    void inDbInstCreate(odb::dbInst* inst) override { remember(inst->getConstName(), nullptr); }
-    void inDbInstDestroy(odb::dbInst* inst) override { remember(inst); }
+    void inDbInstCreate(odb::dbInst* inst) override { remember(inst->getConstName(), nullptr, true); }
+    void inDbInstDestroy(odb::dbInst* inst) override { remember(inst, true); }
     void inDbInstPlacementStatusBefore(odb::dbInst* inst, const odb::dbPlacementStatus&) override { remember(inst); }
-    void inDbInstSwapMasterBefore(odb::dbInst* inst, odb::dbMaster*) override { remember(inst); }
+    void inDbInstSwapMasterBefore(odb::dbInst* inst, odb::dbMaster*) override { remember(inst, true); }
     void inDbPreMoveInst(odb::dbInst* inst) override { remember(inst); }
     void inDbPostInstRename(odb::dbInst* inst, const char* old_name) override {
-        remember(old_name, inst);
-        remember(inst->getConstName(), nullptr);
+        remember(old_name, inst, true);
+        remember(inst->getConstName(), nullptr, true);
     }
-    void inDbITermPreConnect(odb::dbITerm* term, odb::dbNet*) override { remember(term->getInst()); }
-    void inDbITermPreDisconnect(odb::dbITerm* term) override { remember(term->getInst()); }
-    void inDbITermDestroy(odb::dbITerm* term) override { remember(term->getInst()); }
+    void inDbITermPreConnect(odb::dbITerm* term, odb::dbNet*) override { remember(term->getInst(), true); }
+    void inDbITermPreDisconnect(odb::dbITerm* term) override { remember(term->getInst(), true); }
+    void inDbITermDestroy(odb::dbITerm* term) override { remember(term->getInst(), true); }
 
     odb::dbBlock* block_;
-    std::map<std::string, std::optional<std::string>, std::less<>> before_;
+    std::unordered_map<std::string, std::optional<InstanceState>> before_;
 };
 
 Session::Session(odb::dbBlock* block) noexcept {

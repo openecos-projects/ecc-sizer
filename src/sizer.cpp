@@ -3663,7 +3663,7 @@ unsigned Sizer::Attack(unsigned iter, unsigned STAGE, double RATIO,
             double delta_delay = 0.0;
 
             const auto replay_before =
-                replay_decisions.active() ? cells[cur].type : std::string{};
+                replay_decisions.wantsDetails() ? cells[cur].type : std::string{};
             bool change = false;
             if(it->change == UPSIZE) {
                 if(STAGE == GLOBAL) {
@@ -5799,9 +5799,16 @@ int Sizer::legalizeDreamplace() {
     double max_disp = 0.0;
     for(int i = 0; i < num_movable; ++i) {
         const auto& candidate = candidates[i];
-        insts[i]->setOrient(candidate.orient);
-        insts[i]->setLocation(candidate.x, candidate.y);
-        insts[i]->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+        auto* inst = insts[i];
+        if(inst->getOrient() != candidate.orient)
+            inst->setOrient(candidate.orient);
+        // Orientation can change the lower-left corner of the bounding box.
+        int x, y;
+        inst->getLocation(x, y);
+        if(x != candidate.x || y != candidate.y)
+            inst->setLocation(candidate.x, candidate.y);
+        if(inst->getPlacementStatus() != odb::dbPlacementStatus::PLACED)
+            inst->setPlacementStatus(odb::dbPlacementStatus::PLACED);
         max_disp = std::max(max_disp, fabs(out_x[i] - nodes[i].x) +
                                           fabs(candidate.y - nodes[i].y));
     }
@@ -7726,7 +7733,7 @@ void Sizer::FinalPowerOpt(double slk_th, unsigned thread_id) {
              << "): " << cells[cur].name << " " << cells[cur].type;
 
         const auto replay_before =
-            replay_decisions.active() ? cells[cur].type : std::string{};
+            replay_decisions.wantsDetails() ? cells[cur].type : std::string{};
         bool change = cell_retype(cells[cur], it->step, true);
 
         cout << "( TRY " << cells[cur].type << ")";
@@ -7888,7 +7895,7 @@ unsigned Sizer::IncrTNS(double kick_ratio, double kick_slack) {
 
         double delta_delay = 0.0;
         const auto replay_before =
-            replay_decisions.active() ? cells[cur].type : std::string{};
+            replay_decisions.wantsDetails() ? cells[cur].type : std::string{};
         bool change = false;
 
         if(it->change == UPSIZE) {
@@ -8088,7 +8095,7 @@ unsigned Sizer::IncrSlack(double leak_exponent, double alpha) {
 
         double delta_delay = 0.0;
         const auto replay_before =
-            replay_decisions.active() ? cells[cur].type : std::string{};
+            replay_decisions.wantsDetails() ? cells[cur].type : std::string{};
         bool change = false;
 
         if(it->change == UPSIZE) {
@@ -8260,7 +8267,7 @@ unsigned Sizer::IncrSlackMore(double kick_ratio, double alpha) {
 
         double delta_delay = 0.0;
         const auto replay_before =
-            replay_decisions.active() ? cells[cur].type : std::string{};
+            replay_decisions.wantsDetails() ? cells[cur].type : std::string{};
         bool change = false;
 
         if(it->change == UPSIZE) {
@@ -10992,6 +10999,7 @@ int main(int argc, char **argv) {
     }
 
     _sizer.Parallel_Sizer_Launcher();
+    ecc::replay::flushDecisionSummary();
     // rsz::Resizer *resizer = ord::OpenRoad::openRoad()->getResizer();
     // resizer->repairSetup(0, 5, 10, true, true, true, false);
 
