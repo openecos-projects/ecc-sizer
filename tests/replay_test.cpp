@@ -1,8 +1,8 @@
 #include "replay_capture.h"
 #include "odb/db.h"
-#include <thread>
+#include <string_view>
 
-int main(int argc, char**)
+int main(int argc, char** argv)
 {
   auto* db = odb::dbDatabase::create();
   auto* tech = odb::dbTech::create(db, "tech");
@@ -15,9 +15,15 @@ int main(int argc, char**)
   auto* pin = odb::dbMPin::create(input);
   odb::dbBox::create(pin, layer, 10, 10, 20, 20);
   master->setFrozen();
+  auto* larger = odb::dbMaster::create(lib, "BUF_X2");
+  larger->setWidth(200);
+  larger->setHeight(100);
+  odb::dbMTerm::create(larger, "A", odb::dbIoType::INPUT);
+  larger->setFrozen();
   auto* chip = odb::dbChip::create(db, tech);
   auto* block = odb::dbBlock::create(chip, "test");
   odb::dbInst::create(block, master, "untouched");
+  auto* resized = odb::dbInst::create(block, master, "resized");
   auto* moved = odb::dbInst::create(block, master, "moved");
   auto* rewired = odb::dbInst::create(block, master, "rewired");
   auto* removed = odb::dbInst::create(block, master, "removed");
@@ -35,6 +41,8 @@ int main(int argc, char**)
     odb::dbDatabase::undoEco(block);
     session.capture("rolled_back");
 
+    odb::dbInst::create(block, master, "inserted");
+    resized->swapMaster(larger);
     rewired->findITerm("A")->connect(other_net);
     moved->setLocation(300, 400);
     moved->findITerm("A")->connect(other_net);
@@ -49,27 +57,7 @@ int main(int argc, char**)
     moved->findITerm("A")->connect(other_net);
     session.capture("unchanged");
   }
-  const auto worker = [](unsigned id) {
-    ecc::replay::Decisions decisions("test", id);
-    for (unsigned i = 0; i < 129; ++i)
-      decisions.record(
-          "u\"\\\n" + std::to_string(i), "small", "large", i % 2 == 0);
-  };
-  std::thread first(worker, 0), second(worker, 1);
-  first.join();
-  second.join();
-  if (argc > 1) {
-    const auto stress = [](unsigned worker) {
-      for (const char* algorithm : {"Attack", "FinalPowerOpt", "IncrTNS", "IncrSlack"}) {
-        ecc::replay::Decisions decisions(algorithm, worker);
-        for (unsigned i = 0; i < 1000; ++i)
-          decisions.record("u", "small", "large", i % 2 == 0);
-      }
-    };
-    std::thread a(stress, 0), b(stress, 1);
-    a.join();
-    b.join();
-  }
-  ecc::replay::flushDecisionSummary();
   odb::dbDatabase::destroy(db);
+  if (argc == 2 && std::string_view(argv[1]) == "expect-write-failure")
+    return ecc::replay::enabled() ? 1 : 0;
 }

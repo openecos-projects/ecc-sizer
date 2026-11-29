@@ -3,7 +3,6 @@
 #include "odb/dbBlockCallBackObj.h"
 #include <algorithm>
 #include <atomic>
-#include <charconv>
 #include <chrono>
 #include <unordered_map>
 #include <cstdlib>
@@ -12,8 +11,9 @@
 #include <iomanip>
 #include <iostream>
 #include <mutex>
-#include <map>
 #include <optional>
+#include <string>
+#include <vector>
 
 namespace ecc::replay {
 namespace {
@@ -212,38 +212,6 @@ void write(const char* phase, const char* domain, const char* scope,
     }
 }
 
-constexpr unsigned kMaxDecisionBatches = 16;
-constexpr unsigned kMaxBatchesPerAlgorithm = 4;
-
-unsigned decisionLimit() {
-    const char* text = std::getenv("ECC_REPLAY_MAX_DECISION_BATCHES");
-    if(!text)
-        return kMaxDecisionBatches;
-    const auto end = text + std::char_traits<char>::length(text);
-    unsigned value = 0;
-    const auto result = std::from_chars(text, end, value);
-    return result.ec == std::errc{} && result.ptr == end
-               ? std::min(value, kMaxDecisionBatches) : kMaxDecisionBatches;
-}
-
-struct DecisionBudget {
-    std::mutex mutex;
-    unsigned remaining = decisionLimit();
-    std::map<std::string, unsigned, std::less<>> batches;
-    std::uint64_t total = 0, accepted = 0, suppressed = 0;
-
-    bool available(const char* algorithm) const {
-        if(!remaining)
-            return false;
-        auto it = batches.find(algorithm);
-        return it == batches.end() || it->second < kMaxBatchesPerAlgorithm;
-    }
-};
-
-DecisionBudget& decisionBudget() {
-    static DecisionBudget budget;
-    return budget;
-}
 }  // namespace
 
 void initialize() noexcept {
@@ -255,107 +223,6 @@ void initialize() noexcept {
     catch(const std::exception& error) {
         std::cerr << "Replay clock unavailable: " << error.what() << '\n';
     }
-}
-
-Decisions::Decisions(const char* algorithm, unsigned worker) noexcept
-    : active_(enabled()), algorithm_(algorithm), worker_(worker) {
-}
-Decisions::~Decisions() {
-    flush();
-    if(total_) {
-        auto& budget = decisionBudget();
-        std::lock_guard lock(budget.mutex);
-        budget.total += total_;
-        budget.accepted += accepted_;
-        budget.suppressed += suppressed_;
-    }
-}
-
-void flushDecisionSummary() noexcept {
-    if(!enabled())
-        return;
-    auto& budget = decisionBudget();
-    std::lock_guard lock(budget.mutex);
-    if(!budget.suppressed)
-        return;
-    write("cell_candidate_summary", "candidate", "patch", [&](std::ostream& stream) {
-        stream << ",\"objects\":{},\"metrics\":{\"total_trials\":" << budget.total
-               << ",\"accepted_trials\":" << budget.accepted
-               << ",\"reverted_trials\":" << budget.total - budget.accepted
-               << ",\"suppressed_trials\":" << budget.suppressed << '}';
-    });
-    budget.suppressed = 0;
-}
-
-bool Decisions::wantsDetails() noexcept {
-    if(!active_ || capped_ || disabled.load(std::memory_order_relaxed))
-        return false;
-    if(rows_.empty()) {
-        auto& budget = decisionBudget();
-        std::lock_guard lock(budget.mutex);
-        capped_ = !budget.available(algorithm_);
-    }
-    return !capped_;
-}
-void Decisions::record(const std::string& name, const std::string& before,
-                       const std::string& proposed, bool accepted) noexcept {
-    if(!active_ || disabled.load(std::memory_order_relaxed) || before == proposed)
-        return;
-    ++total_;
-    accepted_ += accepted;
-    try {
-        if(!capped_ && rows_.empty()) {
-            auto& budget = decisionBudget();
-            std::lock_guard lock(budget.mutex);
-            capped_ = !budget.available(algorithm_);
-            if(!capped_) {
-                ++budget.batches[algorithm_];
-                --budget.remaining;
-            }
-        }
-        if(capped_) {
-            ++suppressed_;
-            return;
-        }
-        rows_.push_back({name, before, proposed, accepted});
-        if(rows_.size() >= 128)
-            flush();
-    }
-    catch(const std::exception& error) {
-        std::cerr << "Replay decision unavailable: " << error.what() << '\n';
-    }
-}
-void Decisions::flush() noexcept {
-    if(rows_.empty())
-        return;
-    write("cell_candidate_batch", "candidate", "patch",
-          [this](std::ostream& stream) {
-              const auto accepted =
-                  std::count_if(rows_.begin(), rows_.end(),
-                                [](const Row& row) { return row.accepted; });
-              stream << ",\"objects\":{},\"metrics\":{\"algorithm\":";
-              quote(stream, algorithm_);
-              stream << ",\"worker\":" << worker_
-                     << ",\"accepted\":" << accepted
-                     << ",\"reverted\":" << rows_.size() - accepted
-                     << ",\"decisions\":[";
-              bool first = true;
-              for(const auto& row : rows_) {
-                  if(!first)
-                      stream << ',';
-                  first = false;
-                  stream << "{\"instance\":";
-                  quote(stream, row.name);
-                  stream << ",\"before\":";
-                  quote(stream, row.before);
-                  stream << ",\"proposed\":";
-                  quote(stream, row.proposed);
-                  stream << ",\"accepted\":"
-                         << (row.accepted ? "true" : "false") << '}';
-              }
-              stream << "]}";
-          });
-    rows_.clear();
 }
 
 class Session::Changes : public odb::dbBlockCallBackObj {

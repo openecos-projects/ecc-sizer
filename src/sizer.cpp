@@ -3325,7 +3325,6 @@ inline void Sizer::buildTargets(unsigned iter, unsigned STAGE, double RATIO,
 unsigned Sizer::Attack(unsigned iter, unsigned STAGE, double RATIO,
                        double leak_exponent, double alpha, double break_ratio,
                        unsigned thread_id, double toler, unsigned view) {
-    ecc::replay::Decisions replay_decisions("Attack", thread_id);
     if(alpha == -1) {
         alpha = ALPHA;
     }
@@ -3662,8 +3661,6 @@ unsigned Sizer::Attack(unsigned iter, unsigned STAGE, double RATIO,
 
             double delta_delay = 0.0;
 
-            const auto replay_before =
-                replay_decisions.wantsDetails() ? cells[cur].type : std::string{};
             bool change = false;
             if(it->change == UPSIZE) {
                 if(STAGE == GLOBAL) {
@@ -3772,9 +3769,6 @@ unsigned Sizer::Attack(unsigned iter, unsigned STAGE, double RATIO,
                 }
             }
 
-            if(change)
-                replay_decisions.record(cells[cur].name, replay_before,
-                                        cells[cur].type, !restore);
             if(restore && change) {  // restore
                 if(it->change == UPSIZE) {
                     cell_resize(cells[cur], -it->step);
@@ -7669,7 +7663,6 @@ CellSol Sizer::GetCommonCell(unsigned cell_index) {
 }
 
 void Sizer::FinalPowerOpt(double slk_th, unsigned thread_id) {
-    ecc::replay::Decisions replay_decisions("FinalPowerOpt", thread_id);
     if(CORR_PT)
         CorrelatePT((unsigned)thread_id);
 
@@ -7732,8 +7725,6 @@ void Sizer::FinalPowerOpt(double slk_th, unsigned thread_id) {
         cout << "FINAL PWR OPT TARGET = UPTYPE (" << it->step
              << "): " << cells[cur].name << " " << cells[cur].type;
 
-        const auto replay_before =
-            replay_decisions.wantsDetails() ? cells[cur].type : std::string{};
         bool change = cell_retype(cells[cur], it->step, true);
 
         cout << "( TRY " << cells[cur].type << ")";
@@ -7746,9 +7737,6 @@ void Sizer::FinalPowerOpt(double slk_th, unsigned thread_id) {
             }
         }
 
-        if(change)
-            replay_decisions.record(cells[cur].name, replay_before,
-                                    cells[cur].type, !restore);
         if(restore && change) {  // restore
 
             cell_retype(cells[cur], -it->step, true);
@@ -7765,7 +7753,6 @@ void Sizer::FinalPowerOpt(double slk_th, unsigned thread_id) {
 }
 
 unsigned Sizer::IncrTNS(double kick_ratio, double kick_slack) {
-    ecc::replay::Decisions replay_decisions("IncrTNS", 0);
     cout << endl << "Increase total slack ... " << endl;
     for(unsigned view = 0; view < numViews; ++view) {
         CountPathsLesserThanSlack(view, kick_slack);
@@ -7894,8 +7881,6 @@ unsigned Sizer::IncrTNS(double kick_ratio, double kick_slack) {
         }
 
         double delta_delay = 0.0;
-        const auto replay_before =
-            replay_decisions.wantsDetails() ? cells[cur].type : std::string{};
         bool change = false;
 
         if(it->change == UPSIZE) {
@@ -7936,9 +7921,6 @@ unsigned Sizer::IncrTNS(double kick_ratio, double kick_slack) {
             }
         }
 
-        if(change)
-            replay_decisions.record(cells[cur].name, replay_before,
-                                    cells[cur].type, !restore);
         if(restore && change) {  // restore
             if(it->change == UPSIZE) {
                 cell_resize(cells[cur], -it->step);
@@ -7963,7 +7945,6 @@ unsigned Sizer::IncrTNS(double kick_ratio, double kick_slack) {
 }
 
 unsigned Sizer::IncrSlack(double leak_exponent, double alpha) {
-    ecc::replay::Decisions replay_decisions("IncrSlack", 0);
     cout << endl << "Increase slack .." << leak_exponent << endl;
     if(alpha == -1) {
         alpha = ALPHA;
@@ -8094,8 +8075,6 @@ unsigned Sizer::IncrSlack(double leak_exponent, double alpha) {
         prv_slk = GetCellSlack(cells[cur]);
 
         double delta_delay = 0.0;
-        const auto replay_before =
-            replay_decisions.wantsDetails() ? cells[cur].type : std::string{};
         bool change = false;
 
         if(it->change == UPSIZE) {
@@ -8136,9 +8115,6 @@ unsigned Sizer::IncrSlack(double leak_exponent, double alpha) {
             }
         }
 
-        if(change)
-            replay_decisions.record(cells[cur].name, replay_before,
-                                    cells[cur].type, !restore);
         if(restore && change) {  // restore
             if(it->change == UPSIZE) {
                 cell_resize(cells[cur], -it->step);
@@ -8165,7 +8141,6 @@ unsigned Sizer::IncrSlack(double leak_exponent, double alpha) {
 }
 
 unsigned Sizer::IncrSlackMore(double kick_ratio, double alpha) {
-    ecc::replay::Decisions replay_decisions("IncrSlackMore", 0);
     if(alpha == -1) {
         alpha = ALPHA;
     }
@@ -8266,8 +8241,6 @@ unsigned Sizer::IncrSlackMore(double kick_ratio, double alpha) {
         prv_slk = GetCellSlack(cells[cur]);
 
         double delta_delay = 0.0;
-        const auto replay_before =
-            replay_decisions.wantsDetails() ? cells[cur].type : std::string{};
         bool change = false;
 
         if(it->change == UPSIZE) {
@@ -8306,9 +8279,6 @@ unsigned Sizer::IncrSlackMore(double kick_ratio, double alpha) {
             }
         }
 
-        if(change)
-            replay_decisions.record(cells[cur].name, replay_before,
-                                    cells[cur].type, !restore);
         if(restore && change) {  // restore
             if(it->change == UPSIZE) {
                 cell_resize(cells[cur], -it->step);
@@ -10999,7 +10969,6 @@ int main(int argc, char **argv) {
     }
 
     _sizer.Parallel_Sizer_Launcher();
-    ecc::replay::flushDecisionSummary();
     // rsz::Resizer *resizer = ord::OpenRoad::openRoad()->getResizer();
     // resizer->repairSetup(0, 5, 10, true, true, true, false);
 
