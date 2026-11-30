@@ -1939,8 +1939,8 @@ void Circuit::runGR(int gr_overflow_iterations, bool fast, int slack_max_iter) {
     auto max_disp_y = int(_ord_design->micronToDBU(5) / site->getHeight());
     printf("Legalizing...\n");
     char padding_str[100];
-    sprintf(padding_str, "set_placement_padding -global -left %d -right %d",
-            _sizer->dp_padding, _sizer->dp_padding);
+    sprintf(padding_str, "set_placement_padding -global -left 0 -right %d",
+            _sizer->dp_padding);
     _ord_design->evalTclString(string(padding_str));
     _sizer->legalizePlacement();
     double begin = cpuTime();

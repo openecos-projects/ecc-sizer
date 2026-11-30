@@ -6437,8 +6437,7 @@ void Sizer::FinalReport() {
 
         char padding_str[100];
         sprintf(padding_str,
-                "set_placement_padding -global -left %d -right %d",
-                dp_padding,
+                "set_placement_padding -global -left 0 -right %d",
                 dp_padding);
         _ord_design->evalTclString(string(padding_str));
 
