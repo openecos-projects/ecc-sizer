@@ -67,3 +67,17 @@ with tempfile.TemporaryDirectory() as temporary:
     assert not list(directory.glob("*.tmp"))
     assert {p.name for p in directory.iterdir()} == {"sizer-0-0.json", "sizer-0-1.json", "error.json"}
     assert json.loads((directory / "error.json").read_text())["error"] == "sizer capture failed"
+
+    for hook in ("capture", "remember"):
+        directory = root / f"{hook}-failure"
+        directory.mkdir()
+        env["ECC_REPLAY_CAPTURE_DIR"] = str(directory)
+        result = subprocess.run(
+            [sys.argv[1], f"expect-{hook}-failure"], env=env, cwd=root,
+            check=True, capture_output=True,
+        )
+        assert result.stderr.count(b"Replay capture failed:") == 1
+        assert {p.name for p in directory.iterdir()} == {"sizer-0-0.json", "error.json"}
+        frame = json.loads((directory / "sizer-0-0.json").read_text())
+        assert frame["phase"] == "before_failure"
+        assert json.loads((directory / "error.json").read_text())["error"] == "sizer capture failed"

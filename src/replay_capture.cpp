@@ -116,6 +116,36 @@ bool enabled() noexcept {
 }
 
 namespace {
+void failCapture(const char* message) noexcept {
+    if(disabled.exchange(true))
+        return;
+    std::filesystem::path temp;
+    try {
+        const char* dir = std::getenv("ECC_REPLAY_CAPTURE_DIR");
+        if(dir && *dir) {
+            const auto target = std::filesystem::path(dir) / "error.json";
+            temp = target.string() + ".tmp";
+            std::ofstream stream(temp);
+            stream.exceptions(std::ios::badbit | std::ios::failbit);
+            stream << "{\"error\":\"sizer capture failed\"}";
+            stream.close();
+            std::filesystem::rename(temp, target);
+        }
+    } catch(...) {
+        try {
+            if(!temp.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(temp, ec);
+            }
+        } catch(...) {
+        }
+    }
+    try {
+        std::cerr << "Replay capture failed: " << message << '\n';
+    } catch(...) {
+    }
+}
+
 long long replayOffset() noexcept {
     const char* text = std::getenv("ECC_REPLAY_OFFSET_NS");
     if(!text || !*text)
@@ -154,17 +184,12 @@ void write(const char* phase, const char* domain, const char* scope,
     std::filesystem::path temp;
     std::unique_lock< std::mutex > lock;
     const auto reportFailure = [&](const char* message) noexcept {
+        failCapture(message);
         try {
-            if(disabled.exchange(true))
-                return;
             if(!temp.empty()) {
                 std::error_code ec;
                 std::filesystem::remove(temp, ec);
             }
-            std::cerr << "Replay capture failed: " << message << '\n';
-            if(lock.owns_lock() && dir_env && *dir_env)
-                std::ofstream(std::filesystem::path(dir_env) / "error.json")
-                    << "{\"error\":\"sizer capture failed\"}";
         } catch(...) {
         }
     };
@@ -221,7 +246,10 @@ void initialize() noexcept {
         (void)writerState();
     }
     catch(const std::exception& error) {
-        std::cerr << "Replay clock unavailable: " << error.what() << '\n';
+        failCapture(error.what());
+    }
+    catch(...) {
+        failCapture("unknown replay clock error");
     }
 }
 
@@ -230,9 +258,11 @@ class Session::Changes : public odb::dbBlockCallBackObj {
     explicit Changes(odb::dbBlock* block) : block_(block) { addOwner(block); }
 
     void capture(const char* phase) noexcept {
-        decltype(before_) before;
-        before.swap(before_);
+        if(disabled.load())
+            return;
         try {
+            decltype(before_) before;
+            before.swap(before_);
             std::vector<std::pair<std::string, odb::dbInst*>> objects;
             std::vector<std::string> removed;
             for(const auto& [name, original] : before) {
@@ -269,7 +299,9 @@ class Session::Changes : public odb::dbBlockCallBackObj {
                 stream << ']';
             });
         } catch(const std::exception& error) {
-            std::cerr << "Replay stage capture failed: " << error.what() << '\n';
+            failCapture(error.what());
+        } catch(...) {
+            failCapture("unknown replay stage capture error");
         }
     }
 
@@ -288,7 +320,9 @@ class Session::Changes : public odb::dbBlockCallBackObj {
                 original->original_nets =
                     std::make_unique<TerminalNets>(terminalNets(inst));
         } catch(const std::exception& error) {
-            std::cerr << "Replay change tracking failed: " << error.what() << '\n';
+            failCapture(error.what());
+        } catch(...) {
+            failCapture("unknown replay change tracking error");
         }
     }
 
@@ -319,7 +353,9 @@ Session::Session(odb::dbBlock* block) noexcept {
     try {
         changes_ = std::make_unique<Changes>(block);
     } catch(const std::exception& error) {
-        std::cerr << "Replay observer unavailable: " << error.what() << '\n';
+        failCapture(error.what());
+    } catch(...) {
+        failCapture("unknown replay observer error");
     }
 }
 Session::~Session() = default;

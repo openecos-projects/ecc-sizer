@@ -1,9 +1,49 @@
 #include "replay_capture.h"
 #include "odb/db.h"
+#include "odb/dbBlockCallBackObj.h"
+#include <cstdlib>
+#include <new>
 #include <string_view>
+
+namespace {
+enum class AllocationFailure { none, standard, unknown };
+thread_local AllocationFailure next_failure = AllocationFailure::none;
+
+class FailRemember : public odb::dbBlockCallBackObj
+{
+  void inDbPreMoveInst(odb::dbInst*) override
+  {
+    next_failure = AllocationFailure::unknown;
+  }
+};
+}  // namespace
+
+void* operator new(std::size_t size)
+{
+  const auto failure = next_failure;
+  next_failure = AllocationFailure::none;
+  if (failure == AllocationFailure::unknown)
+    throw 1;
+  if (failure == AllocationFailure::standard)
+    throw std::bad_alloc();
+  if (void* ptr = std::malloc(size ? size : 1))
+    return ptr;
+  throw std::bad_alloc();
+}
+
+void operator delete(void* ptr) noexcept
+{
+  std::free(ptr);
+}
+
+void operator delete(void* ptr, std::size_t) noexcept
+{
+  std::free(ptr);
+}
 
 int main(int argc, char** argv)
 {
+  const std::string_view mode = argc == 2 ? argv[1] : "";
   auto* db = odb::dbDatabase::create();
   auto* tech = odb::dbTech::create(db, "tech");
   auto* layer = odb::dbTechLayer::create(tech, "M1", odb::dbTechLayerType::ROUTING);
@@ -32,6 +72,28 @@ int main(int argc, char** argv)
   auto* original_net = odb::dbNet::create(block, "original");
   auto* other_net = odb::dbNet::create(block, "other");
   reverted->findITerm("A")->connect(original_net);
+  if (mode == "expect-capture-failure" || mode == "expect-remember-failure") {
+    FailRemember fault;
+    if (mode == "expect-remember-failure")
+      fault.addOwner(block);
+    bool disabled;
+    {
+      ecc::replay::Session session(block);
+      // Create a valid patch first, then fail while tracking or capturing.
+      rewired->findITerm("A")->connect(other_net);
+      session.capture("before_failure");
+      moved->setLocation(10, 20);
+      fault.removeOwner();
+      if (mode == "expect-capture-failure")
+        next_failure = AllocationFailure::standard;
+      session.capture("failed_stage");
+      disabled = !ecc::replay::enabled();
+      moved->setLocation(30, 40);
+      session.capture("after_failure");
+    }
+    odb::dbDatabase::destroy(db);
+    return disabled ? 0 : 1;
+  }
   {
     ecc::replay::Session session(block);
     odb::dbDatabase::beginEco(block);
@@ -58,6 +120,6 @@ int main(int argc, char** argv)
     session.capture("unchanged");
   }
   odb::dbDatabase::destroy(db);
-  if (argc == 2 && std::string_view(argv[1]) == "expect-write-failure")
+  if (mode == "expect-write-failure")
     return ecc::replay::enabled() ? 1 : 0;
 }
