@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 ICT, CAS
 // SPDX-License-Identifier: Apache-2.0
 #include "algorithms/van_ginneken.h"
+#include "algorithms/cell_candidates.h"
+#include "algorithms/delay_penalty.h"
 #include "repair/config.h"
 #include "algorithms/vg_cuda.h"
 
@@ -15,12 +17,14 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <unordered_set>
 
 #include "db_sta/dbNetwork.hh"
 #include "db_sta/dbSta.hh"
 #include "odb/db.h"
+#include "sta/Liberty.hh"
 
 namespace ecc {
 namespace vg_detail {
@@ -44,6 +48,7 @@ struct VgCandidate {
 struct VgSolution {
     odb::dbNet* net = nullptr;
     rsz::BufferedNetPtr tree;
+    std::optional<CellReplacement> driver_replacement;
     double score = -std::numeric_limits<double>::infinity();
 };
 
@@ -394,7 +399,36 @@ rsz::BufferedNetPtr tracebackVg(int id, int selected, const VgForest& forest,
         resizer->getEstimateParasitics());
 }
 
-std::vector<VgSolution> collectVgSolutions(std::span<const NetState> states,
+double vgDriverInputCap(odb::dbInst* inst, sta::LibertyCell* cell) {
+    if (!inst || !cell) {
+        return 0.0;
+    }
+    double max_non_clk = 0.0;
+    double max_any = 0.0;
+    for (auto* term : inst->getITerms()) {
+        if (term->getSigType() == odb::dbSigType::POWER ||
+            term->getSigType() == odb::dbSigType::GROUND ||
+            term->getIoType() != odb::dbIoType::INPUT) {
+            continue;
+        }
+        auto* port = cell->findLibertyPort(term->getMTerm()->getConstName());
+        if (!port) {
+            continue;
+        }
+        const double c = static_cast<double>(port->capacitance(sta::MinMax::max()));
+        if (!std::isfinite(c) || c <= 0.0) {
+            continue;
+        }
+        max_any = std::max(max_any, c);
+        if (!port->isClock()) {
+            max_non_clk = std::max(max_non_clk, c);
+        }
+    }
+    return max_non_clk > 0.0 ? max_non_clk : max_any;
+}
+
+std::vector<VgSolution> collectVgSolutions(odb::dbBlock* block,
+                                           std::span<const NetState> states,
                                            rsz::Resizer* resizer, sta::dbSta* sta,
                                            const VgOptions& options,
                                            VgSolutions& report,
@@ -405,28 +439,183 @@ std::vector<VgSolution> collectVgSolutions(std::span<const NetState> states,
     }
     resizer->initBlock();
     const auto* scene = sta->cmdScene();
-    struct Input {
-        odb::dbNet* net;
-        rsz::BufferedNetPtr tree;
-        double resistance;
-        double unchanged_score;
+    auto* network = sta->getDbNetwork();
+
+    std::optional<detail::DesignAnalysis> analysis;
+    std::optional<detail::CellCandidates> cell_candidates;
+    DelayPenaltyTable dap_table;
+    double dbu_per_micron = 1.0;
+    if (block) {
+        const double dbu = double(block->getDbUnitsPerMicron());
+        if (std::isfinite(dbu) && dbu > 0.0) {
+            dbu_per_micron = dbu;
+        }
+    }
+    const double dbu_sq = dbu_per_micron * dbu_per_micron;
+    constexpr double kVgDapAreaWeightPsPerUm2 = 1.0;
+    if (options.common.actions.resize) {
+        analysis.emplace(block, sta, options.common, constraints);
+        cell_candidates.emplace(*analysis, sta, options.common);
+        dap_table = buildDelayPenaltyTable(*analysis, dbu_per_micron);
+    }
+
+    struct VgDriverOption {
+        odb::dbMaster* master = nullptr;
+        detail::CellModel model{};
+        double resistance = 0.0;
+        double intrinsic = 0.0;
+        double max_cap = detail::kInf;
+        double dap_penalty = 0.0;
+        bool is_original = false;
     };
+    struct Input {
+        const NetState* state = nullptr;
+        odb::dbNet* net = nullptr;
+        rsz::BufferedNetPtr tree;
+        double resistance = 0.0;
+        double unchanged_cap = 0.0;
+        double unchanged_slack = 0.0;
+        double unchanged_score = 0.0;
+        std::vector<VgDriverOption> drivers;
+    };
+
+    const auto eval_driver_delay = [&](const Input& input,
+                                       const VgDriverOption& drv,
+                                       double cap) -> double {
+        if (analysis.has_value() && drv.model.cell && drv.model.output) {
+            const float d = analysis->predictedDelay(
+                drv.model, static_cast<float>(cap), input.state->input_slew);
+            if (std::isfinite(d)) {
+                return static_cast<double>(d);
+            }
+        }
+        return drv.intrinsic + drv.resistance * cap;
+    };
+
     std::vector<Input> inputs;
     for (const auto& state : states) {
-        auto* driver_pin = sta->getDbNetwork()->dbToSta(state.driver);
+        auto* driver_pin = network->dbToSta(state.driver);
         auto tree = resizer->makeBufferedNetSteiner(driver_pin, scene);
         if (!tree) {
             continue;
         }
         ++report.nets_collected;
-        auto* port = sta->getDbNetwork()->libertyPort(driver_pin);
-        if (port) {
-            const auto original = unchangedVg(tree, resizer, scene);
-            const double resistance = port->driveResistance();
-            inputs.push_back({state.net, tree, resistance,
-                              original.second - resistance * original.first});
+        auto* port = network->libertyPort(driver_pin);
+        if (!port) {
+            continue;
         }
+        const auto original = unchangedVg(tree, resizer, scene);
+        const double resistance = port->driveResistance();
+        const double intrinsic = static_cast<double>(port->intrinsicDelay(sta));
+        Input input;
+        input.state = &state;
+        input.net = state.net;
+        input.tree = tree;
+        input.resistance = resistance;
+        input.unchanged_cap = original.first;
+        input.unchanged_slack = original.second;
+        input.unchanged_score = original.second - resistance * original.first;
+
+        auto* driver_inst = state.driver->getInst();
+        VgDriverOption orig_drv;
+        orig_drv.master = driver_inst->getMaster();
+        orig_drv.resistance = resistance;
+        orig_drv.intrinsic = std::isfinite(intrinsic) ? intrinsic : 0.0;
+        orig_drv.is_original = true;
+        if (analysis.has_value()) {
+            orig_drv.model = analysis->driverModel(state);
+        }
+        input.drivers.push_back(orig_drv);
+
+        if (options.common.actions.resize && analysis.has_value() &&
+            cell_candidates.has_value()) {
+            const char* port_name = state.driver->getMTerm()->getConstName();
+            const double c_p0 = vgDriverInputCap(driver_inst, orig_drv.model.cell);
+            const double area_p0_um2 = orig_drv.model.area / dbu_sq;
+            for (const auto* cand :
+                 cell_candidates->jointResize(state, /*allow_downsize=*/false,
+                                              /*check_load=*/false)) {
+                detail::CellModel eval_model = *cand;
+                eval_model.input = nullptr;
+                auto* out_port = cand->cell->findLibertyPort(port_name);
+                if (out_port) {
+                    eval_model.output = out_port;
+                } else {
+                    out_port = eval_model.output;
+                }
+                if (!out_port) {
+                    continue;
+                }
+                const double r_p = out_port->driveResistance();
+                const double t0_p = static_cast<double>(out_port->intrinsicDelay(sta));
+                if (!std::isfinite(r_p)) {
+                    continue;
+                }
+                float cap_lim = detail::kInf;
+                bool cap_exists = false;
+                out_port->capacitanceLimit(sta::MinMax::max(), cap_lim, cap_exists);
+                if (!cap_exists) {
+                    cand->cell->libertyLibrary()->defaultMaxCapacitance(cap_lim,
+                                                                        cap_exists);
+                }
+                if (!cap_exists) {
+                    cap_lim = detail::kInf;
+                }
+                const double c_p = vgDriverInputCap(driver_inst, cand->cell);
+                const double area_p_um2 = cand->area / dbu_sq;
+                const double penalty = dap_table.penaltyDelta(
+                    c_p, c_p0, area_p_um2, area_p0_um2, kVgDapAreaWeightPsPerUm2);
+                VgDriverOption opt;
+                opt.master = cand->master;
+                opt.model = eval_model;
+                opt.resistance = r_p;
+                opt.intrinsic = std::isfinite(t0_p) ? t0_p : 0.0;
+                opt.max_cap = cap_lim * (1.0 - options.common.margin);
+                opt.dap_penalty = penalty;
+                opt.is_original = false;
+                input.drivers.push_back(std::move(opt));
+            }
+            // Baseline score uses the same driver delay model as resized options.
+            input.unchanged_score =
+                input.unchanged_slack -
+                eval_driver_delay(input, input.drivers.front(), input.unchanged_cap);
+        }
+        inputs.push_back(std::move(input));
     }
+
+    // Evaluate root frontier point (cap, slack) across original + equivalent
+    // (Drive, VT) driver candidates with DAP penalty.
+    const auto evaluate_root =
+        [&](const Input& input, double cap, double slack, bool is_unchanged,
+            std::optional<CellReplacement>& best_repl) -> double {
+        double best_score =
+            options.common.actions.resize
+                ? (slack - eval_driver_delay(input, input.drivers.front(), cap))
+                : (slack - input.resistance * cap);
+        best_repl.reset();
+        if (!options.common.actions.resize || input.drivers.size() <= 1) {
+            return best_score;
+        }
+        auto* driver_inst = input.state->driver->getInst();
+        for (size_t d = 1; d < input.drivers.size(); ++d) {
+            const auto& drv = input.drivers[d];
+            if (is_unchanged && options.require_drv_non_regression &&
+                cap > drv.max_cap) {
+                continue;
+            }
+            const double delay = eval_driver_delay(input, drv, cap);
+            if (!std::isfinite(delay)) {
+                continue;
+            }
+            const double score = slack - delay - drv.dap_penalty;
+            if (score > best_score + 1e-15) {
+                best_score = score;
+                best_repl = CellReplacement{driver_inst, drv.master};
+            }
+        }
+        return best_score;
+    };
+
     std::vector<VgSolution> best(inputs.size());
     bool used_cuda = false;
     if (options.backend == ecc::VgBackend::Cuda) {
@@ -441,28 +630,57 @@ std::vector<VgSolution> collectVgSolutions(std::span<const NetState> states,
                 forest.nodes, forest.buffers, forest.roots, forest.resistance,
                 size_t(options.cuda_max_memory_mb) * 1024 * 1024);
             for (size_t i = 0; i < inputs.size(); ++i) {
-                int selected = result.selected[i];
-                if (options.scope == ecc::VgScope::Setup) {
-                    selected = -1;
-                    double best_score = inputs[i].unchanged_score;
-                    const auto& frontier = result.frontiers[forest.roots[i]];
+                int selected = -1;
+                std::optional<CellReplacement> selected_repl;
+                double best_score =
+                    options.scope == ecc::VgScope::Setup
+                        ? inputs[i].unchanged_score
+                        : -std::numeric_limits<double>::infinity();
+                if (options.scope == ecc::VgScope::Setup &&
+                    options.common.actions.resize) {
+                    std::optional<CellReplacement> unbuf_repl;
+                    const double unbuf_score = evaluate_root(
+                        inputs[i], inputs[i].unchanged_cap,
+                        inputs[i].unchanged_slack, true, unbuf_repl);
+                    if (unbuf_repl.has_value() && unbuf_score > best_score) {
+                        best_score = unbuf_score;
+                        selected_repl = unbuf_repl;
+                    }
+                }
+                const auto& frontier = result.frontiers[forest.roots[i]];
+                if (!options.common.actions.resize &&
+                    options.scope != ecc::VgScope::Setup) {
+                    selected = result.selected[i];
+                    if (selected >= 0) {
+                        const auto& c = frontier[selected];
+                        best_score = c.slack - inputs[i].resistance * c.cap;
+                    }
+                } else {
                     for (size_t j = 0; j < frontier.size(); ++j) {
                         const auto& c = frontier[j];
-                        const double score = c.slack - inputs[i].resistance * c.cap;
-                        if (c.buffers && score > best_score) {
+                        if (!c.buffers) {
+                            continue;
+                        }
+                        std::optional<CellReplacement> repl;
+                        const double score =
+                            evaluate_root(inputs[i], c.cap, c.slack, false, repl);
+                        if (score > best_score) {
                             best_score = score;
                             selected = int(j);
+                            selected_repl = std::move(repl);
                         }
                     }
                 }
-                if (selected < 0) {
+                if (selected < 0 && !selected_repl.has_value()) {
                     continue;
                 }
-                const auto& candidate = result.frontiers[forest.roots[i]][selected];
-                best[i] = {inputs[i].net,
-                           tracebackVg(forest.roots[i], selected, forest, result,
-                                       resizer, scene),
-                           candidate.slack - inputs[i].resistance * candidate.cap};
+                best[i].net = inputs[i].net;
+                best[i].score = best_score;
+                best[i].driver_replacement = std::move(selected_repl);
+                if (selected >= 0) {
+                    best[i].tree = tracebackVg(forest.roots[i], selected, forest,
+                                               result, resizer, scene);
+                }
             }
             used_cuda = true;
             report.backend_used = "cuda";
@@ -479,22 +697,35 @@ std::vector<VgSolution> collectVgSolutions(std::span<const NetState> states,
             best[i].net = inputs[i].net;
             if (options.scope == ecc::VgScope::Setup) {
                 best[i].score = inputs[i].unchanged_score;
+                if (options.common.actions.resize) {
+                    std::optional<CellReplacement> unbuf_repl;
+                    const double unbuf_score = evaluate_root(
+                        inputs[i], inputs[i].unchanged_cap,
+                        inputs[i].unchanged_slack, true, unbuf_repl);
+                    if (unbuf_repl.has_value() && unbuf_score > best[i].score) {
+                        best[i].score = unbuf_score;
+                        best[i].driver_replacement = std::move(unbuf_repl);
+                    }
+                }
             }
             for (auto& candidate : candidates) {
                 if (candidate.tree->bufferCount() == 0) {
                     continue;
                 }
-                const double score =
-                    candidate.slack - inputs[i].resistance * candidate.cap;
+                std::optional<CellReplacement> repl;
+                const double score = evaluate_root(inputs[i], candidate.cap,
+                                                   candidate.slack, false, repl);
                 if (score > best[i].score) {
                     best[i].score = score;
                     best[i].tree = std::move(candidate.tree);
+                    best[i].driver_replacement = std::move(repl);
                 }
             }
         }
     }
     for (auto& solution : best) {
-        if (solution.tree && solution.tree->bufferCount()) {
+        if ((solution.tree && solution.tree->bufferCount()) ||
+            solution.driver_replacement.has_value()) {
             solutions.push_back(std::move(solution));
         }
     }
@@ -566,12 +797,15 @@ VgSolutions VanGinneken::solve(odb::dbBlock* block, sta::dbSta* sta,
         return result;
     }
     if (resizer) {
-        auto solutions =
-            collectVgSolutions(states, resizer, sta, options, result, constraints);
+        auto solutions = collectVgSolutions(block, states, resizer, sta, options,
+                                            result, constraints);
         for (const auto& solution : solutions) {
             BufferTreePlan plan;
             plan.net = solution.net;
-            decodeVgNode(solution.tree, plan, sta->getDbNetwork());
+            if (solution.tree && solution.tree->bufferCount()) {
+                decodeVgNode(solution.tree, plan, sta->getDbNetwork());
+            }
+            plan.driver_replacement = solution.driver_replacement;
             result.plans.push_back(std::move(plan));
         }
     } else {

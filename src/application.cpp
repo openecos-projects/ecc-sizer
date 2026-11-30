@@ -21,6 +21,7 @@
 #include "repair/config.h"
 #include "repair/drv.h"
 #include "repair/ord_flow.h"
+#include "repair/sensitivity.h"
 #include "algorithms/gobi.h"
 #include "algorithms/gobi_cuda.h"
 #include "parasitics.h"
@@ -41,6 +42,8 @@ namespace ecc {
 enum class Stage {
     Drv,
     Setup,
+    SensSetup,
+    SensPower,
     Path,
     Pbbi,
     Vg,
@@ -61,6 +64,7 @@ struct StageName {
 };
 constexpr StageName stage_names[] = {
     {"drv", Stage::Drv},           {"setup", Stage::Setup},
+    {"sens-setup", Stage::SensSetup}, {"sens-power", Stage::SensPower},
     {"path", Stage::Path},         {"vg", Stage::Vg},
     {"pbbi", Stage::Pbbi},
     {"gobi", Stage::Gobi},         {"ord", Stage::Ord},
@@ -90,8 +94,9 @@ constexpr auto help = R"(Usage:
 
 The default flow is drv,setup (electrical repair followed by setup repair).
 --flow accepts comma-separated stages, e.g. path,drv,setup,power.
-Stages: drv, setup, path, vg, gobi, pbbi, ord, ord-design, ord-setup,
-        power, fanout, legalize, hold, preplace, preplace-gain.
+Stages: drv, setup, sens-setup, sens-power, path, vg, gobi, pbbi, ord,
+        ord-design, ord-setup, power, fanout, legalize, hold, preplace,
+        preplace-gain.
 Inputs are loaded once; every stage sees the preceding committed design.
 
 Options:
@@ -216,10 +221,11 @@ static Options parseOptions(int argc, char** argv) {
             break;
         case LegacyEccMode::PostCtsSetup:
             if (!result.inputs.spef.empty()) {
-                result.stages = {Stage::Setup, Stage::OrdDesign, Stage::Legalize};
-            } else {
-                result.stages = {Stage::Setup, Stage::OrdDesign, Stage::Path,
+                result.stages = {Stage::SensSetup, Stage::SensPower, Stage::OrdDesign,
                                  Stage::Legalize};
+            } else {
+                result.stages = {Stage::SensSetup, Stage::SensPower, Stage::OrdDesign,
+                                 Stage::Path, Stage::Legalize};
             }
             break;
         }
@@ -521,6 +527,9 @@ class ApplicationFlow {
                                     runtime.constraints.excluded_instances, false,
                                     options.legalizer, options.dp_padding);
         };
+        runtime.place_new_instance = [this](odb::dbInst* inst) {
+            session.placeNewInstance(inst);
+        };
         auto* top = sta->network()->cell(sta->network()->topInstance());
         sta->cmdSdc()->fanoutLimit(top, sta::MinMax::max(), limit, has_limit);
         // A convenience default must never relax an input SDC constraint.
@@ -634,7 +643,7 @@ class ApplicationFlow {
                                    session.reconnectSupplies();
                                    incremental.updateVerified();
                                },
-                               path, buffer_runtime));
+                               session.design().getResizer(), path, buffer_runtime));
             const auto& stats = incremental.statistics();
             spdlog::debug("Path incremental update: geometry={:.3f}s RC={:.3f}s "
                           "STA={:.3f}s updates={} verifications={}",
@@ -650,7 +659,9 @@ class ApplicationFlow {
                     buffer_runtime.verification_refresh = refresh;
                 }
             }
-            report_path(BufferRepairer::run(block, sta, refresh, path, buffer_runtime));
+            report_path(BufferRepairer::run(block, sta, refresh,
+                                            session.design().getResizer(), path,
+                                            buffer_runtime));
         }
     }
 
@@ -710,6 +721,29 @@ class ApplicationFlow {
             report("setup", SetupRepairer::run(block, sta, refresh,
                                                options.repair.setupOptions(), runtime));
             break;
+        case Stage::SensSetup: {
+            SensitivitySetupOptions sens_options;
+            sens_options.common = options.repair.common;
+            sens_options.side_load_slack_margin =
+                options.repair.common.load_downsize_slack_margin;
+            report("sens-setup",
+                   SensitivitySetupRepairer::run(block, sta, refresh, sens_options,
+                                                 runtime));
+            break;
+        }
+        case Stage::SensPower: {
+            SensitivityPowerOptions sens_power_options;
+            sens_power_options.common = options.repair.common;
+            sens_power_options.slack_margin = options.repair.power.slack_margin;
+            sens_power_options.min_relative_improvement =
+                options.repair.power.min_relative_improvement;
+            sens_power_options.min_absolute_improvement =
+                options.repair.power.min_absolute_improvement;
+            report("sens-power",
+                   SensitivityPowerRepairer::run(block, sta, refresh,
+                                                 sens_power_options, runtime));
+            break;
+        }
         case Stage::Path:
         case Stage::Pbbi:
         case Stage::Vg:

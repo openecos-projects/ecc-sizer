@@ -3,9 +3,11 @@
 #pragma once
 
 #include "actions/netlist.h"
+#include "algorithms/delay_penalty.h"
 #include "design_analysis.h"
 #include "repair/config.h"
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -19,6 +21,9 @@ class Pin;
 class dbSta;
 class dbNetwork;
 } // namespace sta
+namespace rsz {
+class Resizer;
+} // namespace rsz
 namespace ecc {
 // Mutable progress shared by the candidate policy and the repair runner.
 // Repair owns the committed metrics; scheduling only updates its counters.
@@ -65,7 +70,8 @@ class PathSearch {
     static std::vector<PathCandidate>
     generateCandidates(odb::dbBlock* block, sta::dbSta* sta,
                        const PathSearchOptions& options = {},
-                       const DesignConstraints& constraints = {});
+                       const DesignConstraints& constraints = {},
+                       rsz::Resizer* resizer = nullptr);
 };
 } // namespace ecc
 
@@ -274,7 +280,10 @@ class PathPolicy {
     PathPolicy& operator=(const PathPolicy&) = delete;
     CandidateCollection collect(detail::DesignAnalysis& analysis, sta::dbSta* sta,
                                 const std::vector<detail::NetState>& states,
-                                const DesignMetrics& metrics);
+                                const DesignMetrics& metrics,
+                                rsz::Resizer* resizer = nullptr);
+    const DelayPenaltyTable& dapTable(const detail::DesignAnalysis& analysis,
+                                      double dbu_per_micron);
     bool reuseRejections() const;
     void beginCollection();
     bool hasFailure(const PathBufferCandidate& candidate) const;
@@ -309,6 +318,8 @@ class PathPolicy {
     // and topology. These are activated only by a measured electrical failure
     // with sufficient actual timing gain, on this committed STA snapshot.
     std::vector<PathBufferCandidate> electrical_reserve;
+    // Precomputed once per library when options.use_dap is true.
+    std::optional<DelayPenaltyTable> dap_table;
 };
 
 struct PathGainThreshold {
@@ -390,9 +401,17 @@ struct PathBufferCandidate {
     std::vector<odb::dbInst*> cone;
     bool recovery = false;
     std::shared_ptr<const PathTree> tree;
+    std::optional<CellReplacement> driver_replacement;
     // Saved on the committed netlist, never read from deferred rollback STA.
     std::vector<std::pair<const sta::Pin*, float>> endpoints;
     double objective_wns = 0, objective_tns = 0;
+
+    unsigned bufferCount() const {
+        if (tree) {
+            return static_cast<unsigned>(tree->nodes.size());
+        }
+        return master ? 1u : 0u;
+    }
 };
 
 struct CandidateCollection {
@@ -402,6 +421,7 @@ struct CandidateCollection {
 };
 
 BufferTreePlan bufferPlan(const PathBufferCandidate& candidate);
+double candidateAddedArea(const PathBufferCandidate& candidate);
 float fanoutWeight(sta::dbNetwork* network, odb::dbObject* term);
 std::string terminalKey(odb::dbObject* term);
 std::string actionKey(const PathBufferCandidate& candidate, bool physical = true);

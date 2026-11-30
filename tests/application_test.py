@@ -402,7 +402,7 @@ read_spef {{{spef}}}
         self.assertTrue((self.work / "preplace_out.def.gz").is_file())
         self.assertTrue((self.work / "preplace_out.v.gz").is_file())
 
-        # 4. Default ECC Post-CTS setup flow (setup, ord-design, path, legalize).
+        # 4. Default ECC Post-CTS setup flow (sens-setup, sens-power, ord-design, path, legalize).
         setup_cmd = self.work / "setup.cmd_file"
         setup_cmd.write_text(
             f"-useOpenSTA\n"
@@ -419,7 +419,9 @@ read_spef {{{spef}}}
             f"-dp_padding 1\n"
         )
         output = self.run_sizer("-env", "design.env_file", "-f", "setup.cmd_file")
-        self.assertLess(output.index("Starting setup"),
+        self.assertLess(output.index("Starting sens-setup"),
+                        output.index("Starting sens-power"))
+        self.assertLess(output.index("Starting sens-power"),
                         output.index("Starting ord-design"))
         self.assertLess(output.index("Starting ord-design"),
                         output.index("Starting path"))
@@ -427,6 +429,16 @@ read_spef {{{spef}}}
                         output.index("Starting legalize"))
         self.assertTrue((self.work / "setup_out.def.gz").is_file())
         self.assertTrue((self.work / "setup_out.v.gz").is_file())
+
+    def test_sens_setup_and_sens_power_stages(self):
+        output = self.run_sizer(
+            self.script, "--flow", "sens-setup,sens-power", "--threads", "1",
+            "--output", self.work / "sens-flow")
+        self.assertLess(output.index("Starting sens-setup"),
+                        output.index("Starting sens-power"))
+        self.assertIn("sens-setup finished", output)
+        self.assertIn("sens-power finished", output)
+        self.assertTrue((self.work / "sens-flow.odb").is_file())
 
 
 if __name__ == "__main__":

@@ -16,7 +16,8 @@ include_directories(${OPENROAD_HOME}/sta ${OPENROAD_HOME}/sta/include/sta
 set(SOURCES
     actions/netlist.cpp actions/placement.cpp special_net.cpp lef_layer_rc.cpp
     repair/config.cpp design_analysis.cpp algorithms/vt_groups.cpp algorithms/cell_candidates.cpp
-    repair/drv.cpp repair/setup.cpp repair/buffer.cpp
+    algorithms/delay_penalty.cpp
+    repair/drv.cpp repair/setup.cpp repair/sensitivity.cpp repair/buffer.cpp
     algorithms/path.cpp algorithms/pbbi.cpp algorithms/van_ginneken.cpp algorithms/vg_cuda.cpp
     algorithms/gobi.cpp algorithms/gobi_cuda.cpp)
 
@@ -189,6 +190,7 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/design_analysis.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/algorithms/vt_groups.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/algorithms/cell_candidates.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/algorithms/delay_penalty.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/repair/config.cpp
 
         ${CMAKE_CURRENT_SOURCE_DIR}/algorithms/van_ginneken.cpp
@@ -260,4 +262,36 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}
     )
     add_test(NAME ecc_sizer_vt_groups COMMAND ecc_sizer_vt_groups_test)
+
+    add_executable(ecc_sizer_delay_penalty_test
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tests/delay_penalty_test.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/algorithms/delay_penalty.cpp
+    )
+    target_include_directories(ecc_sizer_delay_penalty_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+    target_link_libraries(ecc_sizer_delay_penalty_test PRIVATE GTest::gtest_main)
+    add_test(NAME ecc_sizer_delay_penalty COMMAND ecc_sizer_delay_penalty_test)
+
+    add_executable(ecc_sizer_sensitivity_sizer_test
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tests/sensitivity_sizer_test.cpp
+    )
+    target_include_directories(ecc_sizer_sensitivity_sizer_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+    target_compile_definitions(ecc_sizer_sensitivity_sizer_test PRIVATE
+        ECC_SIZER_TEST_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data"
+    )
+    target_link_libraries(ecc_sizer_sensitivity_sizer_test PRIVATE
+        GTest::gtest
+        GTest::gtest_main
+        tst
+        sizer_algorithms
+    )
+    set_property(TARGET ecc_sizer_sensitivity_sizer_test PROPERTY
+                 LINK_LIBRARY_OVERRIDE "WHOLE_ARCHIVE,openroad")
+    add_test(NAME ecc_sizer_sensitivity_sizer COMMAND ecc_sizer_sensitivity_sizer_test)
+    set_tests_properties(ecc_sizer_sensitivity_sizer PROPERTIES
+        WORKING_DIRECTORY ${OpenROAD_DIR}/src/est
+    )
 endif()

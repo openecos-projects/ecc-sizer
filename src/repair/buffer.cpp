@@ -58,6 +58,12 @@ class BufferExecution {
             runtime_.prepare();
         }
     }
+    void placeNewInstance(odb::dbInst* inst) {
+        if (runtime_.place_new_instance && inst) {
+            PhaseTimer timer{result_.prepare_ms};
+            runtime_.place_new_instance(inst);
+        }
+    }
     void update(bool restoring = false) {
         PhaseTimer timer{result_.refresh_ms};
         ++result_.refreshes;
@@ -123,6 +129,9 @@ class BufferTrial {
         for (const auto& plan : proposal.plans) {
             const auto edits = applyBufferTree(plan, naming);
             trial.buffers += edits.insertions.size();
+            for (const auto& edit : edits.insertions) {
+                execution_.placeNewInstance(edit.buffer);
+            }
             for (auto root : edits.roots) {
                 roots.push_back(edits.insertions[root]);
             }
@@ -653,6 +662,9 @@ bool completeFanoutTrees(sta::dbSta* sta,
                 if (!edit) {
                     throw std::runtime_error(edit.message);
                 }
+                if (runtime.place_new_instance && edit.buffer) {
+                    runtime.place_new_instance(edit.buffer);
+                }
                 children.push_back(edit.output_pin);
                 ++buffer_count;
                 added_area += detail::area(master);
@@ -782,9 +794,20 @@ struct TrialMeasurement {
             const auto& plan = pending[index];
             repeated |= policy.hasFailure(plan);
             deferred |= plan.deferred_retry;
+            const std::string cand_master =
+                plan.master
+                    ? plan.master->getName()
+                    : (plan.driver_replacement && plan.driver_replacement->master
+                           ? plan.driver_replacement->master->getName()
+                           : std::string{});
+            const std::string drv_master =
+                (plan.driver_replacement && plan.driver_replacement->master)
+                    ? plan.driver_replacement->master->getName()
+                    : std::string{};
             trial.candidates.push_back(
                 {.net = plan.net->getName(),
-                 .master = plan.master->getName(),
+                 .master = cand_master,
+                 .driver_master = drv_master,
                  .loads = unsigned(plan.loads.size()),
                  .predicted_driver_gain = plan.predicted_gain,
                  .predicted_wns_gain = plan.predicted_wns_gain,
@@ -793,7 +816,7 @@ struct TrialMeasurement {
                  .x = plan.location.x,
                  .y = plan.location.y,
                  .recovery = plan.recovery,
-                 .planned_buffers = unsigned(plan.tree ? plan.tree->nodes.size() : 1),
+                 .planned_buffers = plan.bufferCount(),
                  .fingerprint = actionKey(plan),
                  .ranked_wns_gain = plan.ranked_wns_gain,
                  .ranked_tns_gain = plan.ranked_tns_gain,
@@ -922,11 +945,13 @@ void reportEvent(const BufferRuntime& runtime, BufferEvent::Kind kind,
     }
 }
 
-// Keep all provisional ECOs in one parent journal. Child commits merge into
-// it, so final legalization (including moves of existing cells) can be undone
-// together with every inserted buffer and reconnected load.
+// Keep all provisional ECOs in one parent journal when rollback_on_final_placement
+// is true so final legalization can be undone together with every inserted buffer.
+// When rollback_on_final_placement is false, run final DreamPlace legalization +
+// authoritative refresh and commit unconditionally (no whole-stage rollback).
 BufferRepairResult repairWithFinalPlacement(odb::dbBlock* block, sta::dbSta* sta,
                                             const std::function<void()>& refresh,
+                                            rsz::Resizer* resizer,
                                             const PathSearchOptions& options,
                                             const BufferRuntime& runtime) {
     BufferRepairResult result;
@@ -946,6 +971,7 @@ BufferRepairResult repairWithFinalPlacement(odb::dbBlock* block, sta::dbSta* sta
             refresh();
         }
     };
+    const bool allow_rollback = options.rollback_on_final_placement;
     std::optional<EcoTransaction> parent, final;
     const auto restore = [&]() {
         if (final) {
@@ -964,16 +990,17 @@ BufferRepairResult repairWithFinalPlacement(odb::dbBlock* block, sta::dbSta* sta
         reportEvent(runtime, BufferEvent::Kind::FinalPlacementRolledBack, result);
     };
     try {
-        parent.emplace(block);
-        parent->suspend();
+        if (allow_rollback) {
+            parent.emplace(block);
+            parent->suspend();
+        }
         auto search_options = options;
         auto search_runtime = runtime;
         search_options.placement = ecc::PathPlacement::Trial;
         search_runtime.prepare = {};
         if (options.verification == ecc::PathVerification::Final) {
             // Provisional ECOs still undergo global timing and electrical
-            // acceptance. The parent journal makes the final full extraction
-            // authoritative for the entire phase, including all child commits.
+            // acceptance. Final extraction is authoritative after placement.
             search_options.verification = ecc::PathVerification::Trial;
             search_runtime.verification_refresh = {};
         }
@@ -992,30 +1019,36 @@ BufferRepairResult repairWithFinalPlacement(odb::dbBlock* block, sta::dbSta* sta
                 runtime.event_observer(provisional);
             }
         };
-        result =
-            BufferRepairer::run(block, sta, refresh, search_options, search_runtime);
+        result = BufferRepairer::run(block, sta, refresh, resizer, search_options,
+                                     search_runtime);
         for (auto& trial : result.trials) {
             trial.placement_provisional = true;
         }
         result.final_placement.provisional_buffers = result.inserted_buffers;
         result.final_placement.before = result.after;
         if (!result.ok) {
-            restore();
+            if (allow_rollback) {
+                restore();
+            }
             return result;
         }
-        if (!result.inserted_buffers) {
+        if (!result.inserted_buffers && !result.accepted_trials) {
             if (options.verification == ecc::PathVerification::Final) {
                 authoritative_refresh();
                 PhaseTimer timer{result.measure_ms};
                 analyze(analysis, result.after);
             }
-            parent->commit();
+            if (parent) {
+                parent->commit();
+            }
             return result;
         }
         result.final_placement.attempted = true;
         reportEvent(runtime, BufferEvent::Kind::FinalPlacementStarted, result, true);
         PhaseTimer finalize_timer{result.final_placement.elapsed_ms};
-        final.emplace(block);
+        if (allow_rollback) {
+            final.emplace(block);
+        }
         {
             PhaseTimer timer{result.prepare_ms};
             runtime.prepare();
@@ -1024,6 +1057,15 @@ BufferRepairResult repairWithFinalPlacement(odb::dbBlock* block, sta::dbSta* sta
         {
             PhaseTimer timer{result.measure_ms};
             analyze(analysis, result.final_placement.after);
+        }
+        if (!allow_rollback) {
+            result.after = result.final_placement.after;
+            result.final_placement.accepted = true;
+            result.final_placement.rolled_back = false;
+            result.converged = result.after.setup_wns >= 0;
+            result.message += "; final placement committed";
+            reportEvent(runtime, BufferEvent::Kind::FinalPlacementAccepted, result);
+            return result;
         }
         auto acceptance = options;
         // Final acceptance compares the legal result with the legal phase
@@ -1071,6 +1113,14 @@ BufferRepairResult BufferRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                        const std::function<void()>& refresh,
                                        const PathSearchOptions& options,
                                        const BufferRuntime& runtime) {
+    return run(block, sta, refresh, nullptr, options, runtime);
+}
+
+BufferRepairResult BufferRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
+                                       const std::function<void()>& refresh,
+                                       rsz::Resizer* resizer,
+                                       const PathSearchOptions& options,
+                                       const BufferRuntime& runtime) {
     using namespace path_detail;
     BufferRepairResult result;
     try {
@@ -1080,7 +1130,7 @@ BufferRepairResult BufferRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         return result;
     }
     if (!block || !sta || !refresh || sta->getDbNetwork()->block() != block ||
-        sta->scenes().size() != 1) {
+        sta->scenes().size() != 1 || (resizer && resizer->sta() != sta)) {
         result.message = "invalid path repair analysis (one STA scene required)";
         return result;
     }
@@ -1092,7 +1142,8 @@ BufferRepairResult BufferRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         return result;
     }
     if (options.placement == ecc::PathPlacement::Final) {
-        return repairWithFinalPlacement(block, sta, refresh, options, runtime);
+        return repairWithFinalPlacement(block, sta, refresh, resizer, options,
+                                        runtime);
     }
 
     const auto& verify = runtime.verification_refresh
@@ -1216,15 +1267,20 @@ BufferRepairResult BufferRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         }
         return true;
     };
-    try {
-        while (options.common.actions.buffer && budget_available() &&
-               trials_available() && result.after.setup_wns < 0 &&
+    const auto can_buffer = [&]() {
+        return options.common.actions.buffer &&
                remainingBufferBudget(options.max_inserted_buffers,
-                                     result.inserted_buffers) > 0) {
+                                     result.inserted_buffers) > 0;
+    };
+    const bool can_resize = options.use_dap && options.common.actions.resize;
+    try {
+        while ((can_buffer() || can_resize) && budget_available() &&
+               trials_available() && result.after.setup_wns < 0) {
             CandidateCollection collection;
             {
                 PhaseTimer timer{result.candidate_ms};
-                collection = policy.collect(analysis, sta, states, result.after);
+                collection =
+                    policy.collect(analysis, sta, states, result.after, resizer);
                 policy.screen(collection.candidates);
             }
             result.search.candidate_count += collection.candidates.size();
@@ -1303,7 +1359,8 @@ BufferRepairResult BufferRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         remainingBufferBudget(options.max_inserted_buffers,
                                               result.inserted_buffers),
                         insertion, trial);
-                    if (options.fanout_repair) {
+                    if (options.fanout_repair &&
+                        options.common.tolerances.check_drv && !roots.empty()) {
                         PhaseTimer timer{result.candidate_ms};
                         const auto allowance = remainingBufferBudget(
                             options.max_inserted_buffers, result.inserted_buffers);
@@ -1441,9 +1498,10 @@ BufferRepairResult BufferRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
     result.converged = result.after.setup_wns >= 0;
     result.message =
         result.converged ? "path buffer setup timing met"
-        : remainingBufferBudget(options.max_inserted_buffers,
-                                result.inserted_buffers) == 0
-            ? "path buffer insertion budget exhausted; violations remain"
+        : !can_resize &&
+                  remainingBufferBudget(options.max_inserted_buffers,
+                                        result.inserted_buffers) == 0
+              ? "path buffer insertion budget exhausted; violations remain"
         : result.stopped_on_low_progress
             ? "path buffer search patience spent; violations remain; search not exhausted"
         : !budget_available()

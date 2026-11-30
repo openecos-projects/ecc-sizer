@@ -1,0 +1,135 @@
+// SPDX-FileCopyrightText: 2026 ICT, CAS
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "design_analysis.h"
+
+#include <functional>
+#include <optional>
+#include <string>
+
+namespace ecc {
+
+struct SensitivitySetupOptions {
+    RepairCommonOptions common;
+    // Phase A: Forward levelized slew/cap repair via in-place sizing (no buffers).
+    bool run_fwd_fix_slew = true;
+    unsigned fwd_slew_max_passes = 4;
+    unsigned fwd_slew_batch_size = 64;
+    // Phase B: Sensitivity-guided timing sizing (2-stage delay gain + path criticality).
+    unsigned max_passes = 12;
+    unsigned max_candidates = 128;
+    unsigned batch_size = 32;
+    double batch_backoff = 0.5;
+    // Absence means unbounded (bounded by max_passes and wave backoff).
+    std::optional<unsigned> max_trials;
+    // Maximum single-wave drive-strength rank jump (0 = unlimited, rely purely on
+    // 2-stage upstream delay penalty). Prevents reckless X0P5 -> X16 jumps.
+    unsigned max_drive_step = 4;
+    // Unlocked by default (std::nullopt = unlimited area growth) for Post-CTS setup.
+    std::optional<double> max_area_growth;
+    float min_improvement = 1e-13f;
+    // Minimum slack for side-load downsize eligibility on violating/critical nets.
+    float side_load_slack_margin = 0.0f;
+    // If true and runtime.prepare is set, run ONE final legalization + refresh at
+    // the end of the stage (committed unconditionally, no whole-stage rollback).
+    bool final_legalize = true;
+
+    void validate() const;
+};
+
+struct SensitivitySetupResult {
+    bool ok = false;
+    bool converged = false;
+    std::string message;
+    unsigned fwd_slew_passes = 0;
+    unsigned fwd_slew_resized = 0;
+    unsigned fwd_slew_downsized_loads = 0;
+    unsigned fwd_slew_vt_swaps = 0;
+    unsigned accepted_batches = 0;
+    unsigned rejected_batches = 0;
+    unsigned attempted_batches = 0;
+    unsigned refreshes = 0;
+    unsigned rollback_refreshes = 0;
+    unsigned resized_cells = 0;
+    unsigned downsized_loads = 0;
+    unsigned vt_swaps = 0;
+    bool final_legalized = false;
+    double fwd_slew_ms = 0.0;
+    double candidate_ms = 0.0;
+    double refresh_ms = 0.0;
+    double measure_ms = 0.0;
+    double final_prepare_ms = 0.0;
+    double elapsed_ms = 0.0;
+    DesignMetrics before;
+    DesignMetrics after;
+};
+
+// OpenSTA-exact sensitivity-guided gate/FF sizing engine (no buffer insertion):
+// Phase A (FwdFixSlew): forward levelized slew/cap repair via joint (Drive, VT)
+// upsize + slack-rich side-load downsize.
+// Phase B (Sensitivity Sizing): path-criticality weighted 2-stage net delay gain
+// (delta_d_cur - delta_d_prev) wave sizing with OpenSTA exact incremental timing,
+// no per-trial legalization, and one unconditional final legalization when requested.
+class SensitivitySetupRepairer {
+  public:
+    static SensitivitySetupResult run(odb::dbBlock* block, sta::dbSta* sta,
+                                      const std::function<void()>& refresh,
+                                      const SensitivitySetupOptions& options = {},
+                                      const RepairRuntime& runtime = {});
+};
+
+struct SensitivityPowerOptions {
+    RepairCommonOptions common;
+    unsigned max_passes = 8;
+    unsigned max_candidates = 256;
+    unsigned batch_size = 32;
+    double batch_backoff = 0.5;
+    std::optional<unsigned> max_trials = 64;
+    // Positive-slack floor required on a driver output to be eligible for recovery.
+    float slack_margin = 0.0f;
+    double min_relative_improvement = 1e-6;
+    double min_absolute_improvement = 0.0;
+    // Run ONE final legalization + refresh at the end if edits were committed.
+    bool final_legalize = true;
+
+    void validate() const;
+};
+
+struct SensitivityPowerMetrics {
+    DesignMetrics design;
+    double leakage = 0.0;
+    double internal = 0.0;
+    double switching = 0.0;
+    double total = 0.0;
+};
+
+struct SensitivityPowerResult {
+    bool ok = false;
+    std::string message;
+    unsigned accepted_batches = 0;
+    unsigned rejected_batches = 0;
+    unsigned attempted_batches = 0;
+    unsigned refreshes = 0;
+    unsigned rollback_refreshes = 0;
+    unsigned downsized_cells = 0;
+    unsigned vt_swaps = 0;
+    bool final_legalized = false;
+    double elapsed_ms = 0.0;
+    SensitivityPowerMetrics before;
+    SensitivityPowerMetrics after;
+};
+
+// Leakage power recovery over positive-slack combinational and sequential cells
+// using joint downsize / higher-VT (VtGroups) swaps. Enforces strictly zero Setup
+// WNS/TNS regression (and respects check_hold/check_drv tolerances), rolling back
+// any wave that degrades Setup.
+class SensitivityPowerRepairer {
+  public:
+    static SensitivityPowerResult run(odb::dbBlock* block, sta::dbSta* sta,
+                                      const std::function<void()>& refresh,
+                                      const SensitivityPowerOptions& options = {},
+                                      const RepairRuntime& runtime = {});
+};
+
+} // namespace ecc

@@ -52,11 +52,155 @@ struct SetupCandidate {
     bool downsize_load = false;
 };
 
+struct SetupPredictionEpochGuard {
+    DesignAnalysis& analysis;
+    explicit SetupPredictionEpochGuard(DesignAnalysis& a) : analysis(a) {
+        analysis.beginTimingPredictionEpoch();
+    }
+    ~SetupPredictionEpochGuard() { analysis.endTimingPredictionEpoch(); }
+};
+
+// Evaluate 2-stage net delay gain (delta_d_cur - delta_d_prev), including
+// upstream output slew degradation into the resized cell's input slew.
+// Prevents reckless drive jumps (e.g. X0P5 -> X16) that crush upstream stages.
+static float evaluateSetupTwoStageGain(
+    const DesignAnalysis& analysis, sta::dbSta* sta, const NetState& state,
+    const CellModel& original, const CellModel& candidate, float before_delay,
+    const std::unordered_map<odb::dbNet*, const NetState*>& net_to_state) {
+    auto* inst = state.driver->getInst();
+    auto* network = sta->getDbNetwork();
+    const char* driver_port_name = state.driver->getMTerm()->getConstName();
+
+    CellModel eval = candidate;
+    if (auto* port = candidate.cell->findLibertyPort(driver_port_name)) {
+        eval.output = port;
+    }
+    if (!eval.output) {
+        return -detail::kInf;
+    }
+
+    const bool sequential = original.cell && original.cell->hasSequentials();
+    std::unordered_map<odb::dbNet*, float> net_delta_cap;
+    for (auto* pin : inst->getITerms()) {
+        if (pin->getIoType() != odb::dbIoType::INPUT ||
+            pin->getSigType() == odb::dbSigType::POWER ||
+            pin->getSigType() == odb::dbSigType::GROUND) {
+            continue;
+        }
+        auto* in_net = pin->getNet();
+        if (!in_net) {
+            continue;
+        }
+        const auto* old_port = network->libertyPort(network->dbToSta(pin));
+        const auto* new_port =
+            candidate.cell->findLibertyPort(pin->getMTerm()->getConstName());
+        if (!old_port || !new_port) {
+            return -detail::kInf;
+        }
+        if (sequential && old_port->isClock()) {
+            continue;
+        }
+        net_delta_cap[in_net] += new_port->capacitance(sta::MinMax::max()) -
+                                 old_port->capacitance(sta::MinMax::max());
+    }
+
+    const float out_slack = float(sta->slack(
+        network->dbToSta(state.driver), sta::RiseFallBoth::riseFall(), sta->scenes(),
+        sta::MinMax::max()));
+    const bool have_out_slack = std::isfinite(out_slack) && out_slack < sta::INF;
+
+    float worst_upstream_delay_penalty = 0.0f;
+    float worst_upstream_slew_delta = 0.0f;
+    bool has_internal_upstream = false;
+
+    for (const auto& [in_net, delta_c] : net_delta_cap) {
+        if (delta_c == 0.0f) {
+            continue;
+        }
+        const auto found = net_to_state.find(in_net);
+        if (found == net_to_state.end() || !found->second || !found->second->driver) {
+            continue;
+        }
+        has_internal_upstream = true;
+        const NetState& prev_state = *found->second;
+        const CellModel prev_model = analysis.driverModel(prev_state);
+        if (!prev_model.cell || !prev_model.output) {
+            continue;
+        }
+        const auto [prev_d0, prev_s0] = analysis.predictedTiming(
+            prev_model, prev_state.capacitance, prev_state.input_slew);
+        const float new_prev_cap = std::max(0.0f, prev_state.capacitance + delta_c);
+        const auto [prev_d1, prev_s1] =
+            analysis.predictedTiming(prev_model, new_prev_cap, prev_state.input_slew);
+        if (!std::isfinite(prev_d0) || !std::isfinite(prev_d1) ||
+            !std::isfinite(prev_s0) || !std::isfinite(prev_s1)) {
+            return -detail::kInf;
+        }
+        const float dd_prev = prev_d1 - prev_d0;
+        const float ds_prev = prev_s1 - prev_s0;
+
+        float pin_slack = detail::kInf;
+        for (auto* pin : inst->getITerms()) {
+            if (pin->getIoType() == odb::dbIoType::INPUT && pin->getNet() == in_net) {
+                const float s = float(sta->slack(
+                    network->dbToSta(pin), sta::RiseFallBoth::riseFall(),
+                    sta->scenes(), sta::MinMax::max()));
+                if (std::isfinite(s) && s < sta::INF) {
+                    pin_slack = std::min(pin_slack, s);
+                }
+            }
+        }
+        if (sequential) {
+            if (dd_prev > 0.0f && std::isfinite(pin_slack) && pin_slack < sta::INF) {
+                const float pen =
+                    pin_slack < 0.0f ? dd_prev : std::max(0.0f, dd_prev - pin_slack);
+                worst_upstream_delay_penalty =
+                    std::max(worst_upstream_delay_penalty, pen);
+            }
+        } else {
+            float effective_dd_prev = dd_prev;
+            if (have_out_slack && std::isfinite(pin_slack) && pin_slack < sta::INF) {
+                const float cushion = std::max(0.0f, pin_slack - out_slack);
+                effective_dd_prev = dd_prev - cushion;
+            }
+            if (effective_dd_prev > worst_upstream_delay_penalty) {
+                worst_upstream_delay_penalty = effective_dd_prev;
+            }
+            if (ds_prev > 0.0f &&
+                (!have_out_slack || !std::isfinite(pin_slack) ||
+                 pin_slack <= out_slack + std::max(0.0f, dd_prev) + 1e-12f)) {
+                worst_upstream_slew_delta =
+                    std::max(worst_upstream_slew_delta, ds_prev);
+            }
+        }
+    }
+
+    const float eff_in_slew =
+        sequential ? state.input_slew
+                   : std::max(0.0f, state.input_slew + worst_upstream_slew_delta);
+    const float after =
+        analysis.predictedDelay(eval, state.capacitance, eff_in_slew);
+    if (!std::isfinite(after)) {
+        return -detail::kInf;
+    }
+    const float cur_gain = before_delay - after;
+    if (!has_internal_upstream) {
+        return cur_gain;
+    }
+    return cur_gain - worst_upstream_delay_penalty;
+}
+
 static std::vector<SetupCandidate> setupCandidates(DesignAnalysis& analysis,
                                                    sta::dbSta* sta,
                                                    const std::vector<NetState>& states,
                                                    const SetupRepairOptions& options) {
+    SetupPredictionEpochGuard epoch(analysis);
     detail::CellCandidates cells(analysis, sta, options.common);
+    std::unordered_map<odb::dbNet*, const NetState*> net_to_state;
+    net_to_state.reserve(states.size());
+    for (const auto& s : states) {
+        net_to_state.emplace(s.net, &s);
+    }
     auto* network = sta->getDbNetwork();
     sta::StringSeq groups;
     const auto ends = sta->findPathEnds(
@@ -142,22 +286,17 @@ static std::vector<SetupCandidate> setupCandidates(DesignAnalysis& analysis,
             auto replacements = cells.resize(state);
             const auto vt = cells.resize(state, false, true);
             replacements.insert(replacements.end(), vt.begin(), vt.end());
-            const char* driver_port_name = state.driver->getMTerm()->getConstName();
             for (const auto* replacement : replacements) {
-                CellModel eval = *replacement;
-                if (auto* port = replacement->cell->findLibertyPort(driver_port_name)) {
-                    eval.output = port;
-                }
-                const float after = analysis.predictedDelay(
-                    eval, state.capacitance, state.input_slew);
-                if (before - after > options.min_improvement) {
+                const float net_gain = evaluateSetupTwoStageGain(
+                    analysis, sta, state, original, *replacement, before, net_to_state);
+                if (std::isfinite(net_gain) && net_gain > options.min_improvement) {
                     result.push_back({state.net,
                                       state.driver->getInst(),
                                       replacement->master,
                                       {},
                                       {0, 0},
                                       replacement->area - original.area,
-                                      before - after,
+                                      net_gain,
                                       found->second.slack});
                 }
             }
@@ -291,7 +430,8 @@ static bool acceptableSetup(const DesignMetrics& before, const DesignMetrics& af
 SetupRepairResult SetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                      const std::function<void()>& refresh,
                                      const SetupRepairOptions& options,
-                                     const RepairRuntime& runtime) {
+                                     const RepairRuntime& runtime,
+                                     const SetupRepairExecutionPolicy& policy) {
     SetupRepairResult result;
     try {
         options.validate();
@@ -425,7 +565,8 @@ SetupRepairResult SetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     continue;
                 }
                 ++result.attempted_batches;
-                if ((!options.skip_same_footprint_prepare || needs_legalize) &&
+                if (!policy.skip_prepare && !policy.placement_final &&
+                    (!options.skip_same_footprint_prepare || needs_legalize) &&
                     runtime.prepare) {
                     SetupPhaseTimer timer{result.prepare_ms};
                     runtime.prepare();
@@ -486,6 +627,22 @@ SetupRepairResult SetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         } catch (const std::exception& error) {
             result.message =
                 std::string("timing refresh after rollback failed: ") + error.what();
+            return result;
+        }
+    }
+    if (policy.placement_final && !policy.skip_prepare && runtime.prepare &&
+        result.accepted_batches > 0) {
+        try {
+            {
+                SetupPhaseTimer timer{result.prepare_ms};
+                runtime.prepare();
+            }
+            update(false);
+            states = inspect(result.after);
+        } catch (const std::exception& error) {
+            result.message =
+                std::string("final setup placement preparation failed: ") +
+                error.what();
             return result;
         }
     }

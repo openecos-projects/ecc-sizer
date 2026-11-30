@@ -27,6 +27,9 @@ struct DesignConstraints {
 struct RepairRuntime {
     DesignConstraints constraints;
     std::function<void()> prepare;
+    // Optional single-instance legalization hook invoked on newly inserted
+    // buffers before refresh() (e.g. opendp_->legalCellPos under GR-RC).
+    std::function<void(odb::dbInst*)> place_new_instance;
 };
 struct BufferRuntime : RepairRuntime {
     // A rejected trial may still have deferred timing refresh.

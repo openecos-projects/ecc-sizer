@@ -27,9 +27,18 @@ struct SetupRepairResult {
     DesignMetrics after;
 };
 
+struct SetupRepairExecutionPolicy {
+    // Skip runtime.prepare() on every trial and run it once at the end when
+    // edits were committed.
+    bool placement_final = false;
+    // Skip runtime.prepare() completely (including at the end).
+    bool skip_prepare = false;
+};
+
 // Setup repair with cell replacement and side-load buffering. Shares
 // OpenDB/STA models with DRV repair.
-// Input must have current RC/STA; runtime.prepare legalizes each candidate ECO.
+// Input must have current RC/STA; runtime.prepare legalizes each candidate ECO
+// unless deferred/skipped by SetupRepairExecutionPolicy.
 // Failed trials restore topology and placement immediately. With deferred
 // refresh, STA is refreshed after the next edit or before returning; baseline
 // metrics/plans are reused only while the committed design stays unchanged.
@@ -39,6 +48,7 @@ class SetupRepairer {
     static SetupRepairResult run(odb::dbBlock* block, sta::dbSta* sta,
                                  const std::function<void()>& refresh,
                                  const SetupRepairOptions& options = {},
-                                 const RepairRuntime& runtime = {});
+                                 const RepairRuntime& runtime = {},
+                                 const SetupRepairExecutionPolicy& policy = {});
 };
 } // namespace ecc

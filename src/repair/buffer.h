@@ -60,6 +60,7 @@ struct BufferTrialResult {
     struct Candidate {
         std::string net;
         std::string master;
+        std::string driver_master;
         unsigned loads = 0;
         // Driver-only estimate, not a prediction of global WNS improvement.
         float predicted_driver_gain = 0;
@@ -149,6 +150,11 @@ class BufferRepairer {
     static BufferRepairResult run(odb::dbBlock* block, sta::dbSta* sta,
                                   const std::function<void()>& refresh,
                                   const PathSearchOptions& options = {},
+                                  const BufferRuntime& runtime = {});
+    static BufferRepairResult run(odb::dbBlock* block, sta::dbSta* sta,
+                                  const std::function<void()>& refresh,
+                                  rsz::Resizer* resizer,
+                                  const PathSearchOptions& options,
                                   const BufferRuntime& runtime = {});
     static BufferRepairResult run(odb::dbBlock* block, sta::dbSta* sta,
                                   const std::function<void()>& refresh,
