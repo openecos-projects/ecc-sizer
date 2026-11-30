@@ -182,12 +182,20 @@ DesignSession::DesignSession(const DesignInputs& inputs) : inputs_(inputs) {
     design_ = std::make_unique<ord::Design>(tech_.get());
     // Bind OpenROAD/STA's Tcl context once; subsequent calls check Tcl status.
     design_->evalTclString("");
+    // Synopsys SDC compatibility shim: ECC pre_CTS/post_CTS SDCs call
+    // `remove_propagated_clock [all_clocks]`, whereas OpenSTA names it
+    // `unset_propagated_clock`.
+    design_->evalTclString(
+        "if {[llength [info commands remove_propagated_clock]] == 0} {"
+        "  proc remove_propagated_clock {args} { unset_propagated_clock {*}$args }"
+        "}");
     if (!inputs.script.empty()) {
         command({"source", inputs.script});
     } else {
-        for (const auto& path : inputs.lef) {
-            command({"read_lef", path});
-        }
+        // Load Liberty libraries BEFORE LEFs so dbNetwork::makeCell() links
+        // dbMaster/dbMTerm pointers across ALL corners (typ + min), preventing
+        // checkLibertyCellsWithoutLef() (ORD-2056) from marking min-corner
+        // cells as dont-use.
         if (!inputs.min_liberty.empty()) {
             auto* sta = timing();
             sta->makeScenes({"typ", "min"});
@@ -215,6 +223,9 @@ DesignSession::DesignSession(const DesignInputs& inputs) : inputs_(inputs) {
             for (const auto& path : inputs.liberty) {
                 command({"read_liberty", path});
             }
+        }
+        for (const auto& path : inputs.lef) {
+            command({"read_lef", path});
         }
         if (!inputs.odb.empty()) {
             design_->readDb(inputs.odb);

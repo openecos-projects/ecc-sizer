@@ -380,6 +380,7 @@ read_spef {{{spef}}}
         output = self.run_sizer("-env", "hold.env_file", "-f", "hold.cmd_file")
         self.assertIn("hold finished", output)
         self.assertIn("dual_corner_slack", output)
+        self.assertNotIn("  BUF_X1\n", output)
         self.assertTrue((self.work / "hold_out.def.gz").is_file())
         self.assertTrue((self.work / "hold_out.v.gz").is_file())
 
@@ -439,6 +440,27 @@ read_spef {{{spef}}}
         self.assertIn("sens-setup finished", output)
         self.assertIn("sens-power finished", output)
         self.assertTrue((self.work / "sens-flow.odb").is_file())
+
+    def test_synopsys_remove_propagated_clock_sdc_shim(self):
+        seed_prefix = self.work / "shim_seed"
+        self.run_sizer(self.script, "--threads", "1", "--flow", "legalize",
+                       "--output", seed_prefix)
+        pre_sdc = self.work / "pre_cts.sdc"
+        pre_sdc.write_text(
+            f"source {{{SDC}}}\n"
+            f"remove_propagated_clock [all_clocks]\n"
+        )
+        post_sdc = self.work / "post_cts.sdc"
+        post_sdc.write_text(
+            f"source {{{pre_sdc}}}\n"
+            f"set_propagated_clock [all_clocks]\n"
+        )
+        output = self.run_sizer(
+            "--def", str(seed_prefix) + ".def", "--lef", TECH,
+            "--lib", LIB, "--sdc", post_sdc, "--flow", "legalize",
+            "--threads", "1", "--output", self.work / "shim_out")
+        self.assertIn("legalize finished", output)
+        self.assertTrue((self.work / "shim_out.odb").is_file())
 
 
 if __name__ == "__main__":
