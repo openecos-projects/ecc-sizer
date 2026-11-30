@@ -44,6 +44,13 @@ void operator delete(void* ptr, std::size_t) noexcept
 int main(int argc, char** argv)
 {
   const std::string_view mode = argc == 2 ? argv[1] : "";
+  if (mode == "null-without-initialize") {
+    ecc::replay::Session empty(nullptr);
+    empty.capture("null_block");
+    empty.capture(nullptr);
+  } else {
+    ecc::replay::initialize();
+  }
   auto* db = odb::dbDatabase::create();
   auto* tech = odb::dbTech::create(db, "tech");
   auto* layer = odb::dbTechLayer::create(tech, "M1", odb::dbTechLayerType::ROUTING);
@@ -110,6 +117,8 @@ int main(int argc, char** argv)
     moved->findITerm("A")->connect(other_net);
     odb::dbInst::destroy(removed);
     renamed->rename("new_name");
+    if (mode == "null-without-initialize")
+      session.capture(nullptr);
     session.capture("changed");
     moved->setLocation(0, 0);
     session.capture("next_stage");

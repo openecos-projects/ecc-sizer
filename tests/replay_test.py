@@ -45,7 +45,7 @@ with tempfile.TemporaryDirectory() as temporary:
     subprocess.run([sys.argv[1]], env=env, cwd=root, check=True)
     assert not list(root.rglob("*.tmp"))
 
-    for index, offset in enumerate(("", "not_a_number", "12ns", "9" * 30)):
+    for index, offset in enumerate(("", "not_a_number", "12ns", "9" * 30, "-123456")):
         directory = root / f"offset-{index}"
         directory.mkdir()
         env.update(ECC_REPLAY_CAPTURE_DIR=str(directory), ECC_REPLAY_OFFSET_NS=offset)
@@ -55,7 +55,27 @@ with tempfile.TemporaryDirectory() as temporary:
         expected = [directory / f"sizer-0-{seq}.json" for seq in range(2)]
         assert sorted(directory.iterdir()) == expected
         for seq, path in enumerate(expected):
-            assert json.loads(path.read_text())["sequence"] == seq
+            frame = json.loads(path.read_text())
+            assert frame["sequence"] == seq
+            assert frame["elapsed_ns"] >= 0
+
+    for label, offset, mode in (
+        ("max-offset", 2**63 - 1, []),
+        ("null-without-initialize", 123456, ["null-without-initialize"]),
+    ):
+        directory = root / label
+        directory.mkdir()
+        env.update(ECC_REPLAY_CAPTURE_DIR=str(directory), ECC_REPLAY_OFFSET_NS=str(offset))
+        result = subprocess.run(
+            [sys.argv[1], *mode], env=env, cwd=root, check=True, capture_output=True,
+        )
+        assert b"invalid ECC_REPLAY_OFFSET_NS" not in result.stderr
+        expected = [directory / f"sizer-{offset}-{seq}.json" for seq in range(2)]
+        assert sorted(directory.iterdir()) == expected
+        frames = [json.loads(path.read_text()) for path in expected]
+        assert [frame["phase"] for frame in frames] == ["changed", "next_stage"]
+        assert "inst:moved" in frames[0]["objects"]
+        assert all(offset <= frame["elapsed_ns"] <= 2**63 - 1 for frame in frames)
 
     # A fatal rename failure trips the process-wide circuit breaker.
     directory = root / "rename-failure"
