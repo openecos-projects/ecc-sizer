@@ -1,4 +1,4 @@
-"""Verify committed OpenDB stage patches and writer failure handling."""
+"""Verify OpenDB algorithm-state patches and writer failure handling."""
 import json
 import os
 from pathlib import Path
@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as temporary:
     assert [f["sequence"] for f in frames] == list(range(2))
     patch, next_stage = frames
     assert (patch["phase"], patch["scope"], patch["state_domain"]) == (
-        "changed", "patch", "native_committed"
+        "design_repair_complete", "patch", "algorithm_state"
     )
     assert set(patch["objects"]) == {
         "inst:inserted", "inst:moved", "inst:new_name", "inst:resized", "inst:rewired"
@@ -35,7 +35,9 @@ with tempfile.TemporaryDirectory() as temporary:
     assert patch["objects"]["inst:rewired"]["pins"]["A"]["net"] == "other"
     assert patch["objects"]["inst:new_name"]["name"] == "new_name"
     assert patch["remove"] == ["inst:old_name", "inst:removed"]
-    assert next_stage["phase"] == "next_stage"
+    assert (next_stage["phase"], next_stage["scope"], next_stage["state_domain"]) == (
+        "setup_repair_complete", "patch", "algorithm_state"
+    )
     assert set(next_stage["objects"]) == {"inst:moved"}
     assert next_stage["objects"]["inst:moved"]["bbox"] == [0, 0, 100, 100]
     assert next_stage["objects"]["inst:moved"]["pins"]["A"] == {"net": "other", "position": [15, 15]}
@@ -73,7 +75,9 @@ with tempfile.TemporaryDirectory() as temporary:
         expected = [directory / f"sizer-{offset}-{seq}.json" for seq in range(2)]
         assert sorted(directory.iterdir()) == expected
         frames = [json.loads(path.read_text()) for path in expected]
-        assert [frame["phase"] for frame in frames] == ["changed", "next_stage"]
+        assert [frame["phase"] for frame in frames] == [
+            "design_repair_complete", "setup_repair_complete",
+        ]
         assert "inst:moved" in frames[0]["objects"]
         assert all(offset <= frame["elapsed_ns"] <= 2**63 - 1 for frame in frames)
 

@@ -308,7 +308,7 @@ class Session::Changes : public odb::dbBlockCallBackObj {
                 return;
             std::sort(objects.begin(), objects.end());
             std::sort(removed.begin(), removed.end());
-            write(phase, "native_committed", "patch", [&](std::ostream& stream) {
+            write(phase, "algorithm_state", "patch", [&](std::ostream& stream) {
                 stream << ",\"objects\":{";
                 bool first = true;
                 for(const auto& [name, inst] : objects) {

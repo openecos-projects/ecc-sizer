@@ -119,9 +119,9 @@ int main(int argc, char** argv)
     renamed->rename("new_name");
     if (mode == "null-without-initialize")
       session.capture(nullptr);
-    session.capture("changed");
+    session.capture("design_repair_complete");
     moved->setLocation(0, 0);
-    session.capture("next_stage");
+    session.capture("setup_repair_complete");
     moved->setLocation(10, 20);
     moved->setLocation(0, 0);
     moved->findITerm("A")->connect(original_net);
