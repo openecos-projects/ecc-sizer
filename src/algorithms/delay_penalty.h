@@ -12,6 +12,10 @@
 
 namespace ecc {
 
+// True when a buffer cell name matches hold-delay cell naming conventions
+// (e.g. DLY1X6H7R, DEL1, DELAY_X1, *_DLY*).
+bool isDelayCellName(const std::string& name);
+
 // Discrete buffer descriptor for Alpert/Chu/Hu (ISPD'02) DAP precomputation.
 // Units: input_cap and max_cap in Farads, area_um2 in um^2,
 // evaluate(load_cap_F, in_slew_s) -> {delay_s, out_slew_s}.
@@ -113,12 +117,16 @@ DelayPenaltyTable buildDelayPenaltyTable(
         if (!buf.master || !buf.cell || !buf.input || !buf.output) {
             continue;
         }
+        const std::string name = buf.master->getName();
+        if (isDelayCellName(name)) {
+            continue;
+        }
         const double cin = static_cast<double>(buf.input->capacitance());
         if (!std::isfinite(cin) || cin <= 0.0) {
             continue;
         }
         DapBufferModel spec;
-        spec.name = buf.master->getName();
+        spec.name = name;
         spec.input_cap = cin;
         spec.area_um2 = buf.area / dbu_sq;
         spec.max_cap = std::isfinite(buf.max_cap) && buf.max_cap > 0.0

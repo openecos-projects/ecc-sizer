@@ -24,6 +24,9 @@ class dbNetwork;
 namespace rsz {
 class Resizer;
 } // namespace rsz
+namespace ecc::detail {
+class CellCandidates;
+} // namespace ecc::detail
 namespace ecc {
 // Mutable progress shared by the candidate policy and the repair runner.
 // Repair owns the committed metrics; scheduling only updates its counters.
@@ -284,6 +287,18 @@ class PathPolicy {
                                 rsz::Resizer* resizer = nullptr);
     const DelayPenaltyTable& dapTable(const detail::DesignAnalysis& analysis,
                                       double dbu_per_micron);
+    detail::CellCandidates& cellCandidates(detail::DesignAnalysis& analysis,
+                                           sta::dbSta* sta);
+    struct SetupBufferEntry {
+        detail::CellModel model;
+        float cap_limit = 0;
+        float fanout_limit = 0;
+        float slew_limit = 0;
+    };
+    const std::vector<SetupBufferEntry>&
+    setupBuffers(const detail::DesignAnalysis& analysis, sta::dbSta* sta);
+    struct GrCache;
+    GrCache& grCache();
     bool reuseRejections() const;
     void beginCollection();
     bool hasFailure(const PathBufferCandidate& candidate) const;
@@ -320,6 +335,9 @@ class PathPolicy {
     std::vector<PathBufferCandidate> electrical_reserve;
     // Precomputed once per library when options.use_dap is true.
     std::optional<DelayPenaltyTable> dap_table;
+    std::unique_ptr<detail::CellCandidates> cell_candidates;
+    std::optional<std::vector<SetupBufferEntry>> setup_buffers;
+    std::unique_ptr<GrCache> gr_cache;
 };
 
 struct PathGainThreshold {

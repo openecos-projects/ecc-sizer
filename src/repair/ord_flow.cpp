@@ -52,6 +52,7 @@ void reportHoldSlacks(DesignSession& session, const char* label) {
 void runOrdDesign(DesignSession& session, const OrdFlowSettings& settings,
                   const std::function<void()>& place_and_refresh) {
     settings.validate();
+    session.prepareForOpenRoadRepair();
     session.command({"repair_design", "-slew_margin", formatMargin(settings.slew_margin),
                      "-cap_margin", formatMargin(settings.cap_margin), "-verbose"});
     session.reconnectSupplies();
@@ -63,6 +64,7 @@ void runOrdDesign(DesignSession& session, const OrdFlowSettings& settings,
 void runOrdSetup(DesignSession& session, const OrdFlowSettings& settings,
                  const std::function<void()>& place_and_refresh) {
     settings.validate();
+    session.prepareForOpenRoadRepair();
     session.command({"repair_timing", "-setup", "-setup_margin",
                      formatMargin(settings.setup_margin), "-skip_pin_swap", "-verbose"});
     session.reconnectSupplies();
@@ -77,6 +79,7 @@ void runOrdHold(DesignSession& session, const HoldRepairSettings& settings,
     const std::string margin = formatMargin(settings.margin);
     reportHoldSlacks(session, "before");
     for (unsigned pass = 0; pass < 2; ++pass) {
+        session.prepareForOpenRoadRepair();
         session.command({"repair_timing", "-hold", "-hold_margin", margin,
                          "-skip_pin_swap", "-verbose"});
         session.reconnectSupplies();

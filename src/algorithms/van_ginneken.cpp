@@ -230,7 +230,8 @@ std::vector<VgCandidate> runVg(const rsz::BufferedNetPtr& node, rsz::Resizer* re
                     continue;
                 }
                 auto* master = resizer->dbNetwork()->staToDb(buffer);
-                if (std::find(constraints.excluded_masters.begin(),
+                if (!master || isDelayCellName(master->getName()) ||
+                    std::find(constraints.excluded_masters.begin(),
                               constraints.excluded_masters.end(),
                               master) != constraints.excluded_masters.end()) {
                     continue;
@@ -349,7 +350,8 @@ void collectCudaBuffers(VgForest& forest, rsz::Resizer* resizer,
             continue;
         }
         auto* master = resizer->dbNetwork()->staToDb(cell);
-        if (std::find(constraints.excluded_masters.begin(),
+        if (!master || isDelayCellName(master->getName()) ||
+            std::find(constraints.excluded_masters.begin(),
                       constraints.excluded_masters.end(),
                       master) != constraints.excluded_masters.end()) {
             continue;

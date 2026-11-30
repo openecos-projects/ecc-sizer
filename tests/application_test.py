@@ -403,7 +403,7 @@ read_spef {{{spef}}}
         self.assertTrue((self.work / "preplace_out.def.gz").is_file())
         self.assertTrue((self.work / "preplace_out.v.gz").is_file())
 
-        # 4. Default ECC Post-CTS setup flow (sens-setup, sens-power, ord-design, path, legalize).
+        # 4. Default ECC Post-CTS setup flow (sens-setup, ord-design, path, legalize).
         setup_cmd = self.work / "setup.cmd_file"
         setup_cmd.write_text(
             f"-useOpenSTA\n"
@@ -421,8 +421,6 @@ read_spef {{{spef}}}
         )
         output = self.run_sizer("-env", "design.env_file", "-f", "setup.cmd_file")
         self.assertLess(output.index("Starting sens-setup"),
-                        output.index("Starting sens-power"))
-        self.assertLess(output.index("Starting sens-power"),
                         output.index("Starting ord-design"))
         self.assertLess(output.index("Starting ord-design"),
                         output.index("Starting path"))
@@ -440,6 +438,28 @@ read_spef {{{spef}}}
         self.assertIn("sens-setup finished", output)
         self.assertIn("sens-power finished", output)
         self.assertTrue((self.work / "sens-flow.odb").is_file())
+
+    def test_gr_rc_full_pipeline_and_ord_repairs_no_nested_guard(self):
+        with self.script.open("a") as script:
+            script.write("make_tracks\nset_routing_layers -signal metal2-metal6 -clock metal2-metal6\n")
+        output = self.run_sizer(
+            self.script, "--global-routing", "--gr-adjustment", "0.5",
+            "--legalizer", "abacus", "--dp-padding", "1",
+            "--flow", "sens-setup,sens-power,ord-design,ord-setup,path,legalize",
+            "--set", "tolerances.check_hold=false",
+            "--set", "tolerances.check_drv=false",
+            "--set", "buffer.path.placement=final",
+            "--set", "buffer.path.verification=final",
+            "--set", "buffer.path.rollback_on_final_placement=false",
+            "--set", "buffer.path.use_dap=true",
+            "--threads", "1", "--output", self.work / "gr-pipeline")
+        for stage in ("sens-setup", "sens-power", "ord-design", "ord-setup",
+                      "path", "legalize"):
+            self.assertIn(f"{stage} finished", output)
+        self.assertNotIn("RSZ-0074", output)
+        self.assertNotIn("GRT-0703", output)
+        self.assertNotIn("GRT-0267", output)
+        self.assertTrue((self.work / "gr-pipeline.odb").is_file())
 
     def test_synopsys_remove_propagated_clock_sdc_shim(self):
         seed_prefix = self.work / "shim_seed"

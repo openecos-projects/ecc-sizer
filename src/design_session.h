@@ -73,12 +73,16 @@ class DesignSession {
     rsz::BufferedNetPtr makeBufferedNet(const sta::Pin* drvr_pin,
                                         const sta::Scene* scene = nullptr) const;
     void refresh();
+    void refreshTimingOnly();
     void refreshFullGlobalRouting();
+    void suspendIncrementalGr();
+    void prepareForOpenRoadRepair();
     void reconnectSupplies();
     void write(const std::string& prefix) const;
 
   private:
     void configureRoutingLayers();
+    void runFullGlobalRouting(bool attach_incremental_guard);
     class GrMoveObserver;
     std::unique_ptr<ord::Tech> tech_;
     std::unique_ptr<ord::Design> design_;
@@ -87,6 +91,7 @@ class DesignSession {
     DesignInputs inputs_;
     bool script_spef_ = false;
     bool gr_initialized_ = false;
+    bool gr_clean_ = false;
     bool opendp_grid_initialized_ = false;
     unsigned baseline_missing_supplies_ = 0;
 };

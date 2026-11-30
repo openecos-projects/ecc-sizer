@@ -199,3 +199,28 @@ TEST(DelayPenaltyTest, EmptyLibraryDegradesGracefully) {
     // Area penalty still applies even without buffers.
     EXPECT_NEAR(table.penaltyDelta(10e-15, 2e-15, 5.0, 1.0, 2.0), 8.0e-12, 1e-18);
 }
+
+TEST(DelayPenaltyTest, FiltersDelayCellsByNameAndOutlierDelay) {
+    EXPECT_TRUE(ecc::isDelayCellName("DLY1X6H7R"));
+    EXPECT_TRUE(ecc::isDelayCellName("DLY4X2H7L"));
+    EXPECT_TRUE(ecc::isDelayCellName("DEL_X1"));
+    EXPECT_TRUE(ecc::isDelayCellName("CLK_DELAY_X2"));
+    EXPECT_FALSE(ecc::isDelayCellName("BUFX0P5H7L"));
+    EXPECT_FALSE(ecc::isDelayCellName("BUF_X1"));
+
+    auto lib = makeSyntheticLibrary();
+    const auto baseline = ecc::DelayPenaltyTable::build(lib);
+    ASSERT_TRUE(baseline.valid());
+
+    // Add both named hold-delay cells (with tiny input cap!) and an unnamed
+    // 10x slower hold-delay cell; neither should corrupt cMin() or D(C_L).
+    auto named_dly = makeSyntheticBuffer("DLY1X6H7R", 0.5, 10.0);
+    auto unnamed_dly = makeSyntheticBuffer("SPECIAL_BUF_X0P5", 0.5, 10.0);
+    lib.push_back(named_dly);
+    lib.push_back(unnamed_dly);
+    const auto filtered = ecc::DelayPenaltyTable::build(lib);
+    ASSERT_TRUE(filtered.valid());
+    EXPECT_DOUBLE_EQ(filtered.cMin(), baseline.cMin());
+    EXPECT_EQ(filtered.bufferCount(), baseline.bufferCount());
+    EXPECT_NEAR(filtered.query(20e-15), baseline.query(20e-15), 1e-18);
+}

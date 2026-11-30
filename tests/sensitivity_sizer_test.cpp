@@ -562,4 +562,69 @@ TEST_F(SensitivitySizerTest,
     }
 }
 
+// Verify SensitivitySetupRepairer upgrades critical HVT -> LVT at zero area
+// cost and bounds per-pass rejected backoff trials cleanly.
+TEST_F(SensitivitySizerTest, SensitivitySetupVtUpgradeAndBoundedBackoff) {
+    readVtPowerDesign();
+    const float orig_out0_delay = dialPortSlack("out0", -0.05e-9f);
+    setPortMaxOutputDelay("out1", 0.0f);
+    setPortMaxOutputDelay("out2", 0.0f);
+    refreshTiming();
+
+    auto* driver = block_->findInst("driver");
+    ASSERT_NE(driver, nullptr);
+    ASSERT_EQ(driver->getMaster()->getName(), "VTBUF_H");
+
+    // 1. Bounded backoff: if every trial degrades timing, rejections must be
+    // capped by max_rejections_per_pass without resetting wave width.
+    {
+        auto* orig_master = driver->getMaster();
+        ecc::SensitivitySetupOptions options;
+        options.run_fwd_fix_slew = false;
+        options.common.vt_suffixes = {"_H", "_L"};
+        options.common.actions.load_downsize = false;
+        options.max_passes = 3;
+        options.batch_size = 8;
+        options.max_rejections_per_pass = 4;
+        options.max_trials = 50;
+        options.final_legalize = false;
+
+        const auto always_worse_refresh = [&]() {
+            const bool swapped = driver->getMaster() != orig_master;
+            setPortMaxOutputDelay(
+                "out0", swapped ? orig_out0_delay + 0.20e-9f : orig_out0_delay);
+            refreshTiming();
+        };
+
+        const auto res = ecc::SensitivitySetupRepairer::run(
+            block_, sta_.get(), always_worse_refresh, options, runtime_);
+        ASSERT_TRUE(res.ok) << res.message;
+        EXPECT_EQ(res.accepted_batches, 0u);
+        EXPECT_LE(res.rejected_batches, options.max_rejections_per_pass);
+        EXPECT_EQ(driver->getMaster(), orig_master);
+        EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+    }
+
+    // 2. Normal timing refresh: driver upgrades VTBUF_H -> VTBUF_L with zero
+    // area growth and positive Setup WNS improvement.
+    {
+        ecc::SensitivitySetupOptions options;
+        options.run_fwd_fix_slew = false;
+        options.common.vt_suffixes = {"_H", "_L"};
+        options.common.actions.load_downsize = false;
+        options.final_legalize = false;
+
+        const auto res = ecc::SensitivitySetupRepairer::run(
+            block_, sta_.get(), [&]() { refreshTiming(); }, options, runtime_);
+        ASSERT_TRUE(res.ok) << res.message;
+        EXPECT_GT(res.accepted_batches, 0u);
+        EXPECT_GT(res.vt_swaps, 0u);
+        EXPECT_GT(res.after.setup_wns, res.before.setup_wns);
+        EXPECT_DOUBLE_EQ(res.after.area, res.before.area);
+        EXPECT_EQ(driver->getMaster()->getName(), "VTBUF_L");
+        EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+        db_network_->checkAxioms();
+    }
+}
+
 } // namespace

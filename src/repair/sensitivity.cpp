@@ -51,6 +51,35 @@ struct PredictionEpochGuard {
     ~PredictionEpochGuard() { analysis.endTimingPredictionEpoch(); }
 };
 
+bool isDelayMaster(const odb::dbMaster* master) {
+    if (!master) {
+        return false;
+    }
+    const char* name = master->getConstName();
+    if (!name || !name[0] || !name[1] || !name[2]) {
+        return false;
+    }
+    auto upper = [](char c) {
+        return (c >= 'a' && c <= 'z') ? static_cast<char>(c - 'a' + 'A') : c;
+    };
+    const char c0 = upper(name[0]);
+    const char c1 = upper(name[1]);
+    const char c2 = upper(name[2]);
+    return (c0 == 'D' && c1 == 'L' && c2 == 'Y') ||
+           (c0 == 'D' && c1 == 'E' && c2 == 'L');
+}
+
+bool isVtChange(const DesignAnalysis& analysis, odb::dbMaster* from,
+                odb::dbMaster* to) {
+    if (!from || !to || from == to) {
+        return false;
+    }
+    if (analysis.isVtSwap(from, to)) {
+        return true;
+    }
+    return analysis.hasAutoVt() && analysis.vtRank(from) != analysis.vtRank(to);
+}
+
 void checkFiniteNonNegative(const char* name, double value) {
     if (!std::isfinite(value) || value < 0.0) {
         throw std::invalid_argument(std::string(name) +
@@ -569,8 +598,11 @@ computeCriticalityWeights(sta::dbSta* sta, float worst_setup_wns) {
         const double n_paths = std::sqrt(nf * nt);
         const double slack_ratio =
             std::clamp(double(it_s->second) / wns_denom, 0.0, 1.0);
-        const double w =
-            (1.0 + std::log(1.0 + n_paths)) * (0.25 + 0.75 * slack_ratio * slack_ratio);
+        // Strongly prioritize WNS-critical paths while weighting shared TNS bottlenecks.
+        const double slack_term = 0.05 + 0.95 * std::pow(slack_ratio, 4.0);
+        const double wns_boost = (slack_ratio >= 0.85) ? 4.0 : 1.0;
+        const double path_term = 1.0 + 0.5 * std::log(1.0 + n_paths);
+        const double w = wns_boost * path_term * slack_term;
         auto [it_w, inserted] = weights.try_emplace(net, w);
         if (!inserted) {
             it_w->second = std::max(it_w->second, w);
@@ -629,21 +661,35 @@ TimingQuickMetrics queryQuickTiming(sta::dbSta* sta) {
     return m;
 }
 
-bool quickSetupImproved(const DesignMetrics& before, const TimingQuickMetrics& after,
-                        float min_improvement, const RepairTolerances& tolerances) {
-    const float tns_tol = detail::tnsTolerance(before.setup_tns, tolerances);
-    const bool non_reg =
-        after.setup_wns + tolerances.wns_absolute >= before.setup_wns &&
-        after.setup_tns + tns_tol >= before.setup_tns &&
-        (!tolerances.check_hold ||
-         (after.hold_wns + tolerances.wns_absolute >= before.hold_wns &&
-          after.hold_tns + detail::tnsTolerance(before.hold_tns, tolerances) >=
-              before.hold_tns));
-    if (!non_reg) {
-        return false;
+bool setupWaveImproved(float before_wns, float before_tns, float before_hold_wns,
+                       float before_hold_tns, float after_wns, float after_tns,
+                       float after_hold_wns, float after_hold_tns,
+                       float min_improvement, float wns_noise_tolerance,
+                       const RepairTolerances& tolerances) {
+    if (tolerances.check_hold) {
+        const float hold_tns_tol = detail::tnsTolerance(before_hold_tns, tolerances);
+        if (after_hold_wns + tolerances.wns_absolute < before_hold_wns ||
+            after_hold_tns + hold_tns_tol < before_hold_tns) {
+            return false;
+        }
     }
-    return after.setup_wns > before.setup_wns + min_improvement ||
-           after.setup_tns > before.setup_tns + std::max(min_improvement, tns_tol);
+    const float tns_tol = detail::tnsTolerance(before_tns, tolerances);
+    const float wns_guard = std::max(tolerances.wns_absolute, wns_noise_tolerance);
+    const bool wns_improved =
+        after_wns > before_wns + min_improvement && after_tns + tns_tol >= before_tns;
+    const bool tns_improved =
+        after_tns > before_tns + std::max(min_improvement, tns_tol) &&
+        after_wns + wns_guard >= before_wns;
+    return wns_improved || tns_improved;
+}
+
+bool quickSetupImproved(const DesignMetrics& before, const TimingQuickMetrics& after,
+                        float min_improvement, float wns_noise_tolerance,
+                        const RepairTolerances& tolerances) {
+    return setupWaveImproved(before.setup_wns, before.setup_tns, before.hold_wns,
+                             before.hold_tns, after.setup_wns, after.setup_tns,
+                             after.hold_wns, after.hold_tns, min_improvement,
+                             wns_noise_tolerance, tolerances);
 }
 
 // Phase A: Forward levelized slew/cap repair via in-place sizing (NO buffers).
@@ -816,23 +862,42 @@ void runFwdFixSlewPhase(odb::dbBlock* block, sta::dbSta* sta,
                     eff_state.capacitance = reduced_cap;
                     const char* driver_port_name =
                         state.driver->getMTerm()->getConstName();
+                    const float net_slack = float(sta->slack(
+                        network->dbToSta(state.driver), sta::RiseFallBoth::riseFall(),
+                        sta->scenes(), sta::MinMax::max()));
+                    const bool setup_critical =
+                        std::isfinite(net_slack) && net_slack < 0.0f;
+                    const int orig_vt_rank = analysis.vtRank(original.cell);
 
                     const CellModel* chosen = nullptr;
                     // First try candidates passing full margin load check; pick
-                    // smallest area (then lowest leakage / drive rank).
+                    // smallest area (prefer faster VT on negative-slack nets,
+                    // lower leakage VT on positive-slack nets).
                     auto feasible = cells.jointResize(eff_state, /*allow_downsize=*/false,
                                                       /*check_load=*/true);
                     if (!feasible.empty()) {
                         for (const auto* cand : feasible) {
+                            if (isDelayMaster(cand->master)) {
+                                continue;
+                            }
+                            if (setup_critical && analysis.hasAutoVt() &&
+                                analysis.vtRank(cand->cell) < orig_vt_rank) {
+                                continue;
+                            }
                             const double add_area = cand->area - original.area;
                             if (result.after.area + planned_area + add_area >
                                 area_limit) {
                                 continue;
                             }
+                            const bool better_vt =
+                                chosen &&
+                                (setup_critical
+                                     ? analysis.vtRank(cand->cell) >
+                                           analysis.vtRank(chosen->cell)
+                                     : analysis.vtRank(cand->cell) <
+                                           analysis.vtRank(chosen->cell));
                             if (!chosen || cand->area < chosen->area ||
-                                (cand->area == chosen->area &&
-                                 analysis.vtRank(cand->cell) <
-                                     analysis.vtRank(chosen->cell))) {
+                                (cand->area == chosen->area && better_vt)) {
                                 chosen = cand;
                             }
                         }
@@ -864,6 +929,13 @@ void runFwdFixSlewPhase(odb::dbBlock* block, sta::dbSta* sta,
                         const CellModel* best_partial = nullptr;
                         float best_reduction = 0.02f;
                         for (const auto* cand : all_cands) {
+                            if (isDelayMaster(cand->master)) {
+                                continue;
+                            }
+                            if (setup_critical && analysis.hasAutoVt() &&
+                                analysis.vtRank(cand->cell) < orig_vt_rank) {
+                                continue;
+                            }
                             const double add_area = cand->area - original.area;
                             if (result.after.area + planned_area + add_area >
                                 area_limit) {
@@ -911,8 +983,8 @@ void runFwdFixSlewPhase(odb::dbBlock* block, sta::dbSta* sta,
                     if (chosen && wave.size() < options.fwd_slew_batch_size) {
                         const double add_area = chosen->area - original.area;
                         wave.push_back({driver_inst, chosen->master, add_area,
-                                        analysis.isVtSwap(driver_inst->getMaster(),
-                                                          chosen->master),
+                                        isVtChange(analysis, driver_inst->getMaster(),
+                                                   chosen->master),
                                         false});
                         touched_insts.insert(driver_inst);
                         planned_area += add_area;
@@ -926,10 +998,12 @@ void runFwdFixSlewPhase(odb::dbBlock* block, sta::dbSta* sta,
             }
 
             // Verify wave in batches with OpenSTA exact incremental timing (NO
-            // per-trial legalization) and binary backoff on rejection.
+            // per-trial legalization) and bounded binary backoff on rejection.
             size_t cursor = 0;
             size_t width = wave.size();
-            while (cursor < wave.size()) {
+            unsigned wave_rejections = 0;
+            constexpr unsigned kMaxFwdWaveRejections = 8;
+            while (cursor < wave.size() && wave_rejections < kMaxFwdWaveRejections) {
                 const size_t end = std::min(cursor + width, wave.size());
                 EcoTransaction transaction(block);
                 unsigned resized = 0, downsized = 0, vt = 0;
@@ -977,11 +1051,12 @@ void runFwdFixSlewPhase(odb::dbBlock* block, sta::dbSta* sta,
                 } else {
                     transaction.rollback();
                     needs_refresh = true;
+                    ++wave_rejections;
                     if (width > 1) {
                         width = std::max<size_t>(1, width / 2);
                     } else {
                         ++cursor;
-                        width = wave.size() - cursor;
+                        width = 1;
                     }
                 }
             }
@@ -1047,7 +1122,6 @@ buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cel
     };
 
     PredictionEpochGuard epoch(analysis);
-    const bool check_load = options.common.tolerances.check_drv;
 
     for (const auto& state : states) {
         const auto w_it = weights.find(state.net);
@@ -1067,8 +1141,12 @@ buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cel
         const bool sequential = original.cell && original.cell->hasSequentials();
         const bool allow_clock_input =
             sequential && options.common.allow_sequential_resize;
+        const int orig_vt_rank = analysis.vtRank(original.cell);
 
         // 1. Joint (Drive, VT) driver resize (including FFs when enabled).
+        // Pass check_load=false so LVT upgrades and upsizes are NOT blocked on
+        // nets with pre-existing slew/cap violations before ord-design; batch
+        // acceptance still enforces drvNonRegressing when check_drv is true.
         if (options.common.actions.resize && original.cell &&
             !driver_inst->isFixed() && !driver_inst->isDoNotTouch() &&
             !analysis.resizeExcluded(driver_inst) &&
@@ -1076,10 +1154,17 @@ buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cel
             !original.cell->isClockGate() && !original.cell->isIsolationCell() &&
             !original.cell->isLevelShifter() &&
             !hasProtectedPins(sta, driver_inst, allow_clock_input)) {
-            auto replacements =
-                cells.jointResize(state, /*allow_downsize=*/false, check_load);
+            auto replacements = cells.jointResize(state, /*allow_downsize=*/false,
+                                                  /*check_load=*/false);
             const double unit_area = std::max(original.area, 1.0);
             for (const auto* cand : replacements) {
+                if (isDelayMaster(cand->master)) {
+                    continue;
+                }
+                const int cand_vt_rank = analysis.vtRank(cand->cell);
+                if (analysis.hasAutoVt() && cand_vt_rank < orig_vt_rank) {
+                    continue; // Never downgrade VT on a negative-slack driver.
+                }
                 if (options.max_drive_step > 0) {
                     const unsigned step = driveStepDistance(
                         analysis, driver_inst->getMaster(), cand->master, replacements);
@@ -1093,15 +1178,18 @@ buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cel
                     continue;
                 }
                 const double added_area = cand->area - original.area;
-                // Pure VT swaps (added_area <= 0) get lower area_cost (0.5),
-                // naturally prioritizing zero-area VT upgrades over large upsizes.
+                const bool vt_changed =
+                    isVtChange(analysis, driver_inst->getMaster(), cand->master);
+                // Same-footprint faster-VT swaps (added_area <= 0) cause zero
+                // placement displacement and get top sensitivity priority.
+                const bool zero_area_vt =
+                    added_area <= 0.0 &&
+                    (analysis.hasAutoVt() ? (cand_vt_rank > orig_vt_rank) : vt_changed);
                 const double area_cost =
-                    0.5 + std::max(0.0, added_area) / unit_area;
+                    zero_area_vt ? 0.15 : (1.0 + std::max(0.0, added_area) / unit_area);
                 const double score = (weight * double(net_gain)) / area_cost;
                 recordBest({driver_inst, cand->master, added_area, score, net_gain,
-                            out_slack,
-                            analysis.isVtSwap(driver_inst->getMaster(), cand->master),
-                            false});
+                            out_slack, vt_changed, false});
             }
         }
 
@@ -1300,6 +1388,9 @@ buildPowerCandidates(DesignAnalysis& analysis, detail::CellCandidates& cells,
         PowerSwapCandidate best_cand;
 
         for (const auto* cand : replacements) {
+            if (isDelayMaster(cand->master)) {
+                continue;
+            }
             if (cand->area > orig_area) {
                 continue; // Never grow area during power recovery.
             }
@@ -1403,6 +1494,7 @@ void SensitivitySetupOptions::validate() const {
         checkFiniteNonNegative("max_area_growth", *max_area_growth);
     }
     checkFiniteNonNegative("min_improvement", min_improvement);
+    checkFiniteNonNegative("wns_noise_tolerance", wns_noise_tolerance);
     if (!std::isfinite(side_load_slack_margin)) {
         throw std::invalid_argument("side_load_slack_margin must be finite");
     }
@@ -1492,6 +1584,7 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             std::set<std::vector<size_t>> rejected_edits;
             size_t cursor = 0;
             size_t width = std::min(size_t(options.batch_size), plans.size());
+            unsigned pass_rejections = 0;
             bool accepted = false;
 
             const auto backoff = [&]() {
@@ -1501,11 +1594,15 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         std::max<size_t>(1, size_t(std::floor(width * options.batch_backoff))));
                 } else {
                     ++cursor;
-                    width = std::min(size_t(options.batch_size), plans.size() - cursor);
+                    // Keep probing individual top candidates without resetting
+                    // width back to batch_size (prevents O(N*log(B)) thrashing).
+                    width = 1;
                 }
             };
 
-            while (cursor < plans.size() && trials_available()) {
+            while (cursor < plans.size() && trials_available() &&
+                   (options.max_rejections_per_pass == 0 ||
+                    pass_rejections < options.max_rejections_per_pass)) {
                 std::vector<size_t> selected;
                 std::unordered_set<odb::dbInst*> touched;
                 double planned_area = 0.0;
@@ -1523,7 +1620,7 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 }
                 if (selected.empty()) {
                     cursor += width;
-                    width = std::min(size_t(options.batch_size), plans.size() - cursor);
+                    width = std::min(width, plans.size() - cursor);
                     continue;
                 }
                 if (rejected_edits.contains(selected)) {
@@ -1550,8 +1647,7 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     if (resized == 0) {
                         transaction.rollback();
                         cursor += width;
-                        width =
-                            std::min(size_t(options.batch_size), plans.size() - cursor);
+                        width = std::min(width, plans.size() - cursor);
                         continue;
                     }
 
@@ -1564,6 +1660,7 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     bool batch_ok =
                         new_area <= area_limit &&
                         quickSetupImproved(result.after, quick, options.min_improvement,
+                                           options.wns_noise_tolerance,
                                            options.common.tolerances);
 
                     DesignMetrics after;
@@ -1572,18 +1669,16 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         next_states = inspect(after);
                         batch_ok =
                             after.area <= area_limit &&
-                            detail::timingNonRegressing(result.after, after,
-                                                        options.common.tolerances) &&
                             detail::drvNonRegressing(result.after, after,
                                                      options.common.tolerances) &&
-                            (after.setup_wns >
-                                 result.after.setup_wns + options.min_improvement ||
-                             after.setup_tns >
-                                 result.after.setup_tns +
-                                     std::max(options.min_improvement,
-                                              detail::tnsTolerance(
-                                                  result.after.setup_tns,
-                                                  options.common.tolerances)));
+                            setupWaveImproved(result.after.setup_wns,
+                                              result.after.setup_tns,
+                                              result.after.hold_wns,
+                                              result.after.hold_tns, after.setup_wns,
+                                              after.setup_tns, after.hold_wns,
+                                              after.hold_tns, options.min_improvement,
+                                              options.wns_noise_tolerance,
+                                              options.common.tolerances);
                     }
 
                     if (batch_ok) {
@@ -1602,6 +1697,7 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     needs_refresh = true;
                     rejected_edits.insert(selected);
                     ++result.rejected_batches;
+                    ++pass_rejections;
                     backoff();
                 } catch (const std::exception& error) {
                     result.message = error.what();
@@ -1663,13 +1759,17 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             .count();
     spdlog::debug(
         "SensitivitySetup: fwd_slew={} resized={} downsized={} vt={} "
-        "batches={}/{} WNS={:.4f}->{:.4f}ns TNS={:.4f}->{:.4f}ns ({:.1f}ms)",
+        "batches={}/{} WNS={:.4f}->{:.4f}ns TNS={:.4f}->{:.4f}ns "
+        "(total={:.1f}ms fwd={:.1f}ms cand={:.1f}ms ref={:.1f}ms meas={:.1f}ms "
+        "prep={:.1f}ms)",
         result.fwd_slew_resized, result.resized_cells,
         result.fwd_slew_downsized_loads + result.downsized_loads,
         result.fwd_slew_vt_swaps + result.vt_swaps, result.accepted_batches,
         result.attempted_batches, double(result.before.setup_wns) * 1e9,
         double(result.after.setup_wns) * 1e9, double(result.before.setup_tns) * 1e9,
-        double(result.after.setup_tns) * 1e9, result.elapsed_ms);
+        double(result.after.setup_tns) * 1e9, result.elapsed_ms, result.fwd_slew_ms,
+        result.candidate_ms, result.refresh_ms, result.measure_ms,
+        result.final_prepare_ms);
     return result;
 }
 
@@ -1723,6 +1823,7 @@ SensitivityPowerRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             std::set<std::vector<size_t>> rejected;
             size_t cursor = 0;
             size_t width = std::min(size_t(options.batch_size), plans.size());
+            unsigned pass_rejections = 0;
             bool accepted = false;
 
             const auto backoff = [&]() {
@@ -1732,11 +1833,13 @@ SensitivityPowerRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         std::max<size_t>(1, size_t(std::floor(width * options.batch_backoff))));
                 } else {
                     ++cursor;
-                    width = std::min(size_t(options.batch_size), plans.size() - cursor);
+                    width = 1;
                 }
             };
 
-            while (cursor < plans.size() && trials_available()) {
+            while (cursor < plans.size() && trials_available() &&
+                   (options.max_rejections_per_pass == 0 ||
+                    pass_rejections < options.max_rejections_per_pass)) {
                 std::vector<size_t> selected;
                 std::unordered_set<odb::dbInst*> touched;
                 for (size_t i = cursor; i < std::min(cursor + width, plans.size());
@@ -1747,7 +1850,7 @@ SensitivityPowerRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 }
                 if (selected.empty()) {
                     cursor += width;
-                    width = std::min(size_t(options.batch_size), plans.size() - cursor);
+                    width = std::min(width, plans.size() - cursor);
                     continue;
                 }
                 if (rejected.contains(selected)) {
@@ -1776,8 +1879,7 @@ SensitivityPowerRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     if (downsizes + vt_swaps == 0) {
                         transaction.rollback();
                         cursor += width;
-                        width =
-                            std::min(size_t(options.batch_size), plans.size() - cursor);
+                        width = std::min(width, plans.size() - cursor);
                         continue;
                     }
 
@@ -1844,6 +1946,7 @@ SensitivityPowerRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     needs_refresh = true;
                     rejected.insert(selected);
                     ++result.rejected_batches;
+                    ++pass_rejections;
                     backoff();
                 } catch (const std::exception& error) {
                     result.message = error.what();

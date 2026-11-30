@@ -17,18 +17,23 @@ struct SensitivitySetupOptions {
     unsigned fwd_slew_max_passes = 4;
     unsigned fwd_slew_batch_size = 64;
     // Phase B: Sensitivity-guided timing sizing (2-stage delay gain + path criticality).
-    unsigned max_passes = 12;
-    unsigned max_candidates = 128;
-    unsigned batch_size = 32;
+    unsigned max_passes = 24;
+    unsigned max_candidates = 256;
+    unsigned batch_size = 64;
     double batch_backoff = 0.5;
-    // Absence means unbounded (bounded by max_passes and wave backoff).
-    std::optional<unsigned> max_trials;
+    // Bounded trial budget by default to prevent runaway backoff loops.
+    std::optional<unsigned> max_trials = 160;
+    // Maximum rejected trials within a single pass before concluding the pass.
+    unsigned max_rejections_per_pass = 12;
     // Maximum single-wave drive-strength rank jump (0 = unlimited, rely purely on
     // 2-stage upstream delay penalty). Prevents reckless X0P5 -> X16 jumps.
     unsigned max_drive_step = 4;
     // Unlocked by default (std::nullopt = unlimited area growth) for Post-CTS setup.
     std::optional<double> max_area_growth;
     float min_improvement = 1e-13f;
+    // Practical WNS noise guard (seconds) allowed when a wave delivers strong
+    // TNS improvement, preventing false rejection from sub-ps noise.
+    float wns_noise_tolerance = 2e-12f;
     // Minimum slack for side-load downsize eligibility on violating/critical nets.
     float side_load_slack_margin = 0.0f;
     // If true and runtime.prepare is set, run ONE final legalization + refresh at
@@ -86,6 +91,7 @@ struct SensitivityPowerOptions {
     unsigned batch_size = 32;
     double batch_backoff = 0.5;
     std::optional<unsigned> max_trials = 64;
+    unsigned max_rejections_per_pass = 8;
     // Positive-slack floor required on a driver output to be eligible for recovery.
     float slack_margin = 0.0f;
     double min_relative_improvement = 1e-6;

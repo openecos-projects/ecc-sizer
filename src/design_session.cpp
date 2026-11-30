@@ -34,23 +34,26 @@ namespace ecc {
 class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
   public:
     GrMoveObserver(odb::dbBlock* block, est::EstimateParasitics* estimator,
-                   grt::GlobalRouter* grouter)
-        : estimator_(estimator), grouter_(grouter) {
+                   grt::GlobalRouter* grouter, bool& gr_clean)
+        : estimator_(estimator), grouter_(grouter), gr_clean_(gr_clean) {
         addOwner(block);
     }
     ~GrMoveObserver() override { removeOwner(); }
 
     void inDbInstCreate(odb::dbInst* inst) override {
+        gr_clean_ = false;
         if (inst) {
             watched_.insert(inst);
         }
     }
 
     void inDbInstDestroy(odb::dbInst* inst) override {
+        gr_clean_ = false;
         watched_.erase(inst);
     }
 
     void inDbPostMoveInst(odb::dbInst* inst) override {
+        gr_clean_ = false;
         if (!inst) {
             return;
         }
@@ -68,24 +71,21 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
     }
 
     void inDbInstSwapMasterAfter(odb::dbInst* inst) override {
+        gr_clean_ = false;
         if (!inst) {
             return;
         }
         watched_.insert(inst);
-        if (!estimator_->isIncrementalParasiticsEnabled()) {
-            return;
-        }
-        for (auto* iterm : inst->getITerms()) {
-            if (auto* net = iterm->getNet()) {
-                if (!net->isSpecial()) {
-                    grouter_->addDirtyNet(net);
-                }
-            }
-        }
+        // Do not force IncrementalGRoute re-routing on every master swap;
+        // OpenSTA's dbStaCbk updates cell delay and upstream pin cap against
+        // existing GR parasitics without introducing routing jitter, and
+        // stage-end DreamPlace legalize + refreshFullGlobalRouting() re-routes
+        // cleanly once.
     }
 
     // Catch silent orientation/placement restores performed by OpenDB undoEco
-    // without firing move callbacks.
+    // without firing move callbacks. Master-only changes are excluded so pure
+    // sizing swaps do not trigger noisy GRT re-routing.
     void syncGeometryChanges() {
         if (!estimator_->isIncrementalParasiticsEnabled()) {
             return;
@@ -94,13 +94,14 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
             int x = 0;
             int y = 0;
             inst->getLocation(x, y);
-            const Placement current{x, y, inst->getOrient(), inst->getMaster()};
+            const Placement current{x, y, inst->getOrient()};
             const auto id = inst->getId();
             if (id >= placements_.size()) {
                 placements_.resize(id + 1);
             }
             if (!placements_[id].valid || !(placements_[id] == current)) {
                 if (placements_[id].valid) {
+                    gr_clean_ = false;
                     for (auto* iterm : inst->getITerms()) {
                         if (auto* net = iterm->getNet()) {
                             if (!net->isSpecial()) {
@@ -121,15 +122,14 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
         int x = 0;
         int y = 0;
         odb::dbOrientType orient;
-        odb::dbMaster* master = nullptr;
         bool valid = false;
         bool operator==(const Placement& other) const {
-            return x == other.x && y == other.y && orient == other.orient &&
-                   master == other.master;
+            return x == other.x && y == other.y && orient == other.orient;
         }
     };
     est::EstimateParasitics* estimator_;
     grt::GlobalRouter* grouter_;
+    bool& gr_clean_;
     std::unordered_set<odb::dbInst*> watched_;
     std::vector<Placement> placements_;
 };
@@ -679,13 +679,71 @@ void DesignSession::reconnectSupplies() {
     }
 }
 
-void DesignSession::refreshFullGlobalRouting() {
-    reconnectSupplies();
-    incremental_gr_guard_.reset();
+void DesignSession::suspendIncrementalGr() {
     gr_move_observer_.reset();
+    incremental_gr_guard_.reset();
     gr_initialized_ = false;
     opendp_grid_initialized_ = false;
-    refresh();
+}
+
+void DesignSession::runFullGlobalRouting(bool attach_incremental_guard) {
+    reconnectSupplies();
+    suspendIncrementalGr();
+    auto* estimator = design_->getOpenRoad()->getEstimateParasitics();
+    auto* resizer = design_->getResizer();
+    command({"estimate_parasitics", "-placement"});
+    design_->getGlobalRouter()->clear();
+    configureRoutingLayers();
+    if (inputs_.gr_adjustment >= 0.0) {
+        command({"set_global_routing_layer_adjustment", "*",
+                 std::to_string(inputs_.gr_adjustment)});
+    }
+    command({"global_route", "-allow_congestion"});
+    command({"estimate_parasitics", "-global_routing"});
+    gr_clean_ = true;
+    if (attach_incremental_guard) {
+        if (!block()->getRows().empty()) {
+            design_->getOpendp()->initMacrosAndGrid();
+            opendp_grid_initialized_ = true;
+        }
+        gr_initialized_ = true;
+        gr_move_observer_ = std::make_unique<GrMoveObserver>(
+            block(), estimator, design_->getGlobalRouter(), gr_clean_);
+        incremental_gr_guard_ =
+            std::make_unique<est::IncrementalParasiticsGuard>(estimator);
+    }
+    resizer->invalidateVertexOrdering();
+    timing()->findRequireds();
+}
+
+void DesignSession::prepareForOpenRoadRepair() {
+    reconnectSupplies();
+    if (!inputs_.global_routing || hasExtractedParasitics()) {
+        return;
+    }
+    const bool already_clean = gr_clean_ && gr_initialized_;
+    suspendIncrementalGr();
+    if (!already_clean) {
+        runFullGlobalRouting(/*attach_incremental_guard=*/false);
+    }
+    // OpenROAD repair_design / repair_timing will mutate the netlist under its
+    // own IncrementalParasiticsGuard; routes will be dirty once it finishes.
+    gr_clean_ = false;
+}
+
+void DesignSession::refreshTimingOnly() {
+    gr_clean_ = false;
+    auto* sta = timing();
+    sta->updateTiming(false);
+    sta->findRequireds();
+}
+
+void DesignSession::refreshFullGlobalRouting() {
+    if (inputs_.global_routing && !hasExtractedParasitics()) {
+        runFullGlobalRouting(/*attach_incremental_guard=*/true);
+    } else {
+        refresh();
+    }
 }
 
 void DesignSession::refresh() {
@@ -697,30 +755,13 @@ void DesignSession::refresh() {
         estimator->refreshNonSpefParasitics(inputs_.global_routing);
     } else if (inputs_.global_routing) {
         if (!gr_initialized_) {
-            command({"estimate_parasitics", "-placement"});
-            design_->getGlobalRouter()->clear();
-            configureRoutingLayers();
-            if (inputs_.gr_adjustment >= 0.0) {
-                command({"set_global_routing_layer_adjustment", "*",
-                         std::to_string(inputs_.gr_adjustment)});
-            }
-            command({"global_route", "-allow_congestion"});
-            command({"estimate_parasitics", "-global_routing"});
-            if (!block()->getRows().empty()) {
-                design_->getOpendp()->initMacrosAndGrid();
-                opendp_grid_initialized_ = true;
-            }
-            gr_initialized_ = true;
-            gr_move_observer_ = std::make_unique<GrMoveObserver>(
-                block(), estimator, design_->getGlobalRouter());
-            incremental_gr_guard_ =
-                std::make_unique<est::IncrementalParasiticsGuard>(estimator);
-        } else {
-            if (gr_move_observer_) {
-                gr_move_observer_->syncGeometryChanges();
-            }
-            resizer->updateParasiticsAndTiming();
+            runFullGlobalRouting(/*attach_incremental_guard=*/true);
+            return;
         }
+        if (gr_move_observer_) {
+            gr_move_observer_->syncGeometryChanges();
+        }
+        resizer->updateParasiticsAndTiming();
     } else {
         command({"estimate_parasitics", "-placement"});
     }

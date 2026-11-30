@@ -3,11 +3,30 @@
 #include "algorithms/delay_penalty.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <limits>
 #include <tuple>
 
 namespace ecc {
+
+bool isDelayCellName(const std::string& name) {
+    if (name.empty()) {
+        return false;
+    }
+    std::string upper;
+    upper.reserve(name.size());
+    for (unsigned char ch : name) {
+        upper.push_back(static_cast<char>(std::toupper(ch)));
+    }
+    if (upper.rfind("DLY", 0) == 0 || upper.rfind("DEL", 0) == 0) {
+        return true;
+    }
+    return upper.find("DELAY") != std::string::npos ||
+           upper.find("_DLY") != std::string::npos ||
+           upper.find("_DEL") != std::string::npos;
+}
+
 namespace {
 
 constexpr double kCapRelEps = 1e-9;
@@ -85,17 +104,53 @@ DelayPenaltyTable DelayPenaltyTable::build(std::vector<DapBufferModel> buffers,
                                            double nominal_slew, double c_max,
                                            std::size_t table_size) {
     DelayPenaltyTable table;
-    // Filter to valid non-inverting buffers with positive finite input cap.
+    // Filter to valid non-inverting, non-delay buffers with positive finite input cap.
     std::vector<DapBufferModel> clean;
     clean.reserve(buffers.size());
     for (auto& buf : buffers) {
-        if (buf.evaluate && std::isfinite(buf.input_cap) &&
-            buf.input_cap > 0.0) {
+        if (buf.evaluate && !isDelayCellName(buf.name) &&
+            std::isfinite(buf.input_cap) && buf.input_cap > 0.0) {
             clean.push_back(std::move(buf));
         }
     }
     if (clean.empty()) {
         return table;
+    }
+    // Filter out extreme intrinsic-delay outlier cells (unnamed hold-delay cells)
+    // whose self-loaded delay exceeds 3x the library median.
+    if (clean.size() >= 3) {
+        const double probe_slew =
+            (std::isfinite(nominal_slew) && nominal_slew > 0.0)
+                ? nominal_slew
+                : kDefaultSeedSlewSec;
+        std::vector<double> self_delays;
+        self_delays.reserve(clean.size());
+        std::vector<double> per_buf_delay(clean.size(),
+                                          std::numeric_limits<double>::infinity());
+        for (std::size_t i = 0; i < clean.size(); ++i) {
+            const auto [d, s] = clean[i].evaluate(clean[i].input_cap, probe_slew);
+            if (validTiming(d, s)) {
+                per_buf_delay[i] = d;
+                self_delays.push_back(d);
+            }
+        }
+        if (self_delays.size() >= 3) {
+            std::sort(self_delays.begin(), self_delays.end());
+            const double median = self_delays[self_delays.size() / 2];
+            if (median > 0.0) {
+                const double cutoff = 3.0 * median;
+                std::vector<DapBufferModel> filtered;
+                filtered.reserve(clean.size());
+                for (std::size_t i = 0; i < clean.size(); ++i) {
+                    if (per_buf_delay[i] <= cutoff) {
+                        filtered.push_back(std::move(clean[i]));
+                    }
+                }
+                if (!filtered.empty()) {
+                    clean = std::move(filtered);
+                }
+            }
+        }
     }
     std::sort(clean.begin(), clean.end(),
               [](const DapBufferModel& a, const DapBufferModel& b) {

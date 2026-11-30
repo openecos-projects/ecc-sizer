@@ -648,12 +648,13 @@ GrRouteInfo extractGrRouteInfo(const NetState& state,
     }
 
     struct NodeMeta {
-        std::vector<size_t> loads;
+        int loads_id = -1;
         double cap = 0.0;
         double edge_r = 0.0;
         double edge_c = 0.0;
         bool has_critical = false;
     };
+    std::vector<std::vector<size_t>> loads_pool;
     std::unordered_map<const rsz::BufferedNet*, NodeMeta> meta;
     info.load_elmore.assign(state.loads.size(), 0.0);
 
@@ -668,7 +669,8 @@ GrRouteInfo extractGrRouteInfo(const NetState& state,
                 auto* obj = network->staToDb(node->loadPin());
                 const auto it = index.find(obj);
                 if (it != index.end()) {
-                    m.loads.push_back(it->second);
+                    m.loads_id = static_cast<int>(loads_pool.size());
+                    loads_pool.push_back({it->second});
                     m.cap = state.loads[it->second].capacitance;
                     m.has_critical = slacks[it->second] < 0.0f;
                 } else {
@@ -693,7 +695,7 @@ GrRouteInfo extractGrRouteInfo(const NetState& state,
                     info.total_wire_len_dbu += double(len_dbu);
                     info.total_wire_res += m.edge_r;
                 }
-                m.loads = child.loads;
+                m.loads_id = child.loads_id;
                 m.cap = child.cap + m.edge_c;
                 m.has_critical = child.has_critical;
                 break;
@@ -709,7 +711,7 @@ GrRouteInfo extractGrRouteInfo(const NetState& state,
                     m.edge_r = via_r;
                     info.total_wire_res += m.edge_r;
                 }
-                m.loads = child.loads;
+                m.loads_id = child.loads_id;
                 m.cap = child.cap;
                 m.has_critical = child.has_critical;
                 break;
@@ -722,12 +724,20 @@ GrRouteInfo extractGrRouteInfo(const NetState& state,
                 bottom_up(node->ref2());
                 const auto& left = meta[node->ref().get()];
                 const auto& right = meta[node->ref2().get()];
-                m.loads.reserve(left.loads.size() + right.loads.size());
-                std::merge(left.loads.begin(), left.loads.end(),
-                           right.loads.begin(), right.loads.end(),
-                           std::back_inserter(m.loads));
-                m.loads.erase(std::unique(m.loads.begin(), m.loads.end()),
-                              m.loads.end());
+                if (left.loads_id >= 0 && right.loads_id >= 0) {
+                    const auto& lv = loads_pool[left.loads_id];
+                    const auto& rv = loads_pool[right.loads_id];
+                    std::vector<size_t> merged;
+                    merged.reserve(lv.size() + rv.size());
+                    std::merge(lv.begin(), lv.end(), rv.begin(), rv.end(),
+                               std::back_inserter(merged));
+                    merged.erase(std::unique(merged.begin(), merged.end()),
+                                 merged.end());
+                    m.loads_id = static_cast<int>(loads_pool.size());
+                    loads_pool.push_back(std::move(merged));
+                } else {
+                    m.loads_id = left.loads_id >= 0 ? left.loads_id : right.loads_id;
+                }
                 m.cap = left.cap + right.cap;
                 m.has_critical = left.has_critical || right.has_critical;
                 break;
@@ -744,7 +754,7 @@ GrRouteInfo extractGrRouteInfo(const NetState& state,
         };
     bottom_up(root);
 
-    std::map<std::vector<size_t>, std::vector<GrTreeCut>> raw_cuts;
+    std::unordered_map<int, std::vector<GrTreeCut>> raw_cuts;
     std::vector<std::pair<double, BufferLocation>> critical_trunk_nodes;
     std::function<void(const rsz::BufferedNetPtr&, double, double, double)> top_down =
         [&](const rsz::BufferedNetPtr& node, double up_r, double up_c,
@@ -754,12 +764,12 @@ GrRouteInfo extractGrRouteInfo(const NetState& state,
             }
             const auto& m = meta[node.get()];
             const auto pt = node->location();
-            if (!m.loads.empty() &&
+            if (m.loads_id >= 0 &&
                 (node->type() == rsz::BufferedNetType::junction ||
                  node->type() == rsz::BufferedNetType::wire)) {
-                raw_cuts[m.loads].push_back(
+                raw_cuts[m.loads_id].push_back(
                     {{pt.x(), pt.y()},
-                     m.loads,
+                     {},
                      up_r,
                      up_c,
                      m.cap,
@@ -772,8 +782,11 @@ GrRouteInfo extractGrRouteInfo(const NetState& state,
             }
             switch (node->type()) {
             case rsz::BufferedNetType::load: {
-                for (size_t idx : m.loads) {
-                    info.load_elmore[idx] = std::max(info.load_elmore[idx], up_elmore);
+                if (m.loads_id >= 0) {
+                    for (size_t idx : loads_pool[m.loads_id]) {
+                        info.load_elmore[idx] =
+                            std::max(info.load_elmore[idx], up_elmore);
+                    }
                 }
                 break;
             }
@@ -782,7 +795,7 @@ GrRouteInfo extractGrRouteInfo(const NetState& state,
                     break;
                 }
                 const auto& child = meta[node->ref().get()];
-                if (node->length() > 0 && !child.loads.empty()) {
+                if (node->length() > 0 && child.loads_id >= 0) {
                     const auto cpt = node->ref()->location();
                     const int mx = int((static_cast<long long>(pt.x()) + cpt.x()) / 2);
                     const int my = int((static_cast<long long>(pt.y()) + cpt.y()) / 2);
@@ -791,9 +804,9 @@ GrRouteInfo extractGrRouteInfo(const NetState& state,
                     const double mid_down_c = child.cap + half_c;
                     const double mid_elmore =
                         up_elmore + half_r * (mid_down_c + 0.5 * half_c);
-                    raw_cuts[child.loads].push_back(
+                    raw_cuts[child.loads_id].push_back(
                         {{mx, my},
-                         child.loads,
+                         {},
                          up_r + half_r,
                          up_c + half_c,
                          mid_down_c,
@@ -833,7 +846,14 @@ GrRouteInfo extractGrRouteInfo(const NetState& state,
 
     // Subsample up to 3 well-spaced routed locations per load group (deduplicated
     // by coordinate and ordered by upstream resistance along the 3D trunk).
-    for (auto& [group, cuts] : raw_cuts) {
+    for (auto& [loads_id, cuts] : raw_cuts) {
+        const auto& group = loads_pool[loads_id];
+        auto& dest = info.cuts_by_group[group];
+        for (auto& cut : cuts) {
+            dest.push_back(std::move(cut));
+        }
+    }
+    for (auto& [group, cuts] : info.cuts_by_group) {
         std::sort(cuts.begin(), cuts.end(), [](const GrTreeCut& a, const GrTreeCut& b) {
             if (a.upstream_r != b.upstream_r) {
                 return a.upstream_r < b.upstream_r;
@@ -849,13 +869,13 @@ GrRouteInfo extractGrRouteInfo(const NetState& state,
             }
         }
         if (unique.size() <= 3) {
-            info.cuts_by_group.emplace(group, std::move(unique));
+            cuts = std::move(unique);
         } else {
             std::vector<GrTreeCut> sampled;
             sampled.push_back(unique.front());
             sampled.push_back(unique[unique.size() / 2]);
             sampled.push_back(unique.back());
-            info.cuts_by_group.emplace(group, std::move(sampled));
+            cuts = std::move(sampled);
         }
     }
 
@@ -960,6 +980,14 @@ double driverInputCap(odb::dbInst* inst, sta::LibertyCell* cell,
     return max_non_clk > 0.0 ? max_non_clk : max_any;
 }
 
+struct PathPolicy::GrCache {
+    struct Entry {
+        std::string key;
+        GrRouteInfo info;
+    };
+    std::unordered_map<unsigned, Entry> entries;
+};
+
 CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
                                            sta::dbSta* sta,
                                            const std::vector<NetState>& states,
@@ -990,11 +1018,11 @@ CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
             driven.emplace(state.driver->getInst(), &state);
         }
     }
+    bool gr_mode = false;
     if (resizer) {
         auto* ep = resizer->getEstimateParasitics();
-        const bool gr_mode =
-            ep && (ep->getParasiticsSrc() == est::ParasiticsSrc::kGlobalRouting ||
-                   ep->getParasiticsSrc() == est::ParasiticsSrc::kDetailedRouting);
+        gr_mode = ep && (ep->getParasiticsSrc() == est::ParasiticsSrc::kGlobalRouting ||
+                         ep->getParasiticsSrc() == est::ParasiticsSrc::kDetailedRouting);
         if (gr_mode && !resizer->block()) {
             resizer->initBlock();
         }
@@ -1009,17 +1037,46 @@ CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
     const double dbu_sq = dbu_per_micron * dbu_per_micron;
     const DelayPenaltyTable* dap =
         options.use_dap ? &feedback.dapTable(analysis, dbu_per_micron) : nullptr;
-    std::optional<detail::CellCandidates> cell_candidates;
-    if (options.use_dap && options.common.actions.resize) {
-        cell_candidates.emplace(analysis, sta, options.common);
+    detail::CellCandidates* cell_candidates =
+        (options.use_dap && options.common.actions.resize)
+            ? &feedback.cellCandidates(analysis, sta)
+            : nullptr;
+    const auto& setup_buffers = feedback.setupBuffers(analysis, sta);
+    auto& gr_cache = feedback.grCache();
+
+    // Precompute global sampled-endpoint baselines ONCE per wave for fast
+    // allocation-free per-candidate objective forecasting.
+    const size_t num_endpoints = endpoint_pins.size();
+    std::vector<double> ep_raw_before(num_endpoints, detail::kInf);
+    std::vector<double> ep_base_before(num_endpoints, 0.0);
+    std::vector<double> ep_actual_clamp(num_endpoints, detail::kInf);
+    std::vector<std::vector<size_t>> ep_paths(num_endpoints);
+    for (size_t p = 0; p < sampled_paths.size(); ++p) {
+        const size_t ep = sampled_paths[p].endpoint;
+        ep_paths[ep].push_back(p);
+        ep_raw_before[ep] = std::min(ep_raw_before[ep], sampled_paths[p].before);
     }
-    // Cell limits are invariant throughout this STA snapshot.
-    std::vector<std::tuple<float, float, float>> buffer_limits;
-    for (const auto& buffer : analysis.bufferChoices()) {
-        buffer_limits.emplace_back(
-            bufferCapLimit(sta, buffer) * (1 - options.common.margin),
-            bufferFanoutLimit(sta, buffer), bufferSlewLimit(sta, buffer));
+    double global_sampled_wns = 0.0;
+    for (size_t ep = 0; ep < num_endpoints; ++ep) {
+        double before_val =
+            std::isfinite(ep_raw_before[ep]) ? ep_raw_before[ep] : 0.0;
+        const auto found = actual_endpoint_slacks.find(ep);
+        if (found != actual_endpoint_slacks.end() && found->second < before_val) {
+            before_val = found->second;
+            ep_actual_clamp[ep] = found->second;
+        }
+        ep_base_before[ep] = before_val;
+        global_sampled_wns = std::min(global_sampled_wns, before_val);
     }
+    const bool local_scope = options.gain_scope == ecc::PathGainScope::Endpoints;
+    const double global_before_wns = std::min(0.0, double(metrics.setup_wns));
+    const double global_clamp =
+        (!local_scope && double(metrics.setup_wns) < global_sampled_wns)
+            ? double(metrics.setup_wns)
+            : detail::kInf;
+    const bool fast_group_prune =
+        options.use_dap || analysis.bufferChoices().size() > 12;
+
     for (const auto& source : states) {
         const auto use_it = uses.find(source.net);
         if (!source.driver || use_it == uses.end()) {
@@ -1077,8 +1134,48 @@ CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
                     std::min(slacks[index.at(use.load)], use.slack);
             }
         }
-        const GrRouteInfo gr_info =
-            extractGrRouteInfo(state, index, slacks, resizer, sta);
+
+        std::ostringstream boundary;
+        // SOFT transfer between structurally identical families. Global
+        // legalization and RC extraction can perturb numerical boundaries
+        // after any ECO; treating those as entirely new families repeatedly
+        // forgets measured failures. Fresh forecasts include the new RC/
+        // slew/placement state and can reopen an improved opportunity.
+        // Cross-generation evidence NEVER skips the final STA trial.
+        boundary << terminalKey(state.driver) << ':'
+                 << driver_inst->getMaster()->getName();
+        std::vector<std::string> topology_loads;
+        topology_loads.reserve(state.loads.size());
+        for (const auto& load : state.loads) {
+            std::string entry = terminalKey(load.term);
+            if (load.term->getObjectType() == odb::dbITermObj) {
+                entry += '/' + std::string(static_cast<odb::dbITerm*>(load.term)
+                                               ->getInst()
+                                               ->getMaster()
+                                               ->getName());
+            }
+            topology_loads.push_back(std::move(entry));
+        }
+        std::sort(topology_loads.begin(), topology_loads.end());
+        for (const auto& entry : topology_loads) {
+            boundary << ':' << entry.size() << ':' << entry;
+        }
+        // This is a dependency hint for deferring retries, not proof that all
+        // global timing/placement dependencies are unchanged across commits.
+        const auto boundary_key = std::make_shared<const std::string>(boundary.str());
+
+        GrRouteInfo empty_gr_info;
+        const GrRouteInfo* gr_info_ptr = &empty_gr_info;
+        if (gr_mode) {
+            const unsigned net_id = state.net->getId();
+            auto& entry = gr_cache.entries[net_id];
+            if (entry.key != *boundary_key) {
+                entry.info = extractGrRouteInfo(state, index, slacks, resizer, sta);
+                entry.key = *boundary_key;
+            }
+            gr_info_ptr = &entry.info;
+        }
+        const GrRouteInfo& gr_info = *gr_info_ptr;
         const double wire_cap = std::max(0.0, double(state.capacitance) - pin_cap);
         const double cap_per_length =
             (gr_info.valid && gr_info.cap_per_dbu > 0.0)
@@ -1256,37 +1353,8 @@ CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
             return it->second;
         };
 
-        std::ostringstream boundary;
-        // SOFT transfer between structurally identical families. Global
-        // legalization and RC extraction can perturb numerical boundaries
-        // after any ECO; treating those as entirely new families repeatedly
-        // forgets measured failures. Fresh forecasts include the new RC/
-        // slew/placement state and can reopen an improved opportunity.
-        // Cross-generation evidence NEVER skips the final STA trial.
-        boundary << terminalKey(state.driver) << ':'
-                 << driver_inst->getMaster()->getName();
-        std::vector<std::string> topology_loads;
-        for (const auto& load : state.loads) {
-            std::string entry = terminalKey(load.term);
-            if (load.term->getObjectType() == odb::dbITermObj) {
-                entry += '/' + std::string(static_cast<odb::dbITerm*>(load.term)
-                                               ->getInst()
-                                               ->getMaster()
-                                               ->getName());
-            }
-            topology_loads.push_back(std::move(entry));
-        }
-        std::sort(topology_loads.begin(), topology_loads.end());
-        for (const auto& entry : topology_loads) {
-            boundary << ':' << entry.size() << ':' << entry;
-        }
-
-        // This is a dependency hint for deferring retries, not proof that all
-        // global timing/placement dependencies are unchanged across commits.
-        const auto boundary_key = std::make_shared<const std::string>(boundary.str());
-        // Endpoint membership is a property of this net's sampled path uses,
-        // independent of buffer strength, position and selected load group.
-        std::vector<bool> affected(endpoint_pins.size(), false);
+        // Precompute fast allocation-free objective forecast tables for this net.
+        std::vector<bool> affected(num_endpoints, false);
         for (const auto& use : net_uses) {
             if (index.contains(use.load)) {
                 affected[use.endpoint] = true;
@@ -1294,74 +1362,176 @@ CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
         }
         std::vector<std::pair<const sta::Pin*, float>> net_endpoints;
         double objective_wns = 0, objective_tns = 0;
-        for (size_t i = 0; i < endpoint_pins.size(); ++i) {
+        double unaffected_wns = 0.0;
+        std::vector<int> ep_to_local(num_endpoints, -1);
+        std::vector<double> aff_ep_before, aff_ep_unaff_after, aff_ep_clamp;
+        for (size_t i = 0; i < num_endpoints; ++i) {
             if (affected[i]) {
+                ep_to_local[i] = static_cast<int>(aff_ep_before.size());
                 const float slack = actual_endpoint_slacks.at(i);
                 net_endpoints.emplace_back(endpoint_pins[i], slack);
                 objective_wns = std::min(objective_wns, double(slack));
                 objective_tns += slack;
+                aff_ep_before.push_back(ep_base_before[i]);
+                aff_ep_unaff_after.push_back(detail::kInf);
+                aff_ep_clamp.push_back(ep_actual_clamp[i]);
+            } else {
+                unaffected_wns = std::min(unaffected_wns, ep_base_before[i]);
             }
         }
+        std::unordered_map<size_t, size_t> path_to_local;
+        std::vector<size_t> aff_path_ep;
+        double affected_path_before = detail::kInf;
+        struct FastUse {
+            size_t local_path = 0;
+            size_t load_idx = 0;
+            float slack = 0.0f;
+            bool recovery = false;
+        };
+        std::vector<FastUse> fast_uses;
+        fast_uses.reserve(net_uses.size());
+        for (const auto& use : net_uses) {
+            const auto idx_it = index.find(use.load);
+            if (idx_it == index.end()) {
+                continue;
+            }
+            const auto [pit, inserted] =
+                path_to_local.emplace(use.path, aff_path_ep.size());
+            if (inserted) {
+                const auto& sp = sampled_paths[use.path];
+                aff_path_ep.push_back(static_cast<size_t>(ep_to_local[sp.endpoint]));
+                affected_path_before = std::min(affected_path_before, sp.before);
+            }
+            fast_uses.push_back({pit->second, idx_it->second, use.slack, use.recovery});
+        }
+        for (size_t i = 0; i < num_endpoints; ++i) {
+            if (ep_to_local[i] < 0) {
+                continue;
+            }
+            const size_t local_ep = static_cast<size_t>(ep_to_local[i]);
+            for (size_t p : ep_paths[i]) {
+                if (!path_to_local.contains(p)) {
+                    aff_ep_unaff_after[local_ep] =
+                        std::min(aff_ep_unaff_after[local_ep], sampled_paths[p].before);
+                }
+            }
+        }
+        double local_before_wns = 0.0;
+        for (double b : aff_ep_before) {
+            local_before_wns = std::min(local_before_wns, b);
+        }
+        const double net_before_wns =
+            local_scope ? local_before_wns : global_before_wns;
+        const double net_base_after_wns =
+            local_scope ? 0.0 : std::min({0.0, unaffected_wns, global_clamp});
+
+        // Reusable scratch buffers for zero-allocation per-candidate forecasting.
+        std::vector<double> scratch_path_after(aff_path_ep.size());
+        std::vector<double> scratch_ep_after(aff_ep_before.size());
+        std::vector<float> scratch_gains(state.loads.size());
+
+        const auto net_profiles_it = endpoint_profiles.find(state.net);
+        struct LoadProfile {
+            size_t load_idx = 0;
+            const path_detail::EndpointSlackProfile* profile = nullptr;
+        };
+        std::vector<LoadProfile> net_load_profiles;
+        if (net_profiles_it != endpoint_profiles.end()) {
+            for (size_t i = 0; i < state.loads.size(); ++i) {
+                const auto pit = net_profiles_it->second.find(state.loads[i].term);
+                if (pit != net_profiles_it->second.end()) {
+                    net_load_profiles.push_back({i, &pit->second});
+                }
+            }
+        }
+
+        const auto fast_forecast =
+            [&](const std::vector<float>& gains,
+                const std::function<float(size_t)>& load_slew) -> ObjectiveForecast {
+            std::fill(scratch_path_after.begin(), scratch_path_after.end(),
+                      detail::kInf);
+            double affected_after = detail::kInf;
+            for (const auto& u : fast_uses) {
+                const float cg =
+                    u.recovery
+                        ? recoveryConstraintGain(sta, state.loads[u.load_idx].term,
+                                                 load_slew(u.load_idx))
+                        : 0.0f;
+                const double s =
+                    double(u.slack) + double(gains[u.load_idx]) + double(cg);
+                if (s < scratch_path_after[u.local_path]) {
+                    scratch_path_after[u.local_path] = s;
+                }
+                if (s < affected_after) {
+                    affected_after = s;
+                }
+            }
+            for (size_t k = 0; k < aff_ep_before.size(); ++k) {
+                scratch_ep_after[k] = aff_ep_unaff_after[k];
+            }
+            for (size_t p = 0; p < aff_path_ep.size(); ++p) {
+                const size_t k = aff_path_ep[p];
+                if (scratch_path_after[p] < scratch_ep_after[k]) {
+                    scratch_ep_after[k] = scratch_path_after[p];
+                }
+            }
+            double after_wns = net_base_after_wns;
+            double tns_gain = 0.0;
+            for (size_t k = 0; k < aff_ep_before.size(); ++k) {
+                const double ep_val =
+                    std::min(scratch_ep_after[k], aff_ep_clamp[k]);
+                if (ep_val < after_wns) {
+                    after_wns = ep_val;
+                }
+                tns_gain +=
+                    std::min(0.0, ep_val) - std::min(0.0, aff_ep_before[k]);
+            }
+            ObjectiveForecast out;
+            out.wns_gain = after_wns - net_before_wns;
+            out.tns_gain = tns_gain;
+            out.affected_endpoints = static_cast<unsigned>(aff_ep_before.size());
+            if (std::isfinite(affected_path_before) &&
+                std::isfinite(affected_after)) {
+                out.path_gain = affected_after - affected_path_before;
+            }
+            return out;
+        };
+
         const bool recovery = std::any_of(net_uses.begin(), net_uses.end(),
                                           [](const auto& use) { return use.recovery; });
         std::vector<PathBufferCandidate> variants;
 
         const auto finalize_candidate =
-            [&](PathBufferCandidate& candidate, const std::vector<float>& gains,
+            [&](PathBufferCandidate& candidate, const ObjectiveForecast& forecast,
+                const std::vector<float>& gains,
                 const std::function<float(size_t)>& load_slew,
                 double side_wns_after, double electrical_excess,
                 const std::string& group_key, const std::string& load_group_key) {
-                auto forecasts = sampled_paths;
-                for (const auto& use : net_uses) {
-                    if (!index.contains(use.load)) {
-                        continue;
-                    }
-                    const auto i = index.at(use.load);
-                    const float constraint_gain =
-                        use.recovery
-                            ? recoveryConstraintGain(sta, state.loads[i].term,
-                                                     load_slew(i))
-                            : 0;
-                    const double slack = use.slack + gains[i] + constraint_gain;
-                    auto& path = forecasts.at(use.path);
-                    path.after =
-                        path.affected ? std::min(path.after, slack) : slack;
-                    path.affected = true;
-                }
-                const auto forecast = path_detail::forecastObjective(
-                    forecasts, actual_endpoint_slacks, metrics.setup_wns,
-                    options.gain_scope == ecc::PathGainScope::Endpoints);
                 candidate.predicted_wns_gain = forecast.wns_gain;
                 candidate.quality.path_gain = forecast.path_gain;
                 candidate.quality.electrical_excess = electrical_excess;
                 // A side branch outside the sampled endpoints can still
                 // predict a global regression. Preserve this risk signal
                 // for ordering only; it is not a pruning proof.
-                if (options.gain_scope != ecc::PathGainScope::Endpoints &&
-                    side_wns_after < metrics.setup_wns) {
+                if (!local_scope && side_wns_after < metrics.setup_wns) {
                     candidate.predicted_wns_gain =
                         std::min(double(candidate.predicted_wns_gain),
                                  side_wns_after - metrics.setup_wns);
                 }
                 candidate.predicted_tns_gain = forecast.tns_gain;
                 candidate.covered_tns_gain = forecast.tns_gain;
-                const auto profiles = endpoint_profiles.find(state.net);
-                if (profiles != endpoint_profiles.end()) {
+                if (!net_load_profiles.empty()) {
                     candidate.covered_tns_gain = 0;
-                    for (size_t i = 0; i < state.loads.size(); ++i) {
-                        const auto profile =
-                            profiles->second.find(state.loads[i].term);
-                        if (profile == profiles->second.end()) {
-                            continue;
-                        }
+                    for (const auto& lp : net_load_profiles) {
                         const float constraint_gain =
                             candidate.recovery
-                                ? recoveryConstraintGain(sta, state.loads[i].term,
-                                                         load_slew(i))
+                                ? recoveryConstraintGain(
+                                      sta, state.loads[lp.load_idx].term,
+                                      load_slew(lp.load_idx))
                                 : 0;
                         candidate.covered_tns_gain +=
-                            profile->second.gain(gains[i] + constraint_gain);
-                        candidate.covered_endpoints += profile->second.size();
+                            lp.profile->gain(gains[lp.load_idx] + constraint_gain);
+                        candidate.covered_endpoints += lp.profile->size();
                     }
                 }
                 candidate.affected_endpoints = forecast.affected_endpoints;
@@ -1415,7 +1585,6 @@ CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
                 candidate.slack = metrics.setup_wns;
                 candidate.predicted_gain = float(net_driver_gain);
                 candidate.driver_replacement = CellReplacement{driver_inst, drv.master};
-                std::vector<float> gains(state.loads.size());
                 double side_wns_after = 0;
                 for (size_t i = 0; i < state.loads.size(); ++i) {
                     double gain = net_driver_gain;
@@ -1433,10 +1602,10 @@ CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
                             gain += gate.before - gate_it->second;
                         }
                     }
-                    gains[i] = float(gain);
+                    scratch_gains[i] = float(gain);
                     if (std::isfinite(slacks[i])) {
-                        side_wns_after =
-                            std::min(side_wns_after, double(slacks[i]) + gains[i]);
+                        side_wns_after = std::min(
+                            side_wns_after, double(slacks[i]) + scratch_gains[i]);
                     }
                 }
                 const double drv_excess = std::max(
@@ -1447,13 +1616,164 @@ CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
                      std::isfinite(eff_cap_limit) && eff_cap_limit > 0
                          ? double(state.capacitance) / eff_cap_limit - 1.0
                          : 0.0});
-                finalize_candidate(
-                    candidate, gains, [&](size_t) { return drv_slew; },
-                    side_wns_after, drv_excess, resize_group_key, resize_group_key);
+                const auto slew_fn = [&](size_t) { return drv_slew; };
+                const auto forecast = fast_forecast(scratch_gains, slew_fn);
+                finalize_candidate(candidate, forecast, scratch_gains, slew_fn,
+                                   side_wns_after, drv_excess, resize_group_key,
+                                   resize_group_key);
             }
         }
 
-        if (options.common.actions.buffer) {
+        if (options.common.actions.buffer && !setup_buffers.empty()) {
+        const auto evaluate_buffer_plan =
+            [&](size_t drv_idx, const std::vector<bool>& selected,
+                const std::vector<odb::dbObject*>& group_loads,
+                const std::string& load_group_key, int bx, int by,
+                const PathPolicy::SetupBufferEntry& buf_entry,
+                const std::shared_ptr<const PathTree>& tree,
+                const GrTreeCut* gr_cut, double upstream_length, float buffer_cap,
+                float new_cap, double buf_area_penalty, bool emit_directly,
+                ObjectiveForecast* out_forecast = nullptr,
+                double* out_side_wns = nullptr,
+                double* out_elec_excess = nullptr) -> bool {
+            auto& drv = driver_candidates[drv_idx];
+            const auto& buffer = buf_entry.model;
+            const auto [driver_delay, driver_slew] = driver_timing(drv, new_cap);
+            const auto [buffer_delay, buffer_slew] = analysis.predictedTiming(
+                buffer, tree ? tree->nodes.back().cap : buffer_cap, driver_slew);
+            if (!std::isfinite(driver_delay) || !std::isfinite(buffer_delay) ||
+                !std::isfinite(buffer_slew) || !std::isfinite(driver_slew)) {
+                return false;
+            }
+            const double total_dap_penalty = drv.dap_penalty + buf_area_penalty;
+            const double predicted_gain =
+                double(before_delay) - double(driver_delay) - total_dap_penalty;
+            const double buf_cin = double(buffer.input->capacitance());
+            PathTreeTiming tree_timing;
+            if (tree) {
+                const auto tree_start = std::chrono::steady_clock::now();
+                double r = 0;
+                for (double value : wire_resistance) {
+                    r += value;
+                }
+                r /= std::max(size_t(1), wire_resistance.size());
+                const double tree_up_delay =
+                    gr_cut ? std::max(0.0, gr_cut->upstream_elmore -
+                                               gr_cut->upstream_r *
+                                                   (gr_cut->downstream_c - buf_cin))
+                           : r * upstream_length * new_cap;
+                tree_timing = predictPathTree(analysis, state, buffer, *tree,
+                                              driver_slew, tree_up_delay, r);
+                collection.tree_ms +=
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - tree_start)
+                        .count();
+                if (std::any_of(tree_timing.delay.begin(), tree_timing.delay.end(),
+                                [](float v) { return !std::isfinite(v); }) ||
+                    std::any_of(tree_timing.slew.begin(), tree_timing.slew.end(),
+                                [](float v) { return !std::isfinite(v); })) {
+                    return false;
+                }
+            }
+            const double gr_up_elmore =
+                gr_cut ? std::max(0.0, gr_cut->upstream_elmore -
+                                           gr_cut->upstream_r *
+                                               (gr_cut->downstream_c - buf_cin))
+                       : 0.0;
+            double side_wns_after = 0;
+            for (size_t i = 0; i < state.loads.size(); ++i) {
+                const auto& load = state.loads[i];
+                const double resistance_per_length = wire_resistance[i];
+                double new_wire_delay =
+                    elmore[i] *
+                    (state.capacitance > 0 ? new_cap / state.capacitance : 1);
+                if (selected[i]) {
+                    if (gr_cut) {
+                        const double down_elmore = std::max(
+                            0.0, gr_info.load_elmore[i] - gr_cut->upstream_elmore);
+                        new_wire_delay = gr_up_elmore + down_elmore;
+                    } else {
+                        new_wire_delay =
+                            resistance_per_length *
+                            (upstream_length * new_cap +
+                             distance(bx, by, load.x, load.y) * buffer_cap);
+                    }
+                }
+                scratch_gains[i] = float(
+                    predicted_gain + elmore[i] -
+                    (tree ? tree_timing.delay[i]
+                          : new_wire_delay + (selected[i] ? buffer_delay : 0)));
+                auto& gate = gate_responses[i];
+                if (gate.state) {
+                    const float new_input = std::max(
+                        0.0f, gate.state->input_slew +
+                                  (tree          ? tree_timing.slew[i]
+                                   : selected[i] ? buffer_slew
+                                                 : driver_slew) -
+                                  before_slew);
+                    auto [gate_it, uncached_gate] =
+                        gate.delay_cache.emplace(new_input, 0);
+                    if (uncached_gate) {
+                        gate_it->second = gate.delay(new_input);
+                    }
+                    if (std::isfinite(gate.before) &&
+                        std::isfinite(gate_it->second)) {
+                        scratch_gains[i] += gate.before - gate_it->second;
+                    }
+                }
+                if (std::isfinite(slacks[i])) {
+                    side_wns_after = std::min(
+                        side_wns_after, double(slacks[i]) + scratch_gains[i]);
+                }
+            }
+            const double slew_limit =
+                std::min(double(buf_entry.slew_limit), double(state.slew_limit));
+            const double peak_slew = tree ? tree_timing.max_slew
+                                          : std::max(driver_slew, buffer_slew);
+            const double peak_cap = tree ? tree_timing.max_cap : buffer_cap;
+            const double elec_excess = std::max(
+                {0.0, slew_limit > 0 ? peak_slew / slew_limit - 1 : 0,
+                 buf_entry.cap_limit > 0 ? peak_cap / buf_entry.cap_limit - 1 : 0});
+            const auto slew_fn = [&](size_t i) {
+                return tree          ? tree_timing.slew[i]
+                       : selected[i] ? buffer_slew
+                                     : driver_slew;
+            };
+            const auto forecast = fast_forecast(scratch_gains, slew_fn);
+            if (out_forecast) {
+                *out_forecast = forecast;
+            }
+            if (out_side_wns) {
+                *out_side_wns = side_wns_after;
+            }
+            if (out_elec_excess) {
+                *out_elec_excess = elec_excess;
+            }
+            if (!emit_directly) {
+                return true;
+            }
+            PathBufferCandidate candidate;
+            candidate.net = state.net;
+            candidate.recovery = recovery;
+            candidate.loads = group_loads;
+            candidate.tree = tree;
+            candidate.master = buffer.master;
+            candidate.location = {bx, by};
+            candidate.slack = metrics.setup_wns;
+            candidate.predicted_gain = float(predicted_gain);
+            if (!drv.is_original) {
+                candidate.driver_replacement = CellReplacement{driver_inst, drv.master};
+            }
+            const std::string group_key =
+                (tree || candidate.driver_replacement)
+                    ? actionKey(candidate, false)
+                    : load_group_key;
+            finalize_candidate(candidate, forecast, scratch_gains, slew_fn,
+                               side_wns_after, elec_excess, group_key,
+                               load_group_key);
+            return true;
+        };
+
         for (const auto& group : load_groups) {
             std::vector<bool> selected(state.loads.size(), false);
             std::vector<odb::dbObject*> group_loads;
@@ -1498,6 +1818,26 @@ CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
                     }
                 }
             }
+
+            struct GroupPlan {
+                int bx = 0, by = 0;
+                size_t buf_idx = 0;
+                std::shared_ptr<const PathTree> tree;
+                const GrTreeCut* gr_cut = nullptr;
+                double upstream_length = 0.0;
+                float buffer_cap = 0.0f;
+                float new_cap = 0.0f;
+                double buf_area_penalty = 0.0;
+                double eff_wns_gain = 0.0;
+                double tns_gain = 0.0;
+                double path_gain = 0.0;
+                double elec_excess = 0.0;
+            };
+            std::vector<GroupPlan> group_plans;
+            if (fast_group_prune) {
+                group_plans.reserve(locations.size() * setup_buffers.size());
+            }
+
             for (const auto& [bx, by] : locations) {
                 const GrTreeCut* gr_cut = nullptr;
                 if (const auto it = gr_cuts_at_loc.find({bx, by});
@@ -1513,10 +1853,11 @@ CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
                 const float buffer_cap =
                     gr_cut ? float(gr_cut->downstream_c)
                            : float(selected_cap + cap_per_length * downstream_length);
-                size_t buffer_index = 0;
-                for (const auto& buffer : analysis.bufferChoices()) {
-                    const auto [cap_limit, fanout_limit, cell_slew_limit] =
-                        buffer_limits[buffer_index++];
+                for (size_t buf_idx = 0; buf_idx < setup_buffers.size(); ++buf_idx) {
+                    const auto& buf_entry = setup_buffers[buf_idx];
+                    const auto& buffer = buf_entry.model;
+                    const float cap_limit = buf_entry.cap_limit;
+                    const float fanout_limit = buf_entry.fanout_limit;
                     std::shared_ptr<const PathTree> tree;
                     // Whole-net trees are a separate physical candidate. Other
                     // load groups retain the existing single-buffer search.
@@ -1549,46 +1890,6 @@ CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
                                                       selected_cap -
                                                       removed_length * cap_per_length) +
                                     buf_cin + upstream_length * cap_per_length);
-
-                    // Choose driver candidates to pair with this buffer plan:
-                    // always original driver, plus (when DAP enabled) up to top 2
-                    // resized drivers that beat original on (driver_delay + dap_penalty).
-                    std::vector<size_t> active_drivers{0};
-                    const auto [orig_drv_delay, orig_drv_slew] =
-                        driver_timing(driver_candidates[0], new_cap);
-                    if (options.use_dap && options.common.actions.resize &&
-                        driver_candidates.size() > 1 &&
-                        std::isfinite(orig_drv_delay)) {
-                        struct RankedDriver {
-                            size_t idx = 0;
-                            double cost = 0.0;
-                        };
-                        std::vector<RankedDriver> better_drivers;
-                        for (size_t d = 1; d < driver_candidates.size(); ++d) {
-                            const auto [dd, ds] =
-                                driver_timing(driver_candidates[d], new_cap);
-                            if (!std::isfinite(dd) || !std::isfinite(ds)) {
-                                continue;
-                            }
-                            const double cost =
-                                double(dd) + driver_candidates[d].dap_penalty;
-                            if (cost + 1e-15 < double(orig_drv_delay)) {
-                                better_drivers.push_back({d, cost});
-                            }
-                        }
-                        std::sort(better_drivers.begin(), better_drivers.end(),
-                                  [](const RankedDriver& a, const RankedDriver& b) {
-                                      if (a.cost != b.cost) {
-                                          return a.cost < b.cost;
-                                      }
-                                      return a.idx < b.idx;
-                                  });
-                        const size_t keep = std::min<size_t>(better_drivers.size(), 2);
-                        for (size_t k = 0; k < keep; ++k) {
-                            active_drivers.push_back(better_drivers[k].idx);
-                        }
-                    }
-
                     const double extra_buf_area_um2 =
                         double(tree ? tree->nodes.size() : 1) *
                         (buffer.area / dbu_sq);
@@ -1597,150 +1898,124 @@ CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
                             ? (options.dap_area_weight * 1e-12) * extra_buf_area_um2
                             : 0.0;
 
-                    for (const size_t drv_idx : active_drivers) {
-                        auto& drv = driver_candidates[drv_idx];
-                        const auto [driver_delay, driver_slew] =
-                            driver_timing(drv, new_cap);
-                        const auto [buffer_delay, buffer_slew] =
-                            analysis.predictedTiming(
-                                buffer, tree ? tree->nodes.back().cap : buffer_cap,
-                                driver_slew);
-                        if (!std::isfinite(driver_delay) ||
-                            !std::isfinite(buffer_delay) ||
-                            !std::isfinite(buffer_slew) ||
-                            !std::isfinite(driver_slew)) {
+                    if (!fast_group_prune) {
+                        evaluate_buffer_plan(0, selected, group_loads, load_group_key,
+                                             bx, by, buf_entry, tree, gr_cut,
+                                             upstream_length, buffer_cap, new_cap,
+                                             buf_area_penalty, true);
+                    } else {
+                        ObjectiveForecast fc;
+                        double side_wns = 0.0;
+                        double elec_excess = 0.0;
+                        if (!evaluate_buffer_plan(0, selected, group_loads,
+                                                  load_group_key, bx, by, buf_entry,
+                                                  tree, gr_cut, upstream_length,
+                                                  buffer_cap, new_cap,
+                                                  buf_area_penalty, false, &fc,
+                                                  &side_wns, &elec_excess)) {
                             continue;
                         }
-                        const double total_dap_penalty =
-                            drv.dap_penalty + buf_area_penalty;
-                        PathBufferCandidate candidate;
-                        candidate.net = state.net;
-                        candidate.recovery = recovery;
-                        candidate.loads = group_loads;
-                        candidate.tree = tree;
-                        candidate.master = buffer.master;
-                        candidate.location = {bx, by};
-                        candidate.slack = metrics.setup_wns;
-                        candidate.predicted_gain =
-                            float(double(before_delay) - double(driver_delay) -
-                                  total_dap_penalty);
-                        if (!drv.is_original) {
-                            candidate.driver_replacement =
-                                CellReplacement{driver_inst, drv.master};
+                        double eff_wns = fc.wns_gain;
+                        if (!local_scope && side_wns < metrics.setup_wns) {
+                            eff_wns = std::min(eff_wns, side_wns - metrics.setup_wns);
                         }
-                        std::vector<float> gains(state.loads.size());
-                        double side_wns_after = 0;
-                        PathTreeTiming tree_timing;
-                        if (tree) {
-                            const auto tree_start = std::chrono::steady_clock::now();
-                            double r = 0;
-                            for (double value : wire_resistance) {
-                                r += value;
-                            }
-                            r /= std::max(size_t(1), wire_resistance.size());
-                            const double tree_up_delay =
-                                gr_cut ? std::max(0.0,
-                                                  gr_cut->upstream_elmore -
-                                                      gr_cut->upstream_r *
-                                                          (gr_cut->downstream_c -
-                                                           buf_cin))
-                                       : r * upstream_length * new_cap;
-                            tree_timing = predictPathTree(
-                                analysis, state, buffer, *tree, driver_slew,
-                                tree_up_delay, r);
-                            collection.tree_ms +=
-                                std::chrono::duration<double, std::milli>(
-                                    std::chrono::steady_clock::now() - tree_start)
-                                    .count();
-                            if (std::any_of(tree_timing.delay.begin(),
-                                            tree_timing.delay.end(),
-                                            [](float v) { return !std::isfinite(v); }) ||
-                                std::any_of(tree_timing.slew.begin(),
-                                            tree_timing.slew.end(),
-                                            [](float v) { return !std::isfinite(v); })) {
+                        group_plans.push_back({bx, by, buf_idx, std::move(tree), gr_cut,
+                                               upstream_length, buffer_cap, new_cap,
+                                               buf_area_penalty, eff_wns, fc.tns_gain,
+                                               fc.path_gain, elec_excess});
+                    }
+                }
+            }
+
+            if (fast_group_prune && !group_plans.empty()) {
+                // Keep top 4 plans per load group by timing quality (plus best
+                // electrical alternative if DRV checking is enabled), avoiding
+                // O(|locs|*|bufs|*|drivers|) actionKey & driver-sizing blowup.
+                std::sort(group_plans.begin(), group_plans.end(),
+                          [](const GroupPlan& a, const GroupPlan& b) {
+                              if (a.eff_wns_gain != b.eff_wns_gain) {
+                                  return a.eff_wns_gain > b.eff_wns_gain;
+                              }
+                              if (a.tns_gain != b.tns_gain) {
+                                  return a.tns_gain > b.tns_gain;
+                              }
+                              if (a.path_gain != b.path_gain) {
+                                  return a.path_gain > b.path_gain;
+                              }
+                              if (a.elec_excess != b.elec_excess) {
+                                  return a.elec_excess < b.elec_excess;
+                              }
+                              return std::make_tuple(a.buf_idx, a.bx, a.by) <
+                                     std::make_tuple(b.buf_idx, b.bx, b.by);
+                          });
+                std::vector<size_t> keep_indices;
+                const size_t top_k = std::min<size_t>(group_plans.size(), 4);
+                for (size_t k = 0; k < top_k; ++k) {
+                    keep_indices.push_back(k);
+                }
+                if (options.common.tolerances.check_drv &&
+                    group_plans.size() > top_k) {
+                    size_t best_elec = top_k;
+                    for (size_t k = top_k + 1; k < group_plans.size(); ++k) {
+                        if (group_plans[k].elec_excess <
+                            group_plans[best_elec].elec_excess) {
+                            best_elec = k;
+                        }
+                    }
+                    if (group_plans[best_elec].elec_excess <
+                        group_plans[0].elec_excess) {
+                        keep_indices.push_back(best_elec);
+                    }
+                }
+                for (const size_t idx : keep_indices) {
+                    const auto& gp = group_plans[idx];
+                    const auto& buf_entry = setup_buffers[gp.buf_idx];
+                    evaluate_buffer_plan(0, selected, group_loads, load_group_key,
+                                         gp.bx, gp.by, buf_entry, gp.tree, gp.gr_cut,
+                                         gp.upstream_length, gp.buffer_cap, gp.new_cap,
+                                         gp.buf_area_penalty, true);
+                    // Phase 3: Joint (driver_resize + buffer_plan) evaluation
+                    // ONLY on the top surviving buffer plans of each group.
+                    if (idx < top_k && options.use_dap &&
+                        options.common.actions.resize &&
+                        driver_candidates.size() > 1) {
+                        const auto [orig_dd, orig_ds] =
+                            driver_timing(driver_candidates[0], gp.new_cap);
+                        if (!std::isfinite(orig_dd) || !std::isfinite(orig_ds)) {
+                            continue;
+                        }
+                        struct RankedDriver {
+                            size_t idx = 0;
+                            double cost = 0.0;
+                        };
+                        std::vector<RankedDriver> better;
+                        for (size_t d = 1; d < driver_candidates.size(); ++d) {
+                            const auto [dd, ds] =
+                                driver_timing(driver_candidates[d], gp.new_cap);
+                            if (!std::isfinite(dd) || !std::isfinite(ds)) {
                                 continue;
                             }
-                        }
-                        const double gr_up_elmore =
-                            gr_cut
-                                ? std::max(0.0,
-                                           gr_cut->upstream_elmore -
-                                               gr_cut->upstream_r *
-                                                   (gr_cut->downstream_c - buf_cin))
-                                : 0.0;
-                        for (size_t i = 0; i < state.loads.size(); ++i) {
-                            const auto& load = state.loads[i];
-                            // Effective branch R is calibrated from extracted
-                            // Elmore (or 3D GR wire+via RC when available).
-                            const double resistance_per_length = wire_resistance[i];
-                            double new_wire_delay =
-                                elmore[i] *
-                                (state.capacitance > 0 ? new_cap / state.capacitance
-                                                       : 1);
-                            if (selected[i]) {
-                                if (gr_cut) {
-                                    const double down_elmore = std::max(
-                                        0.0, gr_info.load_elmore[i] -
-                                                 gr_cut->upstream_elmore);
-                                    new_wire_delay = gr_up_elmore + down_elmore;
-                                } else {
-                                    new_wire_delay =
-                                        resistance_per_length *
-                                        (upstream_length * new_cap +
-                                         distance(bx, by, load.x, load.y) * buffer_cap);
-                                }
-                            }
-                            gains[i] =
-                                candidate.predicted_gain + elmore[i] -
-                                (tree ? tree_timing.delay[i]
-                                      : new_wire_delay +
-                                            (selected[i] ? buffer_delay : 0));
-                            // Include the first downstream gate's slew response.
-                            auto& gate = gate_responses[i];
-                            if (gate.state) {
-                                const float new_input =
-                                    std::max(0.0f, gate.state->input_slew +
-                                                       (tree          ? tree_timing.slew[i]
-                                                        : selected[i] ? buffer_slew
-                                                                      : driver_slew) -
-                                                       before_slew);
-                                auto [gate_it, uncached_gate] =
-                                    gate.delay_cache.emplace(new_input, 0);
-                                if (uncached_gate) {
-                                    gate_it->second = gate.delay(new_input);
-                                }
-                                if (std::isfinite(gate.before) &&
-                                    std::isfinite(gate_it->second)) {
-                                    gains[i] += gate.before - gate_it->second;
-                                }
-                            }
-                            if (std::isfinite(slacks[i])) {
-                                side_wns_after = std::min(
-                                    side_wns_after, double(slacks[i]) + gains[i]);
+                            const double cost =
+                                double(dd) + driver_candidates[d].dap_penalty;
+                            if (cost + 1e-15 < double(orig_dd)) {
+                                better.push_back({d, cost});
                             }
                         }
-                        const double slew_limit =
-                            std::min(cell_slew_limit, state.slew_limit);
-                        const double peak_slew =
-                            tree ? tree_timing.max_slew
-                                 : std::max(driver_slew, buffer_slew);
-                        const double peak_cap =
-                            tree ? tree_timing.max_cap : buffer_cap;
-                        const double elec_excess = std::max(
-                            {0.0, slew_limit > 0 ? peak_slew / slew_limit - 1 : 0,
-                             cap_limit > 0 ? peak_cap / cap_limit - 1 : 0});
-                        const std::string group_key =
-                            (tree || candidate.driver_replacement)
-                                ? actionKey(candidate, false)
-                                : load_group_key;
-                        finalize_candidate(
-                            candidate, gains,
-                            [&](size_t i) {
-                                return tree          ? tree_timing.slew[i]
-                                       : selected[i] ? buffer_slew
-                                                     : driver_slew;
-                            },
-                            side_wns_after, elec_excess, group_key, load_group_key);
+                        std::sort(better.begin(), better.end(),
+                                  [](const RankedDriver& a, const RankedDriver& b) {
+                                      if (a.cost != b.cost) {
+                                          return a.cost < b.cost;
+                                      }
+                                      return a.idx < b.idx;
+                                  });
+                        const size_t d_keep = std::min<size_t>(better.size(), 2);
+                        for (size_t k = 0; k < d_keep; ++k) {
+                            evaluate_buffer_plan(
+                                better[k].idx, selected, group_loads, load_group_key,
+                                gp.bx, gp.by, buf_entry, gp.tree, gp.gr_cut,
+                                gp.upstream_length, gp.buffer_cap, gp.new_cap,
+                                gp.buf_area_penalty, true);
+                        }
                     }
                 }
             }
@@ -2023,6 +2298,160 @@ const DelayPenaltyTable& PathPolicy::dapTable(const detail::DesignAnalysis& anal
         dap_table = buildDelayPenaltyTable(analysis, dbu_per_micron);
     }
     return *dap_table;
+}
+
+detail::CellCandidates& PathPolicy::cellCandidates(detail::DesignAnalysis& analysis,
+                                                   sta::dbSta* sta) {
+    if (!cell_candidates) {
+        cell_candidates = std::make_unique<detail::CellCandidates>(
+            analysis, sta, options.common);
+    }
+    return *cell_candidates;
+}
+
+const std::vector<PathPolicy::SetupBufferEntry>&
+PathPolicy::setupBuffers(const detail::DesignAnalysis& analysis, sta::dbSta* sta) {
+    if (setup_buffers.has_value()) {
+        return *setup_buffers;
+    }
+    const auto& raw = analysis.bufferChoices();
+    std::vector<detail::CellModel> filtered;
+    filtered.reserve(raw.size());
+    for (const auto& buf : raw) {
+        if (!buf.master || !buf.cell || !buf.input || !buf.output) {
+            continue;
+        }
+        if (isDelayCellName(buf.master->getName())) {
+            continue;
+        }
+        filtered.push_back(buf);
+    }
+    if (filtered.empty()) {
+        filtered = raw;
+    }
+    // Filter out unnamed hold-delay cells whose self-loaded delay exceeds 3x median.
+    constexpr float kProbeSlew = 50e-12f;
+    if (filtered.size() >= 3) {
+        std::vector<float> self_delays;
+        std::vector<float> per_buf(filtered.size(), detail::kInf);
+        self_delays.reserve(filtered.size());
+        for (size_t i = 0; i < filtered.size(); ++i) {
+            const float cin = filtered[i].input->capacitance();
+            const float d = analysis.predictedDelay(filtered[i], cin, kProbeSlew);
+            if (std::isfinite(d) && d > 0.0f) {
+                per_buf[i] = d;
+                self_delays.push_back(d);
+            }
+        }
+        if (self_delays.size() >= 3) {
+            std::sort(self_delays.begin(), self_delays.end());
+            const float median = self_delays[self_delays.size() / 2];
+            if (median > 0.0f) {
+                const float cutoff = 3.0f * median;
+                std::vector<detail::CellModel> fast;
+                fast.reserve(filtered.size());
+                for (size_t i = 0; i < filtered.size(); ++i) {
+                    if (per_buf[i] <= cutoff) {
+                        fast.push_back(filtered[i]);
+                    }
+                }
+                if (!fast.empty()) {
+                    filtered = std::move(fast);
+                }
+            }
+        }
+    }
+    // For multi-VT / large buffer libraries (>12 buffers, e.g. 51 buffers across
+    // HVT/RVT/LVT), select the fastest buffer per log-spaced input-cap bucket so
+    // Setup Path doesn't waste time evaluating dominated slow-VT duplicates.
+    if (filtered.size() > 12) {
+        struct ScoredBuf {
+            size_t idx = 0;
+            double cin = 0.0;
+            double fo4_delay = detail::kInf;
+        };
+        std::vector<ScoredBuf> scored;
+        scored.reserve(filtered.size());
+        for (size_t i = 0; i < filtered.size(); ++i) {
+            const double cin = double(filtered[i].input->capacitance());
+            if (!std::isfinite(cin) || cin <= 0.0) {
+                continue;
+            }
+            const float d =
+                analysis.predictedDelay(filtered[i], float(4.0 * cin), kProbeSlew);
+            if (!std::isfinite(d) || d <= 0.0f) {
+                continue;
+            }
+            scored.push_back({i, cin, double(d)});
+        }
+        if (!scored.empty()) {
+            std::sort(scored.begin(), scored.end(),
+                      [](const ScoredBuf& a, const ScoredBuf& b) {
+                          return a.cin < b.cin;
+                      });
+            const double c_min = scored.front().cin;
+            const double c_max = scored.back().cin;
+            const double log_span =
+                c_max > c_min ? std::log(c_max / c_min) : 0.0;
+            constexpr size_t kBuckets = 12;
+            std::vector<std::optional<ScoredBuf>> buckets(kBuckets);
+            auto better = [&](const ScoredBuf& a, const ScoredBuf& b) {
+                if (a.fo4_delay != b.fo4_delay) {
+                    return a.fo4_delay < b.fo4_delay;
+                }
+                if (a.cin != b.cin) {
+                    return a.cin < b.cin;
+                }
+                return filtered[a.idx].area < filtered[b.idx].area;
+            };
+            for (const auto& s : scored) {
+                size_t b = 0;
+                if (log_span > 0.0) {
+                    const double pos =
+                        std::log(s.cin / c_min) / log_span * double(kBuckets - 1);
+                    b = std::min<size_t>(kBuckets - 1,
+                                         static_cast<size_t>(std::llround(pos)));
+                }
+                if (!buckets[b] || better(s, *buckets[b])) {
+                    buckets[b] = s;
+                }
+            }
+            std::vector<detail::CellModel> pruned;
+            std::unordered_set<size_t> chosen;
+            for (const auto& entry : buckets) {
+                if (entry && chosen.insert(entry->idx).second) {
+                    pruned.push_back(filtered[entry->idx]);
+                }
+            }
+            std::sort(pruned.begin(), pruned.end(),
+                      [](const detail::CellModel& a, const detail::CellModel& b) {
+                          if (a.area != b.area) {
+                              return a.area < b.area;
+                          }
+                          return a.master->getName() < b.master->getName();
+                      });
+            if (!pruned.empty()) {
+                filtered = std::move(pruned);
+            }
+        }
+    }
+    std::vector<SetupBufferEntry> entries;
+    entries.reserve(filtered.size());
+    for (const auto& buf : filtered) {
+        entries.push_back({buf,
+                           bufferCapLimit(sta, buf) * (1 - options.common.margin),
+                           bufferFanoutLimit(sta, buf),
+                           bufferSlewLimit(sta, buf)});
+    }
+    setup_buffers = std::move(entries);
+    return *setup_buffers;
+}
+
+PathPolicy::GrCache& PathPolicy::grCache() {
+    if (!gr_cache) {
+        gr_cache = std::make_unique<GrCache>();
+    }
+    return *gr_cache;
 }
 
 void PathPolicy::beginCollection() {

@@ -221,11 +221,10 @@ static Options parseOptions(int argc, char** argv) {
             break;
         case LegacyEccMode::PostCtsSetup:
             if (!result.inputs.spef.empty()) {
-                result.stages = {Stage::SensSetup, Stage::SensPower, Stage::OrdDesign,
-                                 Stage::Legalize};
+                result.stages = {Stage::SensSetup, Stage::OrdDesign, Stage::Legalize};
             } else {
-                result.stages = {Stage::SensSetup, Stage::SensPower, Stage::OrdDesign,
-                                 Stage::Path, Stage::Legalize};
+                result.stages = {Stage::SensSetup, Stage::OrdDesign, Stage::Path,
+                                 Stage::Legalize};
             }
             break;
         }
@@ -523,6 +522,9 @@ class ApplicationFlow {
             }
         }
         runtime.prepare = [this]() {
+            if (options.inputs.global_routing && !session.hasExtractedParasitics()) {
+                session.suspendIncrementalGr();
+            }
             legalizeRepairPlacement(block, session.design().getOpendp(),
                                     runtime.constraints.excluded_instances, false,
                                     options.legalizer, options.dp_padding);
@@ -722,16 +724,28 @@ class ApplicationFlow {
                                                options.repair.setupOptions(), runtime));
             break;
         case Stage::SensSetup: {
+            if (options.inputs.global_routing && !session.hasExtractedParasitics()) {
+                session.suspendIncrementalGr();
+            }
             SensitivitySetupOptions sens_options;
             sens_options.common = options.repair.common;
             sens_options.side_load_slack_margin =
                 options.repair.common.load_downsize_slack_margin;
             report("sens-setup",
-                   SensitivitySetupRepairer::run(block, sta, refresh, sens_options,
-                                                 runtime));
+                   SensitivitySetupRepairer::run(
+                       block, sta, [this]() { session.refreshTimingOnly(); },
+                       sens_options, runtime));
+            if (options.inputs.global_routing && !session.hasExtractedParasitics()) {
+                session.refreshFullGlobalRouting();
+            } else {
+                refresh();
+            }
             break;
         }
         case Stage::SensPower: {
+            if (options.inputs.global_routing && !session.hasExtractedParasitics()) {
+                session.suspendIncrementalGr();
+            }
             SensitivityPowerOptions sens_power_options;
             sens_power_options.common = options.repair.common;
             sens_power_options.slack_margin = options.repair.power.slack_margin;
@@ -740,8 +754,14 @@ class ApplicationFlow {
             sens_power_options.min_absolute_improvement =
                 options.repair.power.min_absolute_improvement;
             report("sens-power",
-                   SensitivityPowerRepairer::run(block, sta, refresh,
-                                                 sens_power_options, runtime));
+                   SensitivityPowerRepairer::run(
+                       block, sta, [this]() { session.refreshTimingOnly(); },
+                       sens_power_options, runtime));
+            if (options.inputs.global_routing && !session.hasExtractedParasitics()) {
+                session.refreshFullGlobalRouting();
+            } else {
+                refresh();
+            }
             break;
         }
         case Stage::Path:
