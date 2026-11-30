@@ -816,4 +816,74 @@ endmodule
     db_network_->checkAxioms();
 }
 
+// Verify full-cone Tier-1 VT upgrades all negative-slack HVT cells (even when
+// explicit vt_suffixes is set alongside multi-VT Liberty ordering) AND Tier-2A
+// upsizes parallel critical FFs (DFF_X1 -> DFF_X2) in the same run.
+TEST_F(SensitivitySizerTest, SensitivitySetupFullConeVtAndParallelFfUpsize) {
+    for (const auto* suffix : {"H", "L"}) {
+        readLiberty(std::string(ECC_SIZER_TEST_DATA_DIR) + "/repair_vt_" +
+                    suffix + ".lib");
+    }
+    ASSERT_TRUE(updateLib(lib_, std::string(ECC_SIZER_TEST_DATA_DIR) +
+                                    "/repair_vt.lef"));
+    const std::string verilog = R"(
+module top(
+    input clk,
+    input in0, input in1, input in2, input in3,
+    output out_vt0, output out_vt1, output out_vt2,
+    output out_ff0, output out_ff1, output out_ff2, output out_ff3,
+    output out_ff4, output out_ff5, output out_ff6, output out_ff7
+);
+  wire q_net;
+  VTBUF_H v0 (.A(in0), .Z(out_vt0));
+  VTBUF_H v1 (.A(in1), .Z(out_vt1));
+  VTBUF_H v2 (.A(in2), .Z(out_vt2));
+  DFF_X1 ff (.D(in3), .CK(clk), .Q(q_net));
+  BUF_X8 ld0 (.A(q_net), .Z(out_ff0));
+  BUF_X8 ld1 (.A(q_net), .Z(out_ff1));
+  BUF_X8 ld2 (.A(q_net), .Z(out_ff2));
+  BUF_X8 ld3 (.A(q_net), .Z(out_ff3));
+  BUF_X8 ld4 (.A(q_net), .Z(out_ff4));
+  BUF_X8 ld5 (.A(q_net), .Z(out_ff5));
+  BUF_X8 ld6 (.A(q_net), .Z(out_ff6));
+  BUF_X8 ld7 (.A(q_net), .Z(out_ff7));
+endmodule
+)";
+    readInlineVerilog("full_cone_vt_ff", verilog);
+
+    for (unsigned i = 0; i < 8; ++i) {
+        block_->findInst(("ld" + std::to_string(i)).c_str())
+            ->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+        dialPortSlack(("out_ff" + std::to_string(i)).c_str(), -0.06e-9f);
+    }
+    dialPortSlack("out_vt0", -0.05e-9f);
+    dialPortSlack("out_vt1", -0.04e-9f);
+    dialPortSlack("out_vt2", -0.03e-9f);
+    refreshTiming();
+
+    ecc::SensitivitySetupOptions options;
+    options.run_fwd_fix_slew = false;
+    options.run_zero_area_vt = true;
+    options.common.vt_suffixes = {"_H", "_L"};
+    options.common.allow_sequential_resize = true;
+    options.common.actions.load_downsize = false;
+    options.common.tolerances.check_hold = false;
+    options.common.tolerances.check_drv = false;
+    options.final_legalize = false;
+
+    const auto res = ecc::SensitivitySetupRepairer::run(
+        block_, sta_.get(), [&]() { refreshTiming(); }, options, runtime_);
+    ASSERT_TRUE(res.ok) << res.message;
+    EXPECT_GT(res.accepted_batches, 0u);
+    EXPECT_GT(res.after.setup_wns, res.before.setup_wns);
+    EXPECT_GT(res.after.setup_tns, res.before.setup_tns);
+    // All 3 HVT cells upgraded in Tier-1 VT, AND DFF_X1 upsized to DFF_X2 in Tier-2A.
+    EXPECT_EQ(block_->findInst("v0")->getMaster()->getName(), "VTBUF_L");
+    EXPECT_EQ(block_->findInst("v1")->getMaster()->getName(), "VTBUF_L");
+    EXPECT_EQ(block_->findInst("v2")->getMaster()->getName(), "VTBUF_L");
+    EXPECT_EQ(block_->findInst("ff")->getMaster()->getName(), "DFF_X2");
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+    db_network_->checkAxioms();
+}
+
 } // namespace

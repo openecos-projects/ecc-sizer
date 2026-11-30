@@ -16,12 +16,12 @@ struct SensitivitySetupOptions {
     bool run_fwd_fix_slew = true;
     unsigned fwd_slew_max_passes = 4;
     unsigned fwd_slew_batch_size = 64;
-    // Phase B Tier 1: Dedicated zero-area same-footprint faster-VT wave FIRST
-    // (zero area growth, zero DreamPlace displacement), with its OWN trial
-    // budget so Tier 1 can never starve Tier-2 Drive upsizing.
+    // Phase B Tier 1: Dedicated zero-area same-drive faster-VT wave FIRST
+    // (zero area growth, zero DreamPlace displacement, identical drive/input cap),
+    // with its OWN trial budget so Tier 1 can never starve Tier-2 Drive upsizing.
     bool run_zero_area_vt = true;
     unsigned vt_max_passes = 8;
-    unsigned vt_batch_size = 64;
+    unsigned vt_batch_size = 512;
     unsigned vt_max_trials = 24;
     unsigned vt_max_rejections_per_pass = 6;
     // Phase B Tier 2: Targeted sensitivity-guided Drive / joint (Drive+VT)
@@ -41,10 +41,10 @@ struct SensitivitySetupOptions {
     // Only consider area-growing drive upsizes on drivers with slack <=
     // drive_upsize_slack_fraction * WNS (in [0, 1]; 0 allows all negative-slack
     // drivers). Avoids widening lightly-violating cells that bloat displacement.
-    float drive_upsize_slack_fraction = 0.35f;
+    float drive_upsize_slack_fraction = 0.45f;
     // Optional cap on total area-growing drive upsizes (zero-area VT swaps and
     // area-shrinking side-load downsizes are uncapped).
-    std::optional<unsigned> max_drive_upsizes = 250;
+    std::optional<unsigned> max_drive_upsizes = 400;
     // Unlocked by default (std::nullopt = unlimited area growth) for Post-CTS setup.
     std::optional<double> max_area_growth;
     float min_improvement = 1e-13f;

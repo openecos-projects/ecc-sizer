@@ -72,6 +72,10 @@ bool isDelayMaster(const odb::dbMaster* master) {
            (c0 == 'D' && c1 == 'E' && c2 == 'L');
 }
 
+bool hasVtOrdering(const DesignAnalysis& analysis) {
+    return analysis.vtGroups().count > 1;
+}
+
 bool isVtChange(const DesignAnalysis& analysis, odb::dbMaster* from,
                 odb::dbMaster* to) {
     if (!from || !to || from == to) {
@@ -80,7 +84,7 @@ bool isVtChange(const DesignAnalysis& analysis, odb::dbMaster* from,
     if (analysis.isVtSwap(from, to)) {
         return true;
     }
-    return analysis.hasAutoVt() && analysis.vtRank(from) != analysis.vtRank(to);
+    return hasVtOrdering(analysis) && analysis.vtRank(from) != analysis.vtRank(to);
 }
 
 void checkFiniteNonNegative(const char* name, double value) {
@@ -883,7 +887,7 @@ void runFwdFixSlewPhase(odb::dbBlock* block, sta::dbSta* sta,
                             if (isDelayMaster(cand->master)) {
                                 continue;
                             }
-                            if (setup_critical && analysis.hasAutoVt() &&
+                            if (setup_critical && hasVtOrdering(analysis) &&
                                 analysis.vtRank(cand->cell) < orig_vt_rank) {
                                 continue;
                             }
@@ -935,7 +939,7 @@ void runFwdFixSlewPhase(odb::dbBlock* block, sta::dbSta* sta,
                             if (isDelayMaster(cand->master)) {
                                 continue;
                             }
-                            if (setup_critical && analysis.hasAutoVt() &&
+                            if (setup_critical && hasVtOrdering(analysis) &&
                                 analysis.vtRank(cand->cell) < orig_vt_rank) {
                                 continue;
                             }
@@ -1107,10 +1111,10 @@ buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cel
 
     std::unordered_map<odb::dbNet*, double> weights;
     if (wns_focus) {
-        // Collect drivers directly on the worst 32 violating endpoints so WNS
-        // critical-path FFs and X0P5/X1 gates are upsized first without being
-        // diluted by thousands of non-WNS TNS/VT candidates.
-        constexpr unsigned kWnsPathEnds = 32;
+        // Collect drivers directly on the worst 128 violating endpoints so WNS
+        // critical-path FFs and X0P5/X1 gates across all parallel cones (e.g.
+        // 32-bit buses) are upsized first without dilution by non-WNS cones.
+        constexpr unsigned kWnsPathEnds = 128;
         sta::StringSeq groups;
         const auto ends = sta->findPathEnds(
             nullptr, nullptr, nullptr, false, sta->scenes(), sta::MinMaxAll::max(),
@@ -1211,6 +1215,8 @@ buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cel
         const bool allow_clock_input =
             sequential && options.common.allow_sequential_resize;
         const int orig_vt_rank = analysis.vtRank(original.cell);
+        const bool has_vt_order = hasVtOrdering(analysis);
+        const auto orig_drive = analysis.driveKey(orig_master);
 
         // 1. Joint (Drive, VT) driver resize (including FFs when enabled).
         // Pass check_load=false so LVT upgrades and upsizes are NOT blocked on
@@ -1231,7 +1237,7 @@ buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cel
                     continue;
                 }
                 const int cand_vt_rank = analysis.vtRank(cand->cell);
-                if (analysis.hasAutoVt() && cand_vt_rank < orig_vt_rank) {
+                if (has_vt_order && cand_vt_rank < orig_vt_rank) {
                     continue; // Never downgrade VT on a negative-slack driver.
                 }
                 const double added_area = cand->area - original.area;
@@ -1239,21 +1245,30 @@ buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cel
                     cand->master->getWidth() == orig_master->getWidth() &&
                     cand->master->getHeight() == orig_master->getHeight() &&
                     added_area <= 0.0;
+                const auto cand_drive = analysis.driveKey(cand->master);
+                const bool same_drive =
+                    (orig_drive && cand_drive)
+                        ? (*orig_drive == *cand_drive)
+                        : analysis.isVtSwap(orig_master, cand->master);
                 const bool vt_changed =
                     isVtChange(analysis, orig_master, cand->master);
-                const bool zero_area_vt =
-                    same_footprint &&
-                    (analysis.hasAutoVt() ? (cand_vt_rank > orig_vt_rank) : vt_changed);
+                // True same-drive same-footprint faster-VT swap: zero area
+                // growth, zero DreamPlace displacement, and unchanged drive/cap
+                // (never confuses CX55 same-area X0P5->X1 drive upsizes with VT!).
+                const bool pure_vt_swap =
+                    same_footprint && same_drive &&
+                    (has_vt_order ? (cand_vt_rank > orig_vt_rank) : vt_changed);
 
                 if (vt_only) {
-                    if (!zero_area_vt) {
+                    if (!pure_vt_swap) {
                         continue;
                     }
                 } else {
-                    // When Tier-1 VT already ran, exclude pure same-footprint VT
+                    // When Tier-1 VT already ran, exclude pure same-drive VT
                     // swaps from Drive tiers so they cannot crowd out real
-                    // Drive / joint (Drive+VT) upsizes on WNS critical paths.
-                    if (zero_area_vt && options.run_zero_area_vt) {
+                    // Drive / joint (Drive+VT) upsizes (including same-area
+                    // X0P5 -> X1 drive upsizes!).
+                    if (pure_vt_swap && options.run_zero_area_vt) {
                         continue;
                     }
                     if (!wns_focus && added_area > 0.0 &&
@@ -1282,7 +1297,7 @@ buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cel
                     // (only gentle area tie-breaking so large FF/gate gains win).
                     area_cost = 1.0 + 0.1 * (std::max(0.0, added_area) / unit_area);
                 } else {
-                    area_cost = zero_area_vt
+                    area_cost = pure_vt_swap
                                     ? 0.15
                                     : (1.0 + std::max(0.0, added_area) / unit_area);
                 }
@@ -1340,8 +1355,13 @@ buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cel
                   }
                   return a.master->getName() < b.master->getName();
               });
-    if (result.size() > options.max_candidates) {
-        result.resize(options.max_candidates);
+    // Tier-1 pure zero-area VT sweeps full negative-slack cones (up to 4096);
+    // Drive tiers stay bounded by options.max_candidates.
+    const size_t cand_limit =
+        vt_only ? std::max<size_t>(4096, options.max_candidates)
+                : size_t(options.max_candidates);
+    if (result.size() > cand_limit) {
+        result.resize(cand_limit);
     }
     return result;
 }
@@ -1894,7 +1914,7 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         const bool allow_any_trials = !options.max_trials || *options.max_trials > 0;
         if (allow_any_trials && options.max_passes > 0 && options.run_zero_area_vt &&
             options.vt_max_passes > 0 && options.vt_max_trials > 0 &&
-            (analysis.hasAutoVt() || !options.common.vt_suffixes.empty())) {
+            (hasVtOrdering(analysis) || !options.common.vt_suffixes.empty())) {
             const unsigned vt_budget =
                 options.max_trials ? std::min(options.vt_max_trials, *options.max_trials)
                                    : options.vt_max_trials;
@@ -1909,16 +1929,16 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             }
         }
         // Tier 2A: WNS-path Drive Focus — directly upsizes critical FFs and
-        // X0P5/X1 gates on the worst 32 violating endpoints ranked by raw
+        // X0P5/X1 gates across the worst 128 violating endpoints ranked by raw
         // 2-stage delay gain (not diluted by VT-only area weights).
         if (allow_any_trials && options.max_passes > 0 &&
             result.after.setup_wns < 0.0f) {
-            const unsigned wns_passes = std::min(options.max_passes, 8u);
-            const unsigned wns_batch = std::min(options.batch_size, 8u);
+            const unsigned wns_passes = std::min(options.max_passes, 10u);
+            const unsigned wns_batch = std::min(options.batch_size, 16u);
             const std::optional<unsigned> wns_budget =
                 options.max_trials ? std::optional<unsigned>(
-                                         std::min(*options.max_trials, 40u))
-                                   : std::optional<unsigned>(40u);
+                                         std::min(*options.max_trials, 48u))
+                                   : std::optional<unsigned>(48u);
             if (!runTier(wns_passes, wns_batch, wns_budget,
                          std::min(options.max_rejections_per_pass, 10u),
                          /*tier_max_halvings=*/6, SensitivityTierMode::WnsPathDrive,
