@@ -719,7 +719,10 @@ void DesignSession::runFullGlobalRouting(bool attach_incremental_guard) {
         command({"set_global_routing_layer_adjustment", "*",
                  std::to_string(inputs_.gr_adjustment)});
     }
-    command({"global_route", "-congestion_iterations", "50", "-allow_congestion"});
+    const int gr_iters =
+        inputs_.gr_congestion_iterations > 0 ? inputs_.gr_congestion_iterations : 10;
+    command({"global_route", "-congestion_iterations", std::to_string(gr_iters),
+             "-allow_congestion"});
     command({"estimate_parasitics", "-global_routing"});
     gr_clean_ = true;
     if (attach_incremental_guard) {
@@ -757,6 +760,15 @@ void DesignSession::refreshTimingOnly() {
     auto* sta = timing();
     sta->updateTiming(false);
     sta->findRequireds();
+}
+
+void DesignSession::refreshPlacementQuick() {
+    reconnectSupplies();
+    suspendIncrementalGr();
+    gr_clean_ = false;
+    command({"estimate_parasitics", "-placement"});
+    design_->getResizer()->invalidateVertexOrdering();
+    timing()->findRequireds();
 }
 
 void DesignSession::refreshFullGlobalRouting() {

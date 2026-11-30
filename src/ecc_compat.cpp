@@ -158,6 +158,13 @@ LegacyEccOptions parseLegacyEccFiles(const std::string& env_path,
                 throw std::invalid_argument("-gr_adjustment must be in [0, 1)");
             }
             gr_adjustment_override = val;
+        } else if (opt.key == "-gr_rc_congestion_iterations" && opt.has_value) {
+            const int val = parseStrictInt(opt.key, opt.value);
+            if (val <= 0) {
+                throw std::invalid_argument(
+                    "-gr_rc_congestion_iterations must be positive");
+            }
+            result.inputs.gr_congestion_iterations = val;
         } else if (opt.key == "-top" && opt.has_value) {
             result.top_module = opt.value;
         } else if (opt.key == "-def" && opt.has_value) {

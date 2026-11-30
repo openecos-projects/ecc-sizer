@@ -112,6 +112,7 @@ Options:
   --spef FILE            Use extracted parasitics (postroute)
   --global-routing       Estimate RC from global routing instead of placement
   --gr-adjustment F      Global routing layer capacity adjustment in [0, 1)
+  --gr-congestion-iterations N  Global routing congestion iterations (default: 10)
   --min-route-layer NAME Minimum routing layer for global routing
   --max-route-layer NAME Maximum routing layer for global routing
   --output PREFIX        Write PREFIX.def/.v/.odb (default: <design>.sized)
@@ -286,6 +287,17 @@ static Options parseOptions(int argc, char** argv) {
                     "invalid --gr-adjustment (expected value in [0, 1)): " + raw);
             }
             result.inputs.gr_adjustment = adj;
+        } else if (arg == "--gr-congestion-iterations") {
+            const std::string raw = value();
+            int iters = 0;
+            const auto [end, ec] =
+                std::from_chars(raw.data(), raw.data() + raw.size(), iters);
+            if (ec != std::errc{} || end != raw.data() + raw.size() || iters <= 0) {
+                throw std::invalid_argument(
+                    "invalid --gr-congestion-iterations (expected positive integer): " +
+                    raw);
+            }
+            result.inputs.gr_congestion_iterations = iters;
         } else if (arg == "--min-route-layer") {
             result.inputs.min_route_layer = value();
         } else if (arg == "--max-route-layer") {
@@ -479,14 +491,15 @@ class ApplicationFlow {
             extracted_updates = std::make_unique<est::IncrementalParasiticsGuard>(
                 session.design().getResizer()->getEstimateParasitics());
         }
-        for (const auto stage : options.stages) {
+        for (size_t idx = 0; idx < options.stages.size(); ++idx) {
+            const auto stage = options.stages[idx];
             const auto begin = std::chrono::steady_clock::now();
             const auto name =
                 std::find_if(std::begin(stage_names), std::end(stage_names),
                              [&](const auto& item) { return item.stage == stage; })
                     ->name;
             spdlog::info("Starting {}", name);
-            execute(stage);
+            execute(stage, idx);
             reportStage(name, begin);
         }
         session.write(options.output);
@@ -568,7 +581,16 @@ class ApplicationFlow {
         }
     }
 
-    void runBuffer(Stage strategy) {
+    bool hasOptimizationStageAfter(size_t index) const {
+        for (size_t next = index + 1; next < options.stages.size(); ++next) {
+            if (options.stages[next] != Stage::Legalize) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void runBuffer(Stage strategy, size_t stage_index) {
         BufferRuntime buffer_runtime;
         static_cast<RepairRuntime&>(buffer_runtime) = runtime;
         if (strategy == Stage::Pbbi) {
@@ -673,9 +695,16 @@ class ApplicationFlow {
         } else {
             if (path.verification == PathVerification::Final) {
                 if (options.inputs.global_routing) {
-                    buffer_runtime.verification_refresh = [this]() {
-                        session.refreshFullGlobalRouting();
-                    };
+                    if (!path.rollback_on_final_placement &&
+                        !hasOptimizationStageAfter(stage_index)) {
+                        buffer_runtime.verification_refresh = [this]() {
+                            session.refreshPlacementQuick();
+                        };
+                    } else {
+                        buffer_runtime.verification_refresh = [this]() {
+                            session.refreshFullGlobalRouting();
+                        };
+                    }
                 } else {
                     buffer_runtime.verification_refresh = refresh;
                 }
@@ -758,7 +787,7 @@ class ApplicationFlow {
         return false;
     }
 
-    void execute(Stage stage) {
+    void execute(Stage stage, size_t stage_index) {
         switch (stage) {
         case Stage::Drv:
             report("drv", DrvRepairer::run(block, sta, refresh,
@@ -813,7 +842,7 @@ class ApplicationFlow {
         case Stage::Pbbi:
         case Stage::Vg:
         case Stage::Gobi:
-            runBuffer(stage);
+            runBuffer(stage, stage_index);
             break;
         case Stage::Ord:
             report("ord", OrdDrvRepairer::run(block, sta, refresh,
@@ -860,7 +889,16 @@ class ApplicationFlow {
                              "skipping redundant global_route");
             } else if (options.inputs.global_routing &&
                        !session.hasExtractedParasitics()) {
-                session.refreshFullGlobalRouting();
+                if (!hasOptimizationStageAfter(stage_index)) {
+                    if (moved) {
+                        session.refreshPlacementQuick();
+                    } else {
+                        spdlog::info("Legalize: final stage with placement unchanged; "
+                                     "skipping exit global_route");
+                    }
+                } else {
+                    session.refreshFullGlobalRouting();
+                }
             } else {
                 refresh();
             }

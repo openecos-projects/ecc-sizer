@@ -1103,7 +1103,9 @@ buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cel
                            sta::dbSta* sta, const std::vector<NetState>& states,
                            const DesignMetrics& current_metrics,
                            const SensitivitySetupOptions& options,
-                           SensitivityTierMode mode = SensitivityTierMode::GeneralDrive) {
+                           SensitivityTierMode mode = SensitivityTierMode::GeneralDrive,
+                           unsigned wns_path_ends = 128,
+                           size_t drive_cand_limit = 0) {
     std::vector<SensitivityCandidate> result;
     auto* network = sta->getDbNetwork();
     const bool vt_only = (mode == SensitivityTierMode::ZeroAreaVt);
@@ -1111,14 +1113,14 @@ buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cel
 
     std::unordered_map<odb::dbNet*, double> weights;
     if (wns_focus) {
-        // Collect drivers directly on the worst 128 violating endpoints so WNS
+        // Collect drivers directly on the worst violating endpoints so WNS
         // critical-path FFs and X0P5/X1 gates across all parallel cones (e.g.
         // 32-bit buses) are upsized first without dilution by non-WNS cones.
-        constexpr unsigned kWnsPathEnds = 128;
+        const unsigned max_ends = std::max(1u, wns_path_ends);
         sta::StringSeq groups;
         const auto ends = sta->findPathEnds(
             nullptr, nullptr, nullptr, false, sta->scenes(), sta::MinMaxAll::max(),
-            kWnsPathEnds, 1, true, false, -detail::kInf, 0.0f, true, groups, true,
+            max_ends, 1, true, false, -detail::kInf, 0.0f, true, groups, true,
             false, false, false, false, false);
         struct WnsNetInfo {
             float worst_slack = 0.0f;
@@ -1127,7 +1129,7 @@ buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cel
         std::unordered_map<odb::dbNet*, WnsNetInfo> wns_nets;
         unsigned used_ends = 0;
         for (auto* end : ends) {
-            if (used_ends++ >= kWnsPathEnds) {
+            if (used_ends++ >= max_ends) {
                 break;
             }
             const float slack = float(end->slack(sta));
@@ -1356,10 +1358,12 @@ buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cel
                   return a.master->getName() < b.master->getName();
               });
     // Tier-1 pure zero-area VT sweeps full negative-slack cones (up to 4096);
-    // Drive tiers stay bounded by options.max_candidates.
+    // Drive tiers stay bounded by drive_cand_limit (default options.max_candidates).
+    const size_t effective_drive_limit =
+        drive_cand_limit > 0 ? drive_cand_limit : size_t(options.max_candidates);
     const size_t cand_limit =
-        vt_only ? std::max<size_t>(4096, options.max_candidates)
-                : size_t(options.max_candidates);
+        vt_only ? std::max<size_t>(4096, effective_drive_limit)
+                : effective_drive_limit;
     if (result.size() > cand_limit) {
         result.resize(cand_limit);
     }
@@ -1691,6 +1695,29 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                update, inspect, needs_refresh, result);
         }
 
+        // Scale drive upsize cap and Tier-2A endpoint coverage proportionally
+        // on large designs (>25k movable insts) while leaving <=10k designs unchanged.
+        unsigned movable_insts = 0;
+        for (auto* inst : block->getInsts()) {
+            if (!inst->isFixed() && !inst->isDoNotTouch() &&
+                !analysis.resizeExcluded(inst)) {
+                ++movable_insts;
+            }
+        }
+        std::optional<unsigned> effective_max_drive_upsizes =
+            options.max_drive_upsizes;
+        if (effective_max_drive_upsizes && *effective_max_drive_upsizes > 0) {
+            const unsigned scaled = std::min(
+                2500u, static_cast<unsigned>(double(movable_insts) * 0.04));
+            effective_max_drive_upsizes =
+                std::max(*effective_max_drive_upsizes, scaled);
+        }
+        const bool large_design = movable_insts > 25000u;
+        const unsigned wns_path_ends = large_design ? 256u : 128u;
+        const size_t drive_cand_limit =
+            large_design ? std::max<size_t>(512, options.max_candidates)
+                         : size_t(options.max_candidates);
+
         // Phase B: Two-tier sensitivity-guided timing sizing in waves with exact
         // OpenSTA incremental timing and bisection backoff (NO per-trial legalize).
         // Tier 1: Zero-area same-footprint faster-VT wave FIRST (dedicated budget).
@@ -1719,8 +1746,9 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 std::vector<SensitivityCandidate> plans;
                 {
                     PhaseTimer timer{result.candidate_ms};
-                    plans = buildSensitivityCandidates(analysis, cells, sta, states,
-                                                       result.after, options, tier_mode);
+                    plans = buildSensitivityCandidates(
+                        analysis, cells, sta, states, result.after, options,
+                        tier_mode, wns_path_ends, drive_cand_limit);
                 }
                 if (!failed_single_insts.empty()) {
                     std::erase_if(plans, [&](const SensitivityCandidate& c) {
@@ -1784,9 +1812,9 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                 area_limit) {
                             continue;
                         }
-                        if (is_drive_upsize && options.max_drive_upsizes &&
+                        if (is_drive_upsize && effective_max_drive_upsizes &&
                             used_drive_upsizes + planned_drive_upsizes >=
-                                *options.max_drive_upsizes) {
+                                *effective_max_drive_upsizes) {
                             continue;
                         }
                         selected.push_back(i);
@@ -1929,12 +1957,14 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             }
         }
         // Tier 2A: WNS-path Drive Focus — directly upsizes critical FFs and
-        // X0P5/X1 gates across the worst 128 violating endpoints ranked by raw
+        // X0P5/X1 gates across the worst violating endpoints ranked by raw
         // 2-stage delay gain (not diluted by VT-only area weights).
         if (allow_any_trials && options.max_passes > 0 &&
             result.after.setup_wns < 0.0f) {
             const unsigned wns_passes = std::min(options.max_passes, 10u);
-            const unsigned wns_batch = std::min(options.batch_size, 16u);
+            const unsigned wns_batch =
+                large_design ? std::min(options.batch_size, 32u)
+                             : std::min(options.batch_size, 16u);
             const std::optional<unsigned> wns_budget =
                 options.max_trials ? std::optional<unsigned>(
                                          std::min(*options.max_trials, 48u))
@@ -1959,8 +1989,10 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                  ? (*t2b_budget - tier2a_attempted)
                                  : 0u;
             }
+            const unsigned t2b_batch =
+                large_design ? std::max(options.batch_size, 96u) : options.batch_size;
             if (!t2b_budget || *t2b_budget > 0) {
-                if (!runTier(options.max_passes, options.batch_size, t2b_budget,
+                if (!runTier(options.max_passes, t2b_batch, t2b_budget,
                              options.max_rejections_per_pass,
                              /*tier_max_halvings=*/10,
                              SensitivityTierMode::GeneralDrive, tier2b_accepted,

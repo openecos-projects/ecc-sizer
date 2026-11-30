@@ -40,6 +40,7 @@ struct DesignInputs {
     std::string spef;
     bool global_routing = false;
     double gr_adjustment = -1.0;
+    int gr_congestion_iterations = 10;
     std::string min_route_layer;
     std::string max_route_layer;
     std::string def_out_path;
@@ -74,6 +75,7 @@ class DesignSession {
                                         const sta::Scene* scene = nullptr) const;
     void refresh();
     void refreshTimingOnly();
+    void refreshPlacementQuick();
     void refreshFullGlobalRouting();
     void suspendIncrementalGr();
     void resumeIncrementalGr();
