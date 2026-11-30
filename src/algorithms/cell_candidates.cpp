@@ -16,9 +16,11 @@ std::vector<const CellModel*> CellCandidates::resize(const NetState& state,
     std::vector<const CellModel*> result;
     auto* driver = state.driver->getInst();
     auto* original = network_->libertyCell(driver);
+    const bool allow_clock_input =
+        original && original->hasSequentials() && opts_.allow_sequential_resize;
     if (!original || driver->isFixed() || driver->isDoNotTouch() ||
         analysis_.resizeExcluded(driver) || state.fanout_ratio > 1 ||
-        (vt_only && analysis_.protectedInputs(driver))) {
+        (vt_only && analysis_.protectedInputs(driver, allow_clock_input))) {
         return result;
     }
     auto [it, fresh] = equivalents_.try_emplace(original);
@@ -38,28 +40,51 @@ std::vector<const CellModel*> CellCandidates::resize(const NetState& state,
                                  : a.master->getName() < b.master->getName();
                   });
     }
+    const char* driver_port_name = state.driver->getMTerm()->getConstName();
     for (const auto& candidate : it->second) {
         auto* master = driver->getMaster();
         if ((vt_only ? !analysis_.isVtSwap(master, candidate.master)
                      : candidate.cell->libertyLibrary() != original->libertyLibrary() ||
                            (downsize ? candidate.area >= area(master)
                                      : candidate.area <= area(master))) ||
-            !compatibleCellMasters(master, candidate.master) ||
-            (check_load &&
-             state.capacitance > candidate.max_cap * (1 - opts_.margin))) {
+            !compatibleCellMasters(master, candidate.master)) {
+            continue;
+        }
+        auto* out_port = candidate.cell->findLibertyPort(driver_port_name);
+        if (!out_port) {
+            out_port = candidate.output;
+        }
+        if (!out_port) {
+            continue;
+        }
+        float max_cap = candidate.max_cap;
+        if (out_port != candidate.output) {
+            bool cap_exists = false;
+            out_port->capacitanceLimit(sta::MinMax::max(), max_cap, cap_exists);
+            if (!cap_exists) {
+                candidate.cell->libertyLibrary()->defaultMaxCapacitance(max_cap,
+                                                                        cap_exists);
+            }
+            if (!cap_exists) {
+                max_cap = kInf;
+            }
+        }
+        if (check_load && state.capacitance > max_cap * (1 - opts_.margin)) {
             continue;
         }
         float limit = state.slew_limit, local_limit;
         bool exists = false;
-        candidate.output->slewLimit(sta::MinMax::max(), local_limit, exists);
+        out_port->slewLimit(sta::MinMax::max(), local_limit, exists);
         if (!exists) {
             candidate.cell->libertyLibrary()->defaultMaxSlew(local_limit, exists);
         }
         if (exists) {
             limit = std::min(limit, local_limit);
         }
+        CellModel eval = candidate;
+        eval.output = out_port;
         const float slew =
-            analysis_.predictedSlew(candidate, state.capacitance, state.input_slew);
+            analysis_.predictedSlew(eval, state.capacitance, state.input_slew);
         if (!check_load ||
             (std::isfinite(slew) && slew <= limit * (1 - opts_.margin))) {
             result.push_back(&candidate);

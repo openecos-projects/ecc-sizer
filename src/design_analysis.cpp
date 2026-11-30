@@ -72,7 +72,9 @@ DesignAnalysis::DesignAnalysis(odb::dbBlock* block, sta::dbSta* sta,
                 continue;
             }
             auto* cell = network_->libertyCell(network_->dbToSta(master));
-            if (cell == nullptr || cell->dontUse() || cell->hasSequentials() ||
+            const bool sequential = cell && cell->hasSequentials();
+            if (cell == nullptr || cell->dontUse() ||
+                (sequential && !opts_.allow_sequential_resize) ||
                 cell->isClockGate() || cell->isIsolationCell() ||
                 cell->isLevelShifter()) {
                 continue;
@@ -94,14 +96,18 @@ DesignAnalysis::DesignAnalysis(odb::dbBlock* block, sta::dbSta* sta,
                     input = port;
                     ++inputs;
                 } else if (term->getIoType() == odb::dbIoType::OUTPUT) {
+                    if (port->tristateEnable()) {
+                        invalid = true;
+                        break;
+                    }
                     output = port;
                     ++outputs;
                 } else {
                     invalid = true;
                 }
             }
-            if (invalid || inputs == 0 || outputs != 1 || !output->function() ||
-                output->tristateEnable()) {
+            if (invalid || inputs == 0 || (sequential ? outputs == 0 : outputs != 1) ||
+                (!sequential && (!output->function() || output->tristateEnable()))) {
                 continue;
             }
             float cap = 0;
@@ -114,7 +120,7 @@ DesignAnalysis::DesignAnalysis(odb::dbBlock* block, sta::dbSta* sta,
                 cap = kInf;
             }
             cells_.push_back({master, cell, nullptr, output, area(master), cap});
-            if (cell->isBuffer() && inputs == 1) {
+            if (!sequential && cell->isBuffer() && inputs == 1) {
                 buffers_.push_back({master, cell, input, output, area(master), cap});
             }
         }
@@ -407,7 +413,7 @@ bool DesignAnalysis::isVtSwap(odb::dbMaster* from, odb::dbMaster* to) const {
              oa->voltage() == ob->voltage() && oa->temperature() == ob->temperature()));
 }
 
-bool DesignAnalysis::protectedInputs(odb::dbInst* inst) const {
+bool DesignAnalysis::protectedInputs(odb::dbInst* inst, bool allow_clock_input) const {
     for (auto* pin : inst->getITerms()) {
         if (pin->getSigType() == odb::dbSigType::POWER ||
             pin->getSigType() == odb::dbSigType::GROUND) {
@@ -415,9 +421,15 @@ bool DesignAnalysis::protectedInputs(odb::dbInst* inst) const {
         }
         auto* net = pin->getNet();
         if (!net || pin->getIoType() == odb::dbIoType::INOUT || net->isDoNotTouch() ||
-            net->isSpecial() ||
-            sta_->isClock(network_->dbToSta(net), sta_->cmdMode())) {
+            net->isSpecial()) {
             return true;
+        }
+        if (sta_->isClock(network_->dbToSta(net), sta_->cmdMode())) {
+            const auto* port = network_->libertyPort(network_->dbToSta(pin));
+            if (!(allow_clock_input && pin->getIoType() == odb::dbIoType::INPUT &&
+                  port && port->isClock())) {
+                return true;
+            }
         }
     }
     return false;

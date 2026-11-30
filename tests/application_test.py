@@ -87,7 +87,7 @@ set_max_fanout 4 [current_design]
                 output = self.run_sizer(self.script, "--flow", flow, ok=False)
                 self.assertIn("independent flow", output)
                 self.assertNotIn("input must not execute", output)
-        for flow in ("preplace", "preplace-gain", "path", "vg", "gobi", "pbbi"):
+        for flow in ("preplace", "preplace-gain", "vg", "gobi", "pbbi"):
             for rc in (("--spef", "missing.spef"), ("--global-routing",)):
                 with self.subTest(flow=flow, rc=rc):
                     output = self.run_sizer(self.script, "--flow", flow, *rc,
@@ -95,6 +95,13 @@ set_max_fanout 4 [current_design]
                     self.assertIn("zero wire RC" if flow.startswith("preplace")
                                   else "placement RC", output)
                     self.assertNotIn("input must not execute", output)
+        for args in (("--flow", "path", "--spef", "missing.spef"),
+                     ("--flow", "path", "--global-routing",
+                      "--set", "buffer.path.incremental_parasitics=true")):
+            with self.subTest(args=args):
+                output = self.run_sizer(self.script, *args, ok=False)
+                self.assertIn("placement RC", output)
+                self.assertNotIn("input must not execute", output)
         self.assertFalse(list(self.work.glob("*.odb")))
 
     def test_drv_setup_default_and_odb_round_trip(self):
@@ -267,8 +274,10 @@ read_spef {{{spef}}}
         self.assertIn("zero wire RC", self.run_sizer(extracted_script, "--flow", "preplace", ok=False))
         with self.script.open("a") as script:
             script.write("make_tracks\nset_routing_layers -signal metal2-metal6 -clock metal2-metal6\n")
-        output = self.run_sizer(self.script, "--global-routing", "--flow", "drv,setup,power,hold",
+        output = self.run_sizer(self.script, "--global-routing", "--gr-adjustment", "0.5",
+                                "--flow", "path,drv,setup,power,hold",
                                 "--threads", "1", "--output", self.work / "routed")
+        self.assertIn("path finished", output)
         self.assertIn("hold finished", output)
 
     def test_power_uses_loaded_design_and_abacus(self):

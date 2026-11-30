@@ -16,6 +16,9 @@ class dbBlock;
 namespace sta {
 class dbSta;
 }
+namespace est {
+class IncrementalParasiticsGuard;
+}
 
 namespace ecc {
 struct DesignInputs {
@@ -28,6 +31,7 @@ struct DesignInputs {
     std::string rc;
     std::string spef;
     bool global_routing = false;
+    double gr_adjustment = -1.0;
 };
 
 // Owns the OpenROAD session. OpenDB is the only mutable design model;
@@ -50,14 +54,19 @@ class DesignSession {
     void initializeParasitics();
     bool hasExtractedParasitics() const;
     void refresh();
+    void refreshFullGlobalRouting();
     void reconnectSupplies();
     void write(const std::string& prefix) const;
 
   private:
+    class GrMoveObserver;
     std::unique_ptr<ord::Tech> tech_;
     std::unique_ptr<ord::Design> design_;
+    std::unique_ptr<GrMoveObserver> gr_move_observer_;
+    std::unique_ptr<est::IncrementalParasiticsGuard> incremental_gr_guard_;
     DesignInputs inputs_;
     bool script_spef_ = false;
+    bool gr_initialized_ = false;
     unsigned baseline_missing_supplies_ = 0;
 };
 

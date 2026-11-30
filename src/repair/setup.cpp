@@ -111,7 +111,9 @@ static std::vector<SetupCandidate> setupCandidates(DesignAnalysis& analysis,
             continue;
         }
         const auto original = analysis.driverModel(state);
-        if (!original.cell || original.cell->hasSequentials() ||
+        const bool sequential = original.cell && original.cell->hasSequentials();
+        if (!original.cell ||
+            (sequential && !options.common.allow_sequential_resize) ||
             original.cell->isClockGate() || original.cell->isIsolationCell() ||
             original.cell->isLevelShifter()) {
             continue;
@@ -123,19 +125,31 @@ static std::vector<SetupCandidate> setupCandidates(DesignAnalysis& analysis,
         }
         bool protected_input = false;
         for (auto* pin : state.driver->getInst()->getITerms()) {
-            if (pin->getIoType() == odb::dbIoType::INPUT && pin->getNet() &&
-                (pin->getNet()->isDoNotTouch() || pin->getNet()->isSpecial() ||
-                 sta->isClock(network->dbToSta(pin->getNet()), sta->cmdMode()))) {
-                protected_input = true;
+            if (pin->getIoType() == odb::dbIoType::INPUT && pin->getNet()) {
+                auto* net = pin->getNet();
+                if (net->isDoNotTouch() || net->isSpecial()) {
+                    protected_input = true;
+                } else if (sta->isClock(network->dbToSta(net), sta->cmdMode())) {
+                    const auto* port = network->libertyPort(network->dbToSta(pin));
+                    if (!(sequential && options.common.allow_sequential_resize &&
+                          port && port->isClock())) {
+                        protected_input = true;
+                    }
+                }
             }
         }
         if (!protected_input && options.common.actions.resize) {
             auto replacements = cells.resize(state);
             const auto vt = cells.resize(state, false, true);
             replacements.insert(replacements.end(), vt.begin(), vt.end());
+            const char* driver_port_name = state.driver->getMTerm()->getConstName();
             for (const auto* replacement : replacements) {
+                CellModel eval = *replacement;
+                if (auto* port = replacement->cell->findLibertyPort(driver_port_name)) {
+                    eval.output = port;
+                }
                 const float after = analysis.predictedDelay(
-                    *replacement, state.capacitance, state.input_slew);
+                    eval, state.capacitance, state.input_slew);
                 if (before - after > options.min_improvement) {
                     result.push_back({state.net,
                                       state.driver->getInst(),
@@ -221,6 +235,40 @@ static std::vector<SetupCandidate> setupCandidates(DesignAnalysis& analysis,
                   }
                   return a.loads.size() < b.loads.size();
               });
+    // Optionally interleave candidates round-robin by driver so a single
+    // critical gate with many drive strengths cannot crowd out distinct
+    // drivers within max_candidates or within one batch_size window.
+    if (options.round_robin_drivers && result.size() > 1) {
+        std::vector<odb::dbInst*> driver_order;
+        std::unordered_map<odb::dbInst*, std::vector<SetupCandidate>> by_driver;
+        for (auto& cand : result) {
+            auto& bucket = by_driver[cand.driver];
+            if (bucket.empty()) {
+                driver_order.push_back(cand.driver);
+            }
+            bucket.push_back(std::move(cand));
+        }
+        if (driver_order.size() > 1) {
+            std::vector<SetupCandidate> interleaved;
+            interleaved.reserve(result.size());
+            for (size_t rank = 0; interleaved.size() < result.size(); ++rank) {
+                bool added = false;
+                for (auto* driver : driver_order) {
+                    auto& bucket = by_driver[driver];
+                    if (rank < bucket.size()) {
+                        interleaved.push_back(std::move(bucket[rank]));
+                        added = true;
+                    }
+                }
+                if (!added) {
+                    break;
+                }
+            }
+            result = std::move(interleaved);
+        } else {
+            result = std::move(by_driver[driver_order.front()]);
+        }
+    }
     if (result.size() > options.max_candidates) {
         result.resize(options.max_candidates);
     }
@@ -237,8 +285,7 @@ static bool acceptableSetup(const DesignMetrics& before, const DesignMetrics& af
            (after.setup_wns > before.setup_wns + improvement ||
             after.setup_tns >
                 before.setup_tns + std::max(improvement, tns_tolerance)) &&
-           detail::noNewDrv(before, after) &&
-           after.severity <= before.severity + tolerance.drv_severity;
+           detail::drvNonRegressing(before, after, tolerance);
 }
 
 SetupRepairResult SetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
@@ -339,14 +386,20 @@ SetupRepairResult SetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             }
             EcoTransaction transaction(block);
             unsigned inserted = 0, resized = 0, downsized = 0, vt_swaps = 0;
+            bool needs_legalize = false;
             try {
                 for (const auto i : selected) {
                     const auto& plan = plans[i];
                     if (plan.loads.empty()) {
+                        auto* old_master = plan.driver->getMaster();
                         const bool vt =
-                            analysis.isVtSwap(plan.driver->getMaster(), plan.master);
+                            analysis.isVtSwap(old_master, plan.master);
                         if (!replaceCell({plan.driver, plan.master})) {
                             continue;
+                        }
+                        if (plan.master->getWidth() != old_master->getWidth() ||
+                            plan.master->getHeight() != old_master->getHeight()) {
+                            needs_legalize = true;
                         }
                         ++resized;
                         vt_swaps += vt;
@@ -362,6 +415,7 @@ SetupRepairResult SetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             throw std::runtime_error(edit.message);
                         }
                         ++inserted;
+                        needs_legalize = true;
                     }
                 }
                 if (!inserted && !resized) {
@@ -371,7 +425,8 @@ SetupRepairResult SetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     continue;
                 }
                 ++result.attempted_batches;
-                if (runtime.prepare) {
+                if ((!options.skip_same_footprint_prepare || needs_legalize) &&
+                    runtime.prepare) {
                     SetupPhaseTimer timer{result.prepare_ms};
                     runtime.prepare();
                 }

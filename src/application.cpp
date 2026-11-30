@@ -93,6 +93,7 @@ Options:
   --legalizer NAME    opendp (default) or abacus, with OpenDP fallback
   --spef FILE         Use extracted parasitics (postroute)
   --global-routing    Estimate RC from global routing instead of placement
+  --gr-adjustment F   Global routing layer capacity adjustment in [0, 1)
   --output PREFIX     Write PREFIX.def/.v/.odb (default: <design>.sized)
   --threads N         STA worker count (default: available hardware threads)
   --config FILE       Optional advanced repair key=value configuration
@@ -133,7 +134,11 @@ static bool isPreplacement(Stage stage) {
 }
 
 static bool requiresPlacementRc(Stage stage) {
-    return stage == Stage::Path || stage == Stage::Vg || stage == Stage::Gobi || stage == Stage::Pbbi;
+    return stage == Stage::Vg || stage == Stage::Gobi || stage == Stage::Pbbi;
+}
+
+static bool hasPathStage(const std::vector<Stage>& stages) {
+    return std::find(stages.begin(), stages.end(), Stage::Path) != stages.end();
 }
 
 static void validateFlow(const Options& options) {
@@ -151,6 +156,14 @@ static void validateFlow(const Options& options) {
         std::any_of(options.stages.begin(), options.stages.end(), requiresPlacementRc);
     if (placement_only &&
         (!options.inputs.spef.empty() || options.inputs.global_routing)) {
+        throw std::invalid_argument(
+            "buffer requires placement RC; use drv, setup, power or hold for "
+            "postroute/global-routing repair");
+    }
+    if (hasPathStage(options.stages) &&
+        (!options.inputs.spef.empty() ||
+         (options.inputs.global_routing &&
+          options.repair.buffer.path.incremental_parasitics))) {
         throw std::invalid_argument(
             "buffer requires placement RC; use drv, setup, power or hold for "
             "postroute/global-routing repair");
@@ -187,6 +200,15 @@ static Options parseOptions(int argc, char** argv) {
             result.inputs.spef = value();
         } else if (arg == "--global-routing") {
             result.inputs.global_routing = true;
+        } else if (arg == "--gr-adjustment") {
+            const std::string raw = value();
+            size_t end = 0;
+            const double adj = std::stod(raw, &end);
+            if (end != raw.size() || !std::isfinite(adj) || adj < 0.0 || adj >= 1.0) {
+                throw std::invalid_argument(
+                    "invalid --gr-adjustment (expected value in [0, 1)): " + raw);
+            }
+            result.inputs.gr_adjustment = adj;
         } else if (arg == "--legalizer") {
             const auto name = value();
             if (name == "opendp") {
@@ -378,9 +400,13 @@ class ApplicationFlow {
         sta->setThreadCount(static_cast<int>(options.repair.sta_threads));
         const bool placement_only = std::any_of(
             options.stages.begin(), options.stages.end(), requiresPlacementRc);
-        if (placement_only &&
-            (!options.inputs.spef.empty() || options.inputs.global_routing ||
-             session.hasExtractedParasitics())) {
+        if ((placement_only &&
+             (!options.inputs.spef.empty() || options.inputs.global_routing ||
+              session.hasExtractedParasitics())) ||
+            (hasPathStage(options.stages) &&
+             (!options.inputs.spef.empty() || session.hasExtractedParasitics() ||
+              (options.inputs.global_routing &&
+               options.repair.buffer.path.incremental_parasitics)))) {
             throw std::invalid_argument(
                 "buffer requires placement RC; use drv, setup, power or hold "
                 "for postroute/global-routing repair");
@@ -529,6 +555,12 @@ class ApplicationFlow {
                           stats.geometry_ms / 1000, stats.rc_ms / 1000,
                           stats.sta_ms / 1000, stats.updates, stats.verifications);
         } else {
+            if (options.inputs.global_routing &&
+                path.verification == PathVerification::Final) {
+                buffer_runtime.verification_refresh = [this]() {
+                    session.refreshFullGlobalRouting();
+                };
+            }
             report_path(BufferRepairer::run(block, sta, refresh, path, buffer_runtime));
         }
     }

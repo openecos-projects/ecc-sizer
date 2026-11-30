@@ -435,8 +435,7 @@ BufferRepairResult BufferRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                         detail::tnsTolerance(trial.before.setup_tns, t);
         const bool accepted =
             strict && detail::timingNonRegressing(trial.before, trial.after, t) &&
-            detail::noNewDrv(trial.before, trial.after) &&
-            trial.after.severity <= trial.before.severity + t.drv_severity;
+            detail::drvNonRegressing(trial.before, trial.after, t);
         spdlog::info("PBBI validation: accepted={} buffers={} WNS={:.6f}->{:.6f}ns "
                      "TNS={:.6f}->{:.6f}ns",
                      accepted, trial.buffers, trial.before.setup_wns * 1e9,
@@ -710,12 +709,14 @@ std::vector<std::string> rejectionReasons(const DesignMetrics& before,
     if (!(after.setup_tns + tns_tolerance >= before.setup_tns)) {
         reasons.emplace_back("setup_tns");
     }
-    if (!(after.hold_wns + tolerance.wns_absolute >= before.hold_wns)) {
-        reasons.emplace_back("hold_wns");
-    }
-    if (!(after.hold_tns + detail::tnsTolerance(before.hold_tns, tolerance) >=
-          before.hold_tns)) {
-        reasons.emplace_back("hold_tns");
+    if (tolerance.check_hold) {
+        if (!(after.hold_wns + tolerance.wns_absolute >= before.hold_wns)) {
+            reasons.emplace_back("hold_wns");
+        }
+        if (!(after.hold_tns + detail::tnsTolerance(before.hold_tns, tolerance) >=
+              before.hold_tns)) {
+            reasons.emplace_back("hold_tns");
+        }
     }
     const double objective_tns_tolerance =
         local ? detail::tnsTolerance(float(objective_tns_before), tolerance)
@@ -737,17 +738,19 @@ std::vector<std::string> rejectionReasons(const DesignMetrics& before,
                        after.setup_wns, after.setup_tns, improvement == 0)) {
         reasons.emplace_back("no_global_gain");
     }
-    if (after.total_slew_violations > before.total_slew_violations) {
-        reasons.emplace_back("slew");
-    }
-    if (after.total_cap_violations > before.total_cap_violations) {
-        reasons.emplace_back("cap");
-    }
-    if (after.total_fanout_violations > before.total_fanout_violations) {
-        reasons.emplace_back("fanout");
-    }
-    if (!(after.severity <= before.severity + tolerance.drv_severity)) {
-        reasons.emplace_back("drv_severity");
+    if (tolerance.check_drv) {
+        if (after.total_slew_violations > before.total_slew_violations) {
+            reasons.emplace_back("slew");
+        }
+        if (after.total_cap_violations > before.total_cap_violations) {
+            reasons.emplace_back("cap");
+        }
+        if (after.total_fanout_violations > before.total_fanout_violations) {
+            reasons.emplace_back("fanout");
+        }
+        if (!(after.severity <= before.severity + tolerance.drv_severity)) {
+            reasons.emplace_back("drv_severity");
+        }
     }
     return reasons;
 }

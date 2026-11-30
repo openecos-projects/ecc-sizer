@@ -256,6 +256,15 @@ TEST(RepairConfig, SectionsUnitsAndRoundTrip)
   config.set("buffer.vg.max_group_loads", "2");
   EXPECT_EQ(config.power.objective, ecc::PowerObjective::Total);
   EXPECT_EQ(config.common.vt_suffixes.size(), 3);
+  EXPECT_TRUE(config.common.tolerances.check_hold);
+  EXPECT_TRUE(config.common.tolerances.check_drv);
+  EXPECT_FALSE(config.common.allow_sequential_resize);
+  config.set("tolerances.check_hold", "false");
+  config.set("tolerances.check_drv", "false");
+  config.set("common.allow_sequential_resize", "true");
+  EXPECT_FALSE(config.common.tolerances.check_hold);
+  EXPECT_FALSE(config.common.tolerances.check_drv);
+  EXPECT_TRUE(config.common.allow_sequential_resize);
   auto text = serialized(config);
   ecc::RepairConfig restored;
   std::istringstream saved(text);

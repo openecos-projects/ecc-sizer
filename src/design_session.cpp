@@ -12,6 +12,7 @@
 #include "lef_layer_rc.h"
 #include "grt/GlobalRouter.h"
 #include "odb/db.h"
+#include "odb/dbBlockCallBackObj.h"
 #include "ord/Design.h"
 #include "ord/OpenRoad.hh"
 #include "ord/Tech.h"
@@ -23,6 +24,46 @@
 #include "tcl.h"
 
 namespace ecc {
+class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
+  public:
+    GrMoveObserver(odb::dbBlock* block, est::EstimateParasitics* estimator,
+                   grt::GlobalRouter* grouter)
+        : estimator_(estimator), grouter_(grouter) {
+        addOwner(block);
+    }
+    ~GrMoveObserver() override { removeOwner(); }
+
+    void inDbPostMoveInst(odb::dbInst* inst) override {
+        if (!inst || !estimator_->isIncrementalParasiticsEnabled()) {
+            return;
+        }
+        for (auto* iterm : inst->getITerms()) {
+            if (auto* net = iterm->getNet()) {
+                if (!net->isSpecial()) {
+                    estimator_->parasiticsInvalid(net);
+                }
+            }
+        }
+    }
+
+    void inDbInstSwapMasterAfter(odb::dbInst* inst) override {
+        if (!inst || !estimator_->isIncrementalParasiticsEnabled()) {
+            return;
+        }
+        for (auto* iterm : inst->getITerms()) {
+            if (auto* net = iterm->getNet()) {
+                if (!net->isSpecial()) {
+                    grouter_->addDirtyNet(net);
+                }
+            }
+        }
+    }
+
+  private:
+    est::EstimateParasitics* estimator_;
+    grt::GlobalRouter* grouter_;
+};
+
 static void requireFile(const std::string& path) {
     if (!std::filesystem::is_regular_file(path)) {
         throw std::invalid_argument("input file does not exist: " + path);
@@ -108,7 +149,9 @@ DesignSession::DesignSession(const DesignInputs& inputs) : inputs_(inputs) {
         }
     }
     markExternalPadOnlyNetsDontTouch(block());
-    block()->globalConnect(false, false);
+    if (!block()->getGlobalConnects().empty()) {
+        block()->globalConnect(false, false);
+    }
     connectMissingWildcardSpecialNetPins(block());
     baseline_missing_supplies_ = missingSupplies(block());
     design_->getResizer()->setBlockageAwareSteiner(true);
@@ -324,12 +367,22 @@ bool DesignSession::hasExtractedParasitics() const {
 }
 
 void DesignSession::reconnectSupplies() {
-    block()->globalConnect(false, false);
+    if (!block()->getGlobalConnects().empty()) {
+        block()->globalConnect(false, false);
+    }
     connectMissingWildcardSpecialNetPins(block());
     if (missingSupplies(block()) > baseline_missing_supplies_) {
         throw std::runtime_error(
             "repair introduced disconnected or mismatched supply pins");
     }
+}
+
+void DesignSession::refreshFullGlobalRouting() {
+    reconnectSupplies();
+    incremental_gr_guard_.reset();
+    gr_move_observer_.reset();
+    gr_initialized_ = false;
+    refresh();
 }
 
 void DesignSession::refresh() {
@@ -339,10 +392,23 @@ void DesignSession::refresh() {
         design_->getResizer()->updateParasiticsAndTiming();
         estimator->refreshNonSpefParasitics(inputs_.global_routing);
     } else if (inputs_.global_routing) {
-        command({"estimate_parasitics", "-placement"});
-        design_->getGlobalRouter()->clear();
-        command({"global_route", "-allow_congestion"});
-        command({"estimate_parasitics", "-global_routing"});
+        if (!gr_initialized_) {
+            command({"estimate_parasitics", "-placement"});
+            design_->getGlobalRouter()->clear();
+            if (inputs_.gr_adjustment >= 0.0) {
+                command({"set_global_routing_layer_adjustment", "*",
+                         std::to_string(inputs_.gr_adjustment)});
+            }
+            command({"global_route", "-allow_congestion"});
+            command({"estimate_parasitics", "-global_routing"});
+            gr_initialized_ = true;
+            gr_move_observer_ = std::make_unique<GrMoveObserver>(
+                block(), estimator, design_->getGlobalRouter());
+            incremental_gr_guard_ =
+                std::make_unique<est::IncrementalParasiticsGuard>(estimator);
+        } else {
+            design_->getResizer()->updateParasiticsAndTiming();
+        }
     } else {
         command({"estimate_parasitics", "-placement"});
     }

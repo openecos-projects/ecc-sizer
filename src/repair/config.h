@@ -23,6 +23,8 @@ struct RepairTolerances {
     float tns_absolute = 1e-15f;
     float tns_relative = 1e-6f;
     double drv_severity = 1e-6;
+    bool check_hold = true;
+    bool check_drv = true;
 };
 // An absent limit is unbounded. Zero is an actual count, never an enable switch.
 unsigned remainingBufferBudget(std::optional<unsigned> limit, unsigned used);
@@ -45,6 +47,7 @@ struct RepairCommonOptions {
     // Empty disables VT moves; no technology naming is guessed.
     std::vector<std::string> vt_suffixes;
     float load_downsize_slack_margin = 0;
+    bool allow_sequential_resize = false;
     RepairTolerances tolerances;
     void validate() const;
 };
@@ -73,6 +76,8 @@ struct SetupRepairSettings {
     // Both optimizations operate only while the committed design is unchanged.
     bool skip_duplicate_trials = true;
     bool defer_rollback_refresh = true;
+    bool round_robin_drivers = false;
+    bool skip_same_footprint_prepare = false;
     std::optional<unsigned> max_inserted_buffers;
     unsigned min_side_loads = 2;
     std::optional<double> max_area_growth = 0.02;

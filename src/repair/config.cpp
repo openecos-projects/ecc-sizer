@@ -267,6 +267,8 @@ static void visitSettings(Config& c, Visitor&& visit) {
     visit("setup.max_passes", c.setup.max_passes, 1.0);
     visit("setup.skip_duplicate_trials", c.setup.skip_duplicate_trials, 1.0);
     visit("setup.defer_rollback_refresh", c.setup.defer_rollback_refresh, 1.0);
+    visit("setup.round_robin_drivers", c.setup.round_robin_drivers, 1.0);
+    visit("setup.skip_same_footprint_prepare", c.setup.skip_same_footprint_prepare, 1.0);
     visit("setup.max_trials", c.setup.max_trials, 1.0);
     visit("setup.max_path_ends", c.setup.max_path_ends, 1.0);
     visit("setup.paths_per_endpoint", c.setup.paths_per_endpoint, 1.0);
@@ -309,8 +311,11 @@ static void visitSettings(Config& c, Visitor&& visit) {
     visit("tolerances.tns_absolute_ns", c.common.tolerances.tns_absolute, 1e9);
     visit("tolerances.tns_relative", c.common.tolerances.tns_relative, 1.0);
     visit("tolerances.drv_severity", c.common.tolerances.drv_severity, 1.0);
+    visit("tolerances.check_hold", c.common.tolerances.check_hold, 1.0);
+    visit("tolerances.check_drv", c.common.tolerances.check_drv, 1.0);
     visit("runtime.sta_threads", c.sta_threads, 1.0);
     visit("common.vt_suffixes", c.common.vt_suffixes, 1.0);
+    visit("common.allow_sequential_resize", c.common.allow_sequential_resize, 1.0);
 }
 
 void RepairCommonOptions::validate() const {

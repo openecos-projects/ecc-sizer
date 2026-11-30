@@ -175,7 +175,7 @@ class DesignAnalysis {
     // Require the same drive stem, footprint and characterized PVT.
     bool isVtSwap(odb::dbMaster* from, odb::dbMaster* to) const;
 
-    bool protectedInputs(odb::dbInst* inst) const;
+    bool protectedInputs(odb::dbInst* inst, bool allow_clock_input = false) const;
 
   private:
     std::optional<NetState> analyzeNet(odb::dbNet* net, DesignMetrics& metrics);
@@ -228,15 +228,22 @@ inline float tnsTolerance(float baseline, const RepairTolerances& tolerances) {
 inline bool timingNonRegressing(const DesignMetrics& before, const DesignMetrics& after,
                                 const RepairTolerances& tolerances) {
     return after.setup_wns + tolerances.wns_absolute >= before.setup_wns &&
-           after.hold_wns + tolerances.wns_absolute >= before.hold_wns &&
            after.setup_tns + tnsTolerance(before.setup_tns, tolerances) >=
                before.setup_tns &&
-           after.hold_tns + tnsTolerance(before.hold_tns, tolerances) >=
-               before.hold_tns;
+           (!tolerances.check_hold ||
+            (after.hold_wns + tolerances.wns_absolute >= before.hold_wns &&
+             after.hold_tns + tnsTolerance(before.hold_tns, tolerances) >=
+                 before.hold_tns));
 }
 inline bool noNewDrv(const DesignMetrics& before, const DesignMetrics& after) {
     return after.total_slew_violations <= before.total_slew_violations &&
            after.total_cap_violations <= before.total_cap_violations &&
            after.total_fanout_violations <= before.total_fanout_violations;
+}
+inline bool drvNonRegressing(const DesignMetrics& before, const DesignMetrics& after,
+                             const RepairTolerances& tolerances) {
+    return !tolerances.check_drv ||
+           (noNewDrv(before, after) &&
+            after.severity <= before.severity + tolerances.drv_severity);
 }
 } // namespace ecc::detail
