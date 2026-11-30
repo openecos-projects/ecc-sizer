@@ -337,7 +337,8 @@ LegacyEccOptions parseLegacyEccFiles(const std::string& env_path,
         result.repair.buffer.path.rollback_on_final_placement = false;
         result.repair.buffer.path.use_dap = true;
         result.repair.buffer.path.max_paths = 32;
-        result.repair.buffer.path.search_patience = 64;
+        result.repair.buffer.path.max_trials = 240;
+        result.repair.buffer.path.search_patience = 32;
         result.repair.buffer.path.placement = PathPlacement::Final;
         if (result.inputs.global_routing) {
             result.repair.buffer.path.verification = PathVerification::Final;

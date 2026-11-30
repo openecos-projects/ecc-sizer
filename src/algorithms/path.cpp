@@ -2220,6 +2220,21 @@ void PathProgress::observe(const DesignMetrics& committed, bool accepted) {
     if (!options_.search_patience) {
         return;
     }
+    if (options_.use_dap) {
+        if (!accepted) {
+            remaining_ -= 1;
+            return;
+        }
+        if (committed.setup_wns >= 0 && committed.setup_tns >= 0) {
+            remaining_ = *options_.search_patience;
+        } else {
+            remaining_ =
+                std::min(double(*options_.search_patience), remaining_ + 1.0);
+        }
+        reference_wns_ = std::max(reference_wns_, double(committed.setup_wns));
+        reference_tns_ = std::max(reference_tns_, double(committed.setup_tns));
+        return;
+    }
     remaining_ -= 1;
     if (!accepted) {
         return;

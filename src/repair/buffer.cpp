@@ -1193,8 +1193,15 @@ BufferRepairResult BufferRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
     const double area_limit = options.max_area_growth
                                   ? result.before.area * (1 + *options.max_area_growth)
                                   : std::numeric_limits<double>::infinity();
+    constexpr unsigned kDefaultDapMaxTrials = 250;
+    const std::optional<unsigned> effective_max_trials =
+        options.max_trials ? options.max_trials
+                           : (options.use_dap
+                                  ? std::optional<unsigned>(kDefaultDapMaxTrials)
+                                  : std::nullopt);
     const auto trials_available = [&]() {
-        return !options.max_trials || result.attempted_trials < *options.max_trials;
+        return !effective_max_trials ||
+               result.attempted_trials < *effective_max_trials;
     };
     reportEvent(runtime, BufferEvent::Kind::SearchStarted, result);
     PathSearchState search{result.before, result.after, result.inserted_buffers,

@@ -12,6 +12,9 @@
 #include "spdlog/spdlog.h"
 #include "sta/Graph.hh"
 #include "sta/Liberty.hh"
+#include "sta/Path.hh"
+#include "sta/PathEnd.hh"
+#include "sta/PathExpanded.hh"
 #include "sta/PowerClass.hh"
 #include "sta/TimingRole.hh"
 
@@ -1085,16 +1088,78 @@ struct SensitivityCandidate {
     bool is_load_downsize = false;
 };
 
+enum class SensitivityTierMode {
+    ZeroAreaVt,
+    WnsPathDrive,
+    GeneralDrive,
+};
+
 std::vector<SensitivityCandidate>
 buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cells,
                            sta::dbSta* sta, const std::vector<NetState>& states,
                            const DesignMetrics& current_metrics,
                            const SensitivitySetupOptions& options,
-                           bool vt_only = false) {
+                           SensitivityTierMode mode = SensitivityTierMode::GeneralDrive) {
     std::vector<SensitivityCandidate> result;
     auto* network = sta->getDbNetwork();
+    const bool vt_only = (mode == SensitivityTierMode::ZeroAreaVt);
+    const bool wns_focus = (mode == SensitivityTierMode::WnsPathDrive);
 
-    const auto weights = computeCriticalityWeights(sta, current_metrics.setup_wns);
+    std::unordered_map<odb::dbNet*, double> weights;
+    if (wns_focus) {
+        // Collect drivers directly on the worst 32 violating endpoints so WNS
+        // critical-path FFs and X0P5/X1 gates are upsized first without being
+        // diluted by thousands of non-WNS TNS/VT candidates.
+        constexpr unsigned kWnsPathEnds = 32;
+        sta::StringSeq groups;
+        const auto ends = sta->findPathEnds(
+            nullptr, nullptr, nullptr, false, sta->scenes(), sta::MinMaxAll::max(),
+            kWnsPathEnds, 1, true, false, -detail::kInf, 0.0f, true, groups, true,
+            false, false, false, false, false);
+        struct WnsNetInfo {
+            float worst_slack = 0.0f;
+            unsigned hits = 0;
+        };
+        std::unordered_map<odb::dbNet*, WnsNetInfo> wns_nets;
+        unsigned used_ends = 0;
+        for (auto* end : ends) {
+            if (used_ends++ >= kWnsPathEnds) {
+                break;
+            }
+            const float slack = float(end->slack(sta));
+            if (!std::isfinite(slack) || slack >= 0.0f) {
+                continue;
+            }
+            sta::PathExpanded expanded(end->path(), sta);
+            std::unordered_set<odb::dbNet*> seen_on_path;
+            for (size_t i = expanded.startIndex(); i < expanded.size(); ++i) {
+                auto* obj = network->staToDb(expanded.path(i)->pin(sta));
+                if (!obj || obj->getObjectType() != odb::dbITermObj) {
+                    continue;
+                }
+                auto* iterm = static_cast<odb::dbITerm*>(obj);
+                if (iterm->getIoType() != odb::dbIoType::OUTPUT || !iterm->getNet()) {
+                    continue;
+                }
+                auto* net = iterm->getNet();
+                if (!seen_on_path.insert(net).second) {
+                    continue;
+                }
+                auto& info = wns_nets[net];
+                info.worst_slack = std::min(info.worst_slack, slack);
+                ++info.hits;
+            }
+        }
+        const double wns_denom = std::min(double(current_metrics.setup_wns), -1e-12);
+        for (const auto& [net, info] : wns_nets) {
+            const double slack_ratio =
+                std::clamp(double(info.worst_slack) / wns_denom, 0.0, 1.0);
+            weights[net] = (1.0 + 0.5 * std::log(1.0 + double(info.hits))) *
+                           (0.5 + 0.5 * slack_ratio * slack_ratio);
+        }
+    } else {
+        weights = computeCriticalityWeights(sta, current_metrics.setup_wns);
+    }
     if (weights.empty()) {
         return result;
     }
@@ -1185,7 +1250,14 @@ buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cel
                         continue;
                     }
                 } else {
-                    if (added_area > 0.0 && out_slack > drive_slack_cutoff) {
+                    // When Tier-1 VT already ran, exclude pure same-footprint VT
+                    // swaps from Drive tiers so they cannot crowd out real
+                    // Drive / joint (Drive+VT) upsizes on WNS critical paths.
+                    if (zero_area_vt && options.run_zero_area_vt) {
+                        continue;
+                    }
+                    if (!wns_focus && added_area > 0.0 &&
+                        out_slack > drive_slack_cutoff) {
                         // Avoid widening lightly-violating cells that bloat
                         // DreamPlace displacement and GR congestion.
                         continue;
@@ -1204,17 +1276,23 @@ buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cel
                 if (!std::isfinite(net_gain) || net_gain <= options.min_improvement) {
                     continue;
                 }
-                // Same-footprint faster-VT swaps cause zero placement
-                // displacement and get top sensitivity priority.
-                const double area_cost =
-                    zero_area_vt ? 0.15 : (1.0 + std::max(0.0, added_area) / unit_area);
+                double area_cost = 1.0;
+                if (wns_focus) {
+                    // Rank WNS critical-path drivers by raw 2-stage delay gain
+                    // (only gentle area tie-breaking so large FF/gate gains win).
+                    area_cost = 1.0 + 0.1 * (std::max(0.0, added_area) / unit_area);
+                } else {
+                    area_cost = zero_area_vt
+                                    ? 0.15
+                                    : (1.0 + std::max(0.0, added_area) / unit_area);
+                }
                 const double score = (weight * double(net_gain)) / area_cost;
                 recordBest({driver_inst, cand->master, added_area, score, net_gain,
                             out_slack, vt_changed, false});
             }
         }
 
-        // 2. Slack-rich side-load downsize on critical nets (Tier 2 only).
+        // 2. Slack-rich side-load downsize on critical nets (Drive tiers only).
         if (!vt_only && options.common.actions.load_downsize) {
             std::unordered_set<odb::dbObject*> critical_loads;
             for (const auto& load : state.loads) {
@@ -1562,7 +1640,8 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
     detail::CellCandidates cells(analysis, sta, options.common);
     bool needs_refresh = false;
     unsigned tier1_accepted = 0, tier1_attempted = 0;
-    unsigned tier2_accepted = 0, tier2_attempted = 0;
+    unsigned tier2a_accepted = 0, tier2a_attempted = 0;
+    unsigned tier2b_accepted = 0, tier2b_attempted = 0;
 
     const auto update = [&](bool restoring) {
         PhaseTimer timer{result.refresh_ms};
@@ -1601,9 +1680,11 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         const auto runTier = [&](unsigned tier_max_passes, unsigned tier_batch_size,
                                  std::optional<unsigned> tier_max_trials,
                                  unsigned tier_max_single_rejections,
-                                 unsigned tier_max_halvings, bool vt_only,
+                                 unsigned tier_max_halvings,
+                                 SensitivityTierMode tier_mode,
                                  unsigned& tier_accepted,
                                  unsigned& tier_attempted) -> bool {
+            const bool vt_only = (tier_mode == SensitivityTierMode::ZeroAreaVt);
             const auto tier_trials_available = [&]() {
                 return !tier_max_trials || tier_attempted < *tier_max_trials;
             };
@@ -1619,7 +1700,7 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 {
                     PhaseTimer timer{result.candidate_ms};
                     plans = buildSensitivityCandidates(analysis, cells, sta, states,
-                                                       result.after, options, vt_only);
+                                                       result.after, options, tier_mode);
                 }
                 if (!failed_single_insts.empty()) {
                     std::erase_if(plans, [&](const SensitivityCandidate& c) {
@@ -1819,21 +1900,57 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                    : options.vt_max_trials;
             if (!runTier(options.vt_max_passes, options.vt_batch_size, vt_budget,
                          options.vt_max_rejections_per_pass, /*tier_max_halvings=*/6,
-                         /*vt_only=*/true, tier1_accepted, tier1_attempted)) {
+                         SensitivityTierMode::ZeroAreaVt, tier1_accepted,
+                         tier1_attempted)) {
                 result.elapsed_ms = std::chrono::duration<double, std::milli>(
                                         std::chrono::steady_clock::now() - wall_start)
                                         .count();
                 return result;
             }
         }
-        if (allow_any_trials && options.max_passes > 0) {
-            if (!runTier(options.max_passes, options.batch_size, options.max_trials,
-                         options.max_rejections_per_pass, /*tier_max_halvings=*/10,
-                         /*vt_only=*/false, tier2_accepted, tier2_attempted)) {
+        // Tier 2A: WNS-path Drive Focus — directly upsizes critical FFs and
+        // X0P5/X1 gates on the worst 32 violating endpoints ranked by raw
+        // 2-stage delay gain (not diluted by VT-only area weights).
+        if (allow_any_trials && options.max_passes > 0 &&
+            result.after.setup_wns < 0.0f) {
+            const unsigned wns_passes = std::min(options.max_passes, 8u);
+            const unsigned wns_batch = std::min(options.batch_size, 8u);
+            const std::optional<unsigned> wns_budget =
+                options.max_trials ? std::optional<unsigned>(
+                                         std::min(*options.max_trials, 40u))
+                                   : std::optional<unsigned>(40u);
+            if (!runTier(wns_passes, wns_batch, wns_budget,
+                         std::min(options.max_rejections_per_pass, 10u),
+                         /*tier_max_halvings=*/6, SensitivityTierMode::WnsPathDrive,
+                         tier2a_accepted, tier2a_attempted)) {
                 result.elapsed_ms = std::chrono::duration<double, std::milli>(
                                         std::chrono::steady_clock::now() - wall_start)
                                         .count();
                 return result;
+            }
+        }
+        // Tier 2B: Targeted sensitivity-guided Drive / joint (Drive+VT) upsizing
+        // + side-load downsize across remaining critical cones.
+        if (allow_any_trials && options.max_passes > 0 &&
+            result.after.setup_wns < 0.0f) {
+            std::optional<unsigned> t2b_budget = options.max_trials;
+            if (t2b_budget) {
+                t2b_budget = (*t2b_budget > tier2a_attempted)
+                                 ? (*t2b_budget - tier2a_attempted)
+                                 : 0u;
+            }
+            if (!t2b_budget || *t2b_budget > 0) {
+                if (!runTier(options.max_passes, options.batch_size, t2b_budget,
+                             options.max_rejections_per_pass,
+                             /*tier_max_halvings=*/10,
+                             SensitivityTierMode::GeneralDrive, tier2b_accepted,
+                             tier2b_attempted)) {
+                    result.elapsed_ms =
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - wall_start)
+                            .count();
+                    return result;
+                }
             }
         }
 
@@ -1872,19 +1989,19 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             .count();
     spdlog::debug(
         "SensitivitySetup: fwd_slew={} resized={} downsized={} vt={} "
-        "batches={}/{} (t1_vt={}/{} t2_drv={}/{}) WNS={:.4f}->{:.4f}ns "
-        "TNS={:.4f}->{:.4f}ns "
+        "batches={}/{} (t1_vt={}/{} t2a_wns={}/{} t2b_drv={}/{}) "
+        "WNS={:.4f}->{:.4f}ns TNS={:.4f}->{:.4f}ns "
         "(total={:.1f}ms fwd={:.1f}ms cand={:.1f}ms ref={:.1f}ms meas={:.1f}ms "
         "prep={:.1f}ms)",
         result.fwd_slew_resized, result.resized_cells,
         result.fwd_slew_downsized_loads + result.downsized_loads,
         result.fwd_slew_vt_swaps + result.vt_swaps, result.accepted_batches,
-        result.attempted_batches, tier1_accepted, tier1_attempted, tier2_accepted,
-        tier2_attempted, double(result.before.setup_wns) * 1e9,
-        double(result.after.setup_wns) * 1e9, double(result.before.setup_tns) * 1e9,
-        double(result.after.setup_tns) * 1e9, result.elapsed_ms, result.fwd_slew_ms,
-        result.candidate_ms, result.refresh_ms, result.measure_ms,
-        result.final_prepare_ms);
+        result.attempted_batches, tier1_accepted, tier1_attempted, tier2a_accepted,
+        tier2a_attempted, tier2b_accepted, tier2b_attempted,
+        double(result.before.setup_wns) * 1e9, double(result.after.setup_wns) * 1e9,
+        double(result.before.setup_tns) * 1e9, double(result.after.setup_tns) * 1e9,
+        result.elapsed_ms, result.fwd_slew_ms, result.candidate_ms, result.refresh_ms,
+        result.measure_ms, result.final_prepare_ms);
     return result;
 }
 

@@ -240,7 +240,7 @@ static Options parseOptions(int argc, char** argv) {
                 result.stages = {Stage::SensSetup, Stage::OrdDesign, Stage::Legalize};
             } else {
                 result.stages = {Stage::SensSetup, Stage::OrdDesign, Stage::Path,
-                                 Stage::Legalize};
+                                 Stage::Path, Stage::Legalize};
             }
             break;
         }
