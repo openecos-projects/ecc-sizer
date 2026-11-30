@@ -112,14 +112,18 @@ struct BufferTreeNode {
 struct BufferTreePlan {
     odb::dbNet* net = nullptr;
     std::vector<BufferTreeNode> nodes;
+    std::optional<CellReplacement> driver_replacement;
 };
 struct BufferTreeEdits {
     std::vector<BufferInsertionResult> insertions;
     std::vector<std::size_t> roots;
+    bool driver_replaced = false;
 };
-// Validate the complete topology before any edit, then apply in postorder.
-// No ranking, timing checks or commit. The caller owns an ECO and must roll
-// back if insertion fails; returned pins are invalid after that rollback.
+// Validate the complete topology (and optional root driver replacement) before
+// any edit, then apply in postorder inside the caller's ECO. Also permits
+// nodes.empty() when driver_replacement is present. No ranking, timing checks
+// or commit. The caller owns an ECO and must roll back if insertion fails;
+// returned pins are invalid after that rollback.
 BufferTreeEdits applyBufferTree(const BufferTreePlan& plan,
                                 const BufferInsertionOptions& naming = {});
 

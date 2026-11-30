@@ -16,5 +16,6 @@ enum class PlacementLegalizer { OpenDP, Abacus };
 void legalizeRepairPlacement(odb::dbBlock* block, dpl::Opendp* placer,
                              const std::vector<odb::dbInst*>& protected_instances = {},
                              bool incremental = false,
-                             PlacementLegalizer legalizer = PlacementLegalizer::OpenDP);
+                             PlacementLegalizer legalizer = PlacementLegalizer::OpenDP,
+                             unsigned padding_sites = 0);
 } // namespace ecc

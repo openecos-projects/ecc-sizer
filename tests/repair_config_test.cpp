@@ -466,3 +466,64 @@ TEST(RepairConfig, BufferStrategiesShareInsertionLimit) {
   EXPECT_FALSE(config.vgOptions().max_buffers);
   EXPECT_FALSE(config.gobiOptions().max_buffers);
 }
+
+TEST(RepairConfig, OrdFlowHoldAndDapKeysRoundTripAndValidate) {
+  ecc::RepairConfig config;
+  EXPECT_DOUBLE_EQ(config.ord.slew_margin, 10.0);
+  EXPECT_DOUBLE_EQ(config.ord.cap_margin, 10.0);
+  EXPECT_DOUBLE_EQ(config.ord.setup_margin, 0.0);
+  EXPECT_DOUBLE_EQ(config.hold.margin, 0.0);
+  EXPECT_DOUBLE_EQ(config.buffer.path.dap_area_weight, 1.0);
+  EXPECT_TRUE(config.buffer.path.rollback_on_final_placement);
+  EXPECT_FALSE(config.buffer.path.use_dap);
+
+  std::istringstream input(
+      "[ord]\nslew_margin = 12.5\ncap_margin = 8.0\nsetup_margin = 0.05\n"
+      "[hold]\nmargin = 0.04\n"
+      "[buffer.path]\nuse_dap = true\ndap_area_weight = 2.5\n"
+      "rollback_on_final_placement = false\n");
+  config.read(input);
+  EXPECT_DOUBLE_EQ(config.ord.slew_margin, 12.5);
+  EXPECT_DOUBLE_EQ(config.ord.cap_margin, 8.0);
+  EXPECT_DOUBLE_EQ(config.ord.setup_margin, 0.05);
+  EXPECT_DOUBLE_EQ(config.hold.margin, 0.04);
+  EXPECT_TRUE(config.pathOptions().use_dap);
+  EXPECT_DOUBLE_EQ(config.pathOptions().dap_area_weight, 2.5);
+  EXPECT_FALSE(config.pathOptions().rollback_on_final_placement);
+
+  const auto text = serialized(config);
+  EXPECT_NE(text.find("ord.slew_margin=12.5\n"), std::string::npos);
+  EXPECT_NE(text.find("ord.cap_margin=8\n"), std::string::npos);
+  EXPECT_NE(text.find("ord.setup_margin=0.05"), std::string::npos);
+  EXPECT_NE(text.find("hold.margin=0.04"), std::string::npos);
+  EXPECT_NE(text.find("buffer.path.use_dap=true\n"), std::string::npos);
+  EXPECT_NE(text.find("buffer.path.dap_area_weight=2.5\n"), std::string::npos);
+  EXPECT_NE(text.find("buffer.path.rollback_on_final_placement=false\n"),
+            std::string::npos);
+
+  ecc::RepairConfig restored;
+  std::istringstream saved(text);
+  restored.read(saved);
+  EXPECT_DOUBLE_EQ(restored.ord.setup_margin, 0.05);
+  EXPECT_DOUBLE_EQ(restored.hold.margin, 0.04);
+  EXPECT_EQ(serialized(restored), text);
+
+  const std::pair<const char*, const char*> invalid[] = {
+      {"ord.slew_margin", "-1"},
+      {"ord.slew_margin", "100"},
+      {"ord.slew_margin", "nan"},
+      {"ord.cap_margin", "-0.1"},
+      {"ord.cap_margin", "100"},
+      {"ord.setup_margin", "-0.01"},
+      {"ord.setup_margin", "inf"},
+      {"hold.margin", "-0.01"},
+      {"hold.margin", "nan"},
+      {"buffer.path.dap_area_weight", "-1"},
+      {"buffer.path.dap_area_weight", "inf"},
+      {"buffer.path.use_dap", "yes"},
+      {"buffer.path.rollback_on_final_placement", "maybe"},
+  };
+  for (const auto& [key, value] : invalid) {
+    EXPECT_THROW(config.set(key, value), std::invalid_argument) << key;
+  }
+}

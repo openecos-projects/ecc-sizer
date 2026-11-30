@@ -63,21 +63,35 @@ class PlacementParasiticUpdater {
         auto* library = network->defaultLibertyLibrary();
         network->sta::Network::clear();
         network->setDefaultLibertyLibrary(library);
+        const auto src = estimator_->getParasiticsSrc();
+        const bool gr_mode = src == est::ParasiticsSrc::kGlobalRouting ||
+                             src == est::ParasiticsSrc::kDetailedRouting;
+        auto* grouter = gr_mode ? estimator_->getGlobalRouter() : nullptr;
         for (auto id : changes_.nets) {
             auto* net = odb::dbNet::getNet(block_, id);
+            if (!net) {
+                continue;
+            }
             auto* sta_net = network->dbToSta(net);
             // makeSteinerTree can return no tree (e.g. an unplaced terminal).
             // A full estimate starts empty; an incremental estimate must also
             // erase the old network/reduced model instead of retaining it.
-            for (auto* scene : sta_->scenes()) {
-                auto* max = scene->parasitics(sta::MinMax::max());
-                auto* min = scene->parasitics(sta::MinMax::min());
-                if (max) {
-                    max->deleteParasitics(sta_net);
+            // In GR-RC mode, keep existing parasitics on unrouted/clock nets
+            // and let estimateGlobalRouteRC overwrite routed nets cleanly.
+            if (!gr_mode || net->getTermCount() < 2) {
+                for (auto* scene : sta_->scenes()) {
+                    auto* max = scene->parasitics(sta::MinMax::max());
+                    auto* min = scene->parasitics(sta::MinMax::min());
+                    if (max) {
+                        max->deleteParasitics(sta_net);
+                    }
+                    if (min && min != max) {
+                        min->deleteParasitics(sta_net);
+                    }
                 }
-                if (min && min != max) {
-                    min->deleteParasitics(sta_net);
-                }
+            }
+            if (grouter && !net->isSpecial()) {
+                grouter->addDirtyNet(net);
             }
             estimator_->parasiticsInvalid(net);
         }
@@ -234,6 +248,9 @@ class PlacementParasiticUpdater {
         };
         for (auto id : changes_.timing_nets) {
             auto* net = odb::dbNet::getNet(block_, id);
+            if (!net) {
+                continue;
+            }
             for (auto* pin : net->getITerms()) {
                 pin_vertices(network->dbToSta(pin));
             }
@@ -330,9 +347,16 @@ class PlacementParasiticUpdater {
         }
     };
     static est::EstimateParasitics* requirePlacement(est::EstimateParasitics* ep) {
-        if (!ep || ep->getParasiticsSrc() != est::ParasiticsSrc::kPlacement) {
+        if (!ep) {
             throw std::invalid_argument(
-                "incremental repair requires a placement RC seed");
+                "incremental repair requires a placement or global-routing RC seed");
+        }
+        const auto src = ep->getParasiticsSrc();
+        if (src != est::ParasiticsSrc::kPlacement &&
+            src != est::ParasiticsSrc::kGlobalRouting &&
+            src != est::ParasiticsSrc::kDetailedRouting) {
+            throw std::invalid_argument(
+                "incremental repair requires a placement or global-routing RC seed");
         }
         return ep;
     }

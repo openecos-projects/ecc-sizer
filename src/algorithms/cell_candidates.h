@@ -10,8 +10,20 @@ class CellCandidates {
                    const RepairCommonOptions& options);
     std::vector<const CellModel*> resize(const NetState& state, bool downsize = false,
                                          bool vt_only = false, bool check_load = true);
+    // Joint (Drive, VT) candidates across drive strengths and compatible VT
+    // flavors (including sequential FFs when allow_sequential_resize is true).
+    std::vector<const CellModel*> jointResize(const NetState& state,
+                                              bool allow_downsize = false,
+                                              bool check_load = true);
+    // All compatible (Drive, VT) equivalents for an instance without load checks.
+    std::vector<const CellModel*> equivalentCells(odb::dbInst* inst,
+                                                  bool allow_downsize = true);
 
   private:
+    const std::vector<CellModel>& lookupEquivalents(odb::dbMaster* master,
+                                                    sta::LibertyCell* original);
+    bool passesLoadCheck(const NetState& state, const CellModel& candidate,
+                         sta::LibertyPort* out_port) const;
     DesignAnalysis& analysis_;
     sta::dbNetwork* network_;
     const RepairCommonOptions& opts_;

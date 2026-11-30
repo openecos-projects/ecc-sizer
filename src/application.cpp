@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "repair/buffer.h"
 #include "design_session.h"
+#include "ecc_compat.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <filesystem>
 #include <functional>
@@ -18,6 +20,7 @@
 #include "est/EstimateParasitics.h"
 #include "repair/config.h"
 #include "repair/drv.h"
+#include "repair/ord_flow.h"
 #include "algorithms/gobi.h"
 #include "algorithms/gobi_cuda.h"
 #include "parasitics.h"
@@ -43,6 +46,8 @@ enum class Stage {
     Vg,
     Gobi,
     Ord,
+    OrdDesign,
+    OrdSetup,
     Power,
     Fanout,
     Legalize,
@@ -59,6 +64,7 @@ constexpr StageName stage_names[] = {
     {"path", Stage::Path},         {"vg", Stage::Vg},
     {"pbbi", Stage::Pbbi},
     {"gobi", Stage::Gobi},         {"ord", Stage::Ord},
+    {"ord-design", Stage::OrdDesign}, {"ord-setup", Stage::OrdSetup},
     {"power", Stage::Power},       {"fanout", Stage::Fanout},
     {"legalize", Stage::Legalize}, {"hold", Stage::Hold},
     {"preplace", Stage::Preplace}, {"preplace-gain", Stage::PreplaceGain}};
@@ -66,45 +72,52 @@ constexpr StageName stage_names[] = {
 struct Options {
     DesignInputs inputs;
     PlacementLegalizer legalizer = PlacementLegalizer::OpenDP;
+    unsigned dp_padding = 0;
     RepairConfig repair;
     std::vector<Stage> stages{Stage::Drv, Stage::Setup};
     std::string output;
     std::string log;
     spdlog::level::level_enum level = spdlog::level::info;
     bool help = false;
+    bool preflight_noop = false;
 };
 
 constexpr auto help = R"(Usage:
   Sizer design.tcl [--flow drv,setup|vg|path|gobi|pbbi] [--output PREFIX]
   Sizer --def design.def --lef tech.lef --lef cells.lef --lib cells.lib --sdc design.sdc
   Sizer --odb design.odb --lib cells.lib --sdc design.sdc
+  Sizer -env <env_file> -f <cmd_file>
 
 The default flow is drv,setup (electrical repair followed by setup repair).
 --flow accepts comma-separated stages, e.g. path,drv,setup,power.
-Stages: drv, setup, path, vg, gobi, pbbi, ord, power, fanout, legalize,
-        hold, preplace, preplace-gain.
+Stages: drv, setup, path, vg, gobi, pbbi, ord, ord-design, ord-setup,
+        power, fanout, legalize, hold, preplace, preplace-gain.
 Inputs are loaded once; every stage sees the preceding committed design.
 
 Options:
-  --lef FILE          Repeat for LEFs, technology first
-  --lib FILE          Repeat for Liberty libraries
-  --sdc FILE          Constraints (required for direct DEF/ODB input)
-  --rc FILE           Optional OpenROAD RC Tcl; otherwise derive RC from LEF
-  --legalizer NAME    opendp (default) or abacus, with OpenDP fallback
-  --spef FILE         Use extracted parasitics (postroute)
-  --global-routing    Estimate RC from global routing instead of placement
-  --gr-adjustment F   Global routing layer capacity adjustment in [0, 1)
-  --output PREFIX     Write PREFIX.def/.v/.odb (default: <design>.sized)
-  --threads N         STA worker count (default: available hardware threads)
-  --config FILE       Optional advanced repair key=value configuration
-  --set KEY=VALUE     Advanced override; overrides configuration files
-  --log FILE          Also write Sizer messages to a file
-  --log-level LEVEL   Sizer logging: debug, info, warn, error, off
-  --help              Show this help
+  --lef FILE             Repeat for LEFs, technology first
+  --lib FILE             Repeat for Liberty libraries
+  --sdc FILE             Constraints (required for direct DEF/ODB input)
+  --rc FILE              Optional OpenROAD RC Tcl; otherwise derive RC from LEF
+  --legalizer NAME       opendp (default) or abacus, with OpenDP fallback
+  --dp-padding N         Right-side site padding for DreamPlace legalization
+  --spef FILE            Use extracted parasitics (postroute)
+  --global-routing       Estimate RC from global routing instead of placement
+  --gr-adjustment F      Global routing layer capacity adjustment in [0, 1)
+  --min-route-layer NAME Minimum routing layer for global routing
+  --max-route-layer NAME Maximum routing layer for global routing
+  --output PREFIX        Write PREFIX.def/.v/.odb (default: <design>.sized)
+  --threads N            STA worker count (default: available hardware threads)
+  --config FILE          Optional advanced repair key=value configuration
+  --set KEY=VALUE        Advanced override; overrides configuration files
+  --log FILE             Also write Sizer messages to a file
+  --log-level LEVEL      Sizer logging: debug, info, warn, error, off
+  --help                 Show this help
 
 Input Tcl uses standard OpenROAD read_* commands; paths are relative to the
 working directory. Tcl may also specify dont_use/dont_touch and wire RC.
-VG/Path/GOBI/PBBI use placement RC. All repair uses one STA scene. GOBI requires CUDA.
+VG/Path/GOBI/PBBI use placement RC. All repair uses one STA scene (except
+dual-corner hold/OpenROAD flows). GOBI requires CUDA.
 OpenROAD diagnostics retain their own controls.
 )";
 
@@ -171,8 +184,51 @@ static void validateFlow(const Options& options) {
 }
 
 static Options parseOptions(int argc, char** argv) {
+    const unsigned default_threads =
+        std::max(1u, std::thread::hardware_concurrency());
+    if (isLegacyEccInvocation(argc, argv)) {
+        const auto legacy = parseLegacyEccArgs(argc, argv, default_threads);
+        Options result;
+        if (legacy.mode == LegacyEccMode::PreflightNoop) {
+            result.preflight_noop = true;
+            return result;
+        }
+        result.inputs = legacy.inputs;
+        result.repair = legacy.repair;
+        result.legalizer = PlacementLegalizer::Abacus;
+        result.dp_padding = legacy.dp_padding;
+        result.output = legacy.output_prefix;
+        switch (legacy.mode) {
+        case LegacyEccMode::PreflightNoop:
+            result.preflight_noop = true;
+            return result;
+        case LegacyEccMode::Preplace:
+            result.stages = {Stage::Preplace};
+            break;
+        case LegacyEccMode::PreplaceGain:
+            result.stages = {Stage::PreplaceGain};
+            break;
+        case LegacyEccMode::HoldOnly:
+            result.stages = {Stage::Hold};
+            break;
+        case LegacyEccMode::LegalizeOnly:
+            result.stages = {Stage::Legalize};
+            break;
+        case LegacyEccMode::PostCtsSetup:
+            if (!result.inputs.spef.empty()) {
+                result.stages = {Stage::Setup, Stage::OrdDesign, Stage::Legalize};
+            } else {
+                result.stages = {Stage::Setup, Stage::OrdDesign, Stage::Path,
+                                 Stage::Legalize};
+            }
+            break;
+        }
+        validateFlow(result);
+        return result;
+    }
+
     Options result;
-    result.repair.sta_threads = std::max(1u, std::thread::hardware_concurrency());
+    result.repair.sta_threads = default_threads;
     std::vector<std::string> configs, overrides;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -209,6 +265,20 @@ static Options parseOptions(int argc, char** argv) {
                     "invalid --gr-adjustment (expected value in [0, 1)): " + raw);
             }
             result.inputs.gr_adjustment = adj;
+        } else if (arg == "--min-route-layer") {
+            result.inputs.min_route_layer = value();
+        } else if (arg == "--max-route-layer") {
+            result.inputs.max_route_layer = value();
+        } else if (arg == "--dp-padding") {
+            const std::string raw = value();
+            unsigned padding = 0;
+            const auto [end, ec] =
+                std::from_chars(raw.data(), raw.data() + raw.size(), padding);
+            if (ec != std::errc{} || end != raw.data() + raw.size()) {
+                throw std::invalid_argument(
+                    "invalid --dp-padding (expected non-negative integer): " + raw);
+            }
+            result.dp_padding = padding;
         } else if (arg == "--legalizer") {
             const auto name = value();
             if (name == "opendp") {
@@ -363,9 +433,18 @@ class ApplicationFlow {
     explicit ApplicationFlow(const Options& policy)
         : options(policy), session(options.inputs), block(session.block()),
           sta(session.timing()), preplace(isPreplacement(options.stages.front())),
-          refresh([this]() { session.refresh(); }), placeAndRefresh([this]() {
+          refresh([this]() { session.refresh(); }),
+          placeAndRefresh([this]() {
               runtime.prepare();
               refresh();
+          }),
+          placeAndFullRefresh([this]() {
+              runtime.prepare();
+              if (options.inputs.global_routing && !session.hasExtractedParasitics()) {
+                  session.refreshFullGlobalRouting();
+              } else {
+                  refresh();
+              }
           }) {}
     ApplicationFlow(const ApplicationFlow&) = delete;
     ApplicationFlow& operator=(const ApplicationFlow&) = delete;
@@ -394,7 +473,14 @@ class ApplicationFlow {
 
   private:
     void initialize() {
-        if (sta->scenes().size() != 1) {
+        const bool allows_multi_scene =
+            !options.stages.empty() &&
+            std::all_of(options.stages.begin(), options.stages.end(), [](Stage s) {
+                return s == Stage::Hold || s == Stage::Legalize ||
+                       s == Stage::OrdDesign || s == Stage::OrdSetup ||
+                       s == Stage::Preplace || s == Stage::PreplaceGain;
+            });
+        if (sta->scenes().size() != 1 && !allows_multi_scene) {
             throw std::runtime_error("repair currently requires one STA scene");
         }
         sta->setThreadCount(static_cast<int>(options.repair.sta_threads));
@@ -433,7 +519,7 @@ class ApplicationFlow {
         runtime.prepare = [this]() {
             legalizeRepairPlacement(block, session.design().getOpendp(),
                                     runtime.constraints.excluded_instances, false,
-                                    options.legalizer);
+                                    options.legalizer, options.dp_padding);
         };
         auto* top = sta->network()->cell(sta->network()->topInstance());
         sta->cmdSdc()->fanoutLimit(top, sta::MinMax::max(), limit, has_limit);
@@ -555,11 +641,14 @@ class ApplicationFlow {
                           stats.geometry_ms / 1000, stats.rc_ms / 1000,
                           stats.sta_ms / 1000, stats.updates, stats.verifications);
         } else {
-            if (options.inputs.global_routing &&
-                path.verification == PathVerification::Final) {
-                buffer_runtime.verification_refresh = [this]() {
-                    session.refreshFullGlobalRouting();
-                };
+            if (path.verification == PathVerification::Final) {
+                if (options.inputs.global_routing) {
+                    buffer_runtime.verification_refresh = [this]() {
+                        session.refreshFullGlobalRouting();
+                    };
+                } else {
+                    buffer_runtime.verification_refresh = refresh;
+                }
             }
             report_path(BufferRepairer::run(block, sta, refresh, path, buffer_runtime));
         }
@@ -631,6 +720,12 @@ class ApplicationFlow {
             report("ord", OrdDrvRepairer::run(block, sta, refresh,
                                               options.repair.drvOptions(), runtime));
             break;
+        case Stage::OrdDesign:
+            runOrdDesign(session, options.repair.ord, placeAndFullRefresh);
+            break;
+        case Stage::OrdSetup:
+            runOrdSetup(session, options.repair.ord, placeAndFullRefresh);
+            break;
         case Stage::Power:
             report("power", PowerRepairer::run(block, sta, refresh,
                                                options.repair.powerOptions(), runtime));
@@ -639,17 +734,15 @@ class ApplicationFlow {
             runFanout();
             break;
         case Stage::Hold:
-            // Preserve repair -> legalize -> refresh -> repair.
-            for (unsigned pass = 0; pass < 2; ++pass) {
-                session.command({"repair_timing", "-hold", "-skip_pin_swap"});
-                placeAndRefresh();
-            }
+            runOrdHold(session, options.repair.hold, placeAndFullRefresh);
             break;
         case Stage::Preplace:
-        case Stage::PreplaceGain:
+        case Stage::PreplaceGain: {
             session.command({"set_wire_rc"});
-            session.command(
-                {"unset_propagated_clock", session.command({"all_clocks"})});
+            const std::string clocks = session.command({"all_clocks"});
+            if (!clocks.empty()) {
+                session.command({"unset_propagated_clock", clocks});
+            }
             if (stage == Stage::PreplaceGain) {
                 session.command({"repair_design", "-pre_placement"});
             } else {
@@ -657,8 +750,9 @@ class ApplicationFlow {
             }
             session.reconnectSupplies();
             break;
+        }
         case Stage::Legalize:
-            placeAndRefresh();
+            placeAndFullRefresh();
             break;
         }
     }
@@ -688,7 +782,7 @@ class ApplicationFlow {
     float limit = 0;
     bool has_limit = false;
     const bool preplace;
-    const std::function<void()> refresh, placeAndRefresh;
+    const std::function<void()> refresh, placeAndRefresh, placeAndFullRefresh;
 };
 
 static void run(const Options& options) {
@@ -707,6 +801,9 @@ int main(int argc, char** argv) {
         if (options.help) {
             spdlog::set_pattern("%v");
             spdlog::info("{}", ecc::help);
+            return 0;
+        }
+        if (options.preflight_noop) {
             return 0;
         }
         std::vector<spdlog::sink_ptr> sinks{

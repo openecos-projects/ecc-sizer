@@ -5,14 +5,16 @@
 #include "odb/db.h"
 #include "spdlog/spdlog.h"
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <map>
 #include <stdexcept>
+#include <string>
 #include <unordered_set>
 
 namespace ecc {
-static bool legalizeAbacus(odb::dbBlock* block, dpl::Opendp* placer) {
-    // Regions, blockages and asymmetric padding remain OpenDP responsibilities.
+static bool legalizeAbacus(odb::dbBlock* block, unsigned padding_sites) {
+    // Regions and placement blockages remain OpenDP responsibilities.
     if (!block->getRegions().empty() || !block->getBlockages().empty()) {
         return false;
     }
@@ -24,45 +26,51 @@ static bool legalizeAbacus(odb::dbBlock* block, dpl::Opendp* placer) {
         spdlog::debug("dp-legalize: no rows, fall back to detailed_placement");
         return false;
     }
-    const int site_w = rows[0]->getSite()->getWidth();
-    const int site_h = rows[0]->getSite()->getHeight();
-    if (site_w <= 0 || site_h <= 0) {
+    auto* site = rows[0]->getSite();
+    if (!site || static_cast<long long>(site->getWidth()) <= 0 ||
+        static_cast<long long>(site->getHeight()) <= 0 ||
+        static_cast<long long>(site->getWidth()) > INT_MAX ||
+        static_cast<long long>(site->getHeight()) > INT_MAX) {
+        spdlog::debug("dp-legalize: invalid row site, inapplicable");
         return false;
     }
+    const int site_w = static_cast<int>(site->getWidth());
+    const int site_h = static_cast<int>(site->getHeight());
     std::vector<LegalizeRowSeg> segs;
     std::map<int, odb::dbOrientType> orient_of_y;
     for (auto* row : rows) {
-        if (row->getDirection() != odb::dbRowDir::HORIZONTAL ||
-            row->getSpacing() != site_w || row->getSite()->getWidth() != site_w ||
-            row->getSite()->getHeight() != site_h) {
-            spdlog::debug("dp-legalize: non-uniform rows, fall back");
+        if (!row->getSite() ||
+            static_cast<int>(row->getSite()->getWidth()) != site_w ||
+            static_cast<int>(row->getSite()->getHeight()) != site_h ||
+            row->getDirection() != odb::dbRowDir::HORIZONTAL ||
+            row->getSiteCount() <= 0 ||
+            (row->getSiteCount() > 1 && row->getSpacing() != site_w) ||
+            row->getOrient().isRightAngleRotation()) {
+            spdlog::debug("dp-legalize: unsupported row geometry, inapplicable");
             return false;
         }
         segs.push_back(
             {row->getOrigin().x(), row->getOrigin().y(), row->getSiteCount()});
-        int ry = row->getOrigin().y();
-        if (orient_of_y.contains(ry) && orient_of_y[ry] != row->getOrient()) {
+        const int ry = row->getOrigin().y();
+        const auto [it, inserted] = orient_of_y.emplace(ry, row->getOrient());
+        if (!inserted && it->second != row->getOrient()) {
             spdlog::debug("dp-legalize: inconsistent orient at y={}, fall back", ry);
             return false;
         }
-        orient_of_y[ry] = row->getOrient();
     }
 
     std::vector<LegalizeNode> nodes;
     std::vector<odb::dbInst*> insts;
     for (auto* inst : block->getInsts()) {
-        auto* master = inst->getMaster();
-        if (placer->padLeft(inst) || placer->padRight(inst)) {
-            return false;
-        }
         if (inst->isFixed()) {
             continue;
         }
+        auto* master = inst->getMaster();
         if (!master->isCore()) {
             return false;
         }
         if (static_cast<int>(master->getHeight()) != site_h ||
-            master->getSite() != rows.front()->getSite()) {
+            master->getSite() != site) {
             spdlog::debug("dp-legalize: multi-row movable cell {}, fall back",
                           master->getName().c_str());
             return false;
@@ -101,28 +109,95 @@ static bool legalizeAbacus(odb::dbBlock* block, dpl::Opendp* placer) {
     std::vector<double> out_x;
     std::vector<int> out_row;
     int base_x = 0, base_y = 0, num_rows = 0;
-    if (dpLegalizeCore(segs, site_w, site_h, nodes, num_movable, 0.0, out_x, out_row,
+    if (dpLegalizeCore(segs, site_w, site_h, nodes, num_movable,
+                       static_cast<double>(padding_sites), out_x, out_row,
                        base_x, base_y, num_rows) != 0) {
         return false;
     }
 
+    // The core has checked segment membership and all overlaps. Resolve the
+    // entire result against actual ROW orientations before mutating OpenDB.
+    if (out_x.size() != insts.size() || out_row.size() != insts.size() ||
+        num_rows <= 0) {
+        spdlog::debug("dp-legalize: incomplete result, discarding placement");
+        return false;
+    }
+    struct Candidate {
+        int x;
+        int y;
+        odb::dbOrientType orient;
+    };
+    std::vector<Candidate> candidates;
+    candidates.reserve(insts.size());
+    for (int i = 0; i < num_movable; ++i) {
+        const long long ry =
+            static_cast<long long>(base_y) +
+            static_cast<long long>(out_row[i]) * site_h;
+        if (out_row[i] < 0 || out_row[i] >= num_rows ||
+            ry < INT_MIN || ry > INT_MAX || !std::isfinite(out_x[i]) ||
+            out_x[i] < INT_MIN || out_x[i] > INT_MAX ||
+            std::fabs(out_x[i] - std::round(out_x[i])) > 1e-9 ||
+            (std::llround(out_x[i]) - base_x) % site_w != 0) {
+            spdlog::debug("dp-legalize: invalid candidate {}, discarding placement", i);
+            return false;
+        }
+        const auto orient = orient_of_y.find(static_cast<int>(ry));
+        if (orient == orient_of_y.end()) {
+            spdlog::debug("dp-legalize: candidate {} has no ROW at y={}", i, ry);
+            return false;
+        }
+        candidates.push_back({static_cast<int>(std::llround(out_x[i])),
+                              static_cast<int>(ry), orient->second});
+    }
+
     double max_disp = 0.0;
     for (int i = 0; i < num_movable; ++i) {
-        const int ry = base_y + out_row[i] * site_h;
-        insts[i]->setOrient(orient_of_y[ry]);
-        insts[i]->setLocation(static_cast<int>(std::lround(out_x[i])), ry);
+        const auto& candidate = candidates[i];
+        insts[i]->setOrient(candidate.orient);
+        insts[i]->setLocation(candidate.x, candidate.y);
         insts[i]->setPlacementStatus(odb::dbPlacementStatus::PLACED);
         max_disp = std::max(max_disp, std::abs(out_x[i] - nodes[i].x) +
-                                          std::abs(ry - nodes[i].y));
+                                          std::abs(candidate.y - nodes[i].y));
     }
     spdlog::debug("dp-legalize: placed {} cells, max displacement {:.0f} dbu",
                   num_movable, max_disp);
     return true;
 }
 
+static bool hasSparseRows(odb::dbBlock* block, std::string& error) {
+    std::map<int, long long> row_tops;
+    for (auto* row : block->getRows()) {
+        auto* site = row->getSite();
+        if (!site || site->getHeight() == 0 || row->getSiteCount() <= 0) {
+            error = "invalid ROW geometry; stopping legalization";
+            return true;
+        }
+        const int y = row->getOrigin().y();
+        const long long top =
+            static_cast<long long>(y) + static_cast<long long>(site->getHeight());
+        const auto [it, inserted] = row_tops.emplace(y, top);
+        if (!inserted) {
+            it->second = std::max(it->second, top);
+        }
+    }
+    if (!row_tops.empty()) {
+        long long covered_top = row_tops.begin()->second;
+        for (const auto& [y, top] : row_tops) {
+            if (y > covered_top) {
+                error = "native legalization failed on a sparse ROW grid; "
+                        "refusing unsafe OpenDP fallback";
+                return true;
+            }
+            covered_top = std::max(covered_top, top);
+        }
+    }
+    return false;
+}
+
 void legalizeRepairPlacement(odb::dbBlock* block, dpl::Opendp* placer,
                              const std::vector<odb::dbInst*>& protected_instances,
-                             bool incremental, PlacementLegalizer legalizer) {
+                             bool incremental, PlacementLegalizer legalizer,
+                             unsigned padding_sites) {
     if (!block || !placer || block->getRows().empty()) {
         throw std::runtime_error(
             "repair legalization requires a placer and core rows");
@@ -145,7 +220,15 @@ void legalizeRepairPlacement(odb::dbBlock* block, dpl::Opendp* placer,
     try {
         // Default DPL minimizes movement better than the negotiation/abacus
         // mode on the repair workloads. Never treat a placed flag as legality.
-        if (legalizer != PlacementLegalizer::Abacus || !legalizeAbacus(block, placer)) {
+        if (legalizer == PlacementLegalizer::Abacus) {
+            if (!legalizeAbacus(block, padding_sites)) {
+                std::string sparse_error;
+                if (hasSparseRows(block, sparse_error)) {
+                    throw std::runtime_error(sparse_error);
+                }
+                placer->detailedPlacement(0, 0, "", incremental);
+            }
+        } else {
             placer->detailedPlacement(0, 0, "", incremental);
         }
         placer->checkPlacement(false);

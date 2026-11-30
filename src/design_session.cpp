@@ -1,26 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "design_session.h"
 
-#include <cmath>
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
+#include <optional>
 #include <stdexcept>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "db_sta/dbNetwork.hh"
 #include "db_sta/dbSta.hh"
+#include "dpl/Opendp.h"
 #include "est/EstimateParasitics.h"
-#include "lef_layer_rc.h"
 #include "grt/GlobalRouter.h"
+#include "lef_layer_rc.h"
 #include "odb/db.h"
 #include "odb/dbBlockCallBackObj.h"
+#include "odb/geom.h"
 #include "ord/Design.h"
 #include "ord/OpenRoad.hh"
 #include "ord/Tech.h"
 #include "rsz/Resizer.hh"
+#include "spdlog/spdlog.h"
+#include "special_net.h"
+#include "sta/MinMax.hh"
 #include "sta/Parasitics.hh"
 #include "sta/Scene.hh"
-#include "special_net.h"
-#include "spdlog/spdlog.h"
 #include "tcl.h"
 
 namespace ecc {
@@ -33,8 +40,22 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
     }
     ~GrMoveObserver() override { removeOwner(); }
 
+    void inDbInstCreate(odb::dbInst* inst) override {
+        if (inst) {
+            watched_.insert(inst);
+        }
+    }
+
+    void inDbInstDestroy(odb::dbInst* inst) override {
+        watched_.erase(inst);
+    }
+
     void inDbPostMoveInst(odb::dbInst* inst) override {
-        if (!inst || !estimator_->isIncrementalParasiticsEnabled()) {
+        if (!inst) {
+            return;
+        }
+        watched_.insert(inst);
+        if (!estimator_->isIncrementalParasiticsEnabled()) {
             return;
         }
         for (auto* iterm : inst->getITerms()) {
@@ -47,7 +68,11 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
     }
 
     void inDbInstSwapMasterAfter(odb::dbInst* inst) override {
-        if (!inst || !estimator_->isIncrementalParasiticsEnabled()) {
+        if (!inst) {
+            return;
+        }
+        watched_.insert(inst);
+        if (!estimator_->isIncrementalParasiticsEnabled()) {
             return;
         }
         for (auto* iterm : inst->getITerms()) {
@@ -59,9 +84,54 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
         }
     }
 
+    // Catch silent orientation/placement restores performed by OpenDB undoEco
+    // without firing move callbacks.
+    void syncGeometryChanges() {
+        if (!estimator_->isIncrementalParasiticsEnabled()) {
+            return;
+        }
+        for (auto* inst : watched_) {
+            int x = 0;
+            int y = 0;
+            inst->getLocation(x, y);
+            const Placement current{x, y, inst->getOrient(), inst->getMaster()};
+            const auto id = inst->getId();
+            if (id >= placements_.size()) {
+                placements_.resize(id + 1);
+            }
+            if (!placements_[id].valid || !(placements_[id] == current)) {
+                if (placements_[id].valid) {
+                    for (auto* iterm : inst->getITerms()) {
+                        if (auto* net = iterm->getNet()) {
+                            if (!net->isSpecial()) {
+                                grouter_->addDirtyNet(net);
+                                estimator_->parasiticsInvalid(net);
+                            }
+                        }
+                    }
+                }
+                placements_[id] = current;
+                placements_[id].valid = true;
+            }
+        }
+    }
+
   private:
+    struct Placement {
+        int x = 0;
+        int y = 0;
+        odb::dbOrientType orient;
+        odb::dbMaster* master = nullptr;
+        bool valid = false;
+        bool operator==(const Placement& other) const {
+            return x == other.x && y == other.y && orient == other.orient &&
+                   master == other.master;
+        }
+    };
     est::EstimateParasitics* estimator_;
     grt::GlobalRouter* grouter_;
+    std::unordered_set<odb::dbInst*> watched_;
+    std::vector<Placement> placements_;
 };
 
 static void requireFile(const std::string& path) {
@@ -98,6 +168,9 @@ DesignSession::DesignSession(const DesignInputs& inputs) : inputs_(inputs) {
     for (const auto& path : inputs.liberty) {
         requireFile(path);
     }
+    for (const auto& path : inputs.min_liberty) {
+        requireFile(path);
+    }
     for (const auto& path :
          {inputs.script, inputs.odb, inputs.def, inputs.sdc, inputs.rc, inputs.spef}) {
         if (!path.empty()) {
@@ -115,8 +188,33 @@ DesignSession::DesignSession(const DesignInputs& inputs) : inputs_(inputs) {
         for (const auto& path : inputs.lef) {
             command({"read_lef", path});
         }
-        for (const auto& path : inputs.liberty) {
-            command({"read_liberty", path});
+        if (!inputs.min_liberty.empty()) {
+            auto* sta = timing();
+            sta->makeScenes({"typ", "min"});
+            sta::Scene* typ_scene = sta->findScene("typ");
+            sta::Scene* min_scene = sta->findScene("min");
+            if (!typ_scene || !min_scene) {
+                throw std::runtime_error(
+                    "failed to initialize dual-corner OpenSTA scenes (typ/min)");
+            }
+            sta->setCmdScene(typ_scene);
+            for (const auto& path : inputs.liberty) {
+                if (!sta->readLiberty(path, typ_scene, sta::MinMaxAll::all(), true)) {
+                    throw std::runtime_error("failed to read typ Liberty: " + path);
+                }
+            }
+            for (const auto& path : inputs.min_liberty) {
+                if (!sta->readLiberty(path, min_scene, sta::MinMaxAll::all(), true)) {
+                    throw std::runtime_error("failed to read min Liberty: " + path);
+                }
+            }
+            spdlog::info(
+                "Initialized dual-corner OpenSTA scenes: typ ({} libs) + min ({} libs)",
+                inputs.liberty.size(), inputs.min_liberty.size());
+        } else {
+            for (const auto& path : inputs.liberty) {
+                command({"read_liberty", path});
+            }
         }
         if (!inputs.odb.empty()) {
             design_->readDb(inputs.odb);
@@ -154,6 +252,7 @@ DesignSession::DesignSession(const DesignInputs& inputs) : inputs_(inputs) {
     }
     connectMissingWildcardSpecialNetPins(block());
     baseline_missing_supplies_ = missingSupplies(block());
+    design_->getResizer()->initBlock();
     design_->getResizer()->setBlockageAwareSteiner(true);
 }
 
@@ -194,15 +293,106 @@ std::string DesignSession::command(std::initializer_list<std::string> words) con
     return result;
 }
 
+void DesignSession::configureRoutingLayers() {
+    auto* tech = tech_->getTech();
+    if (!tech) {
+        throw std::runtime_error("no technology loaded");
+    }
+    auto* router = design_->getGlobalRouter();
+    int low = router->getMinRoutingLayer();
+    int high = router->getMaxRoutingLayer();
+    if (!inputs_.min_route_layer.empty()) {
+        auto* layer = tech->findLayer(inputs_.min_route_layer.c_str());
+        if (!layer || layer->getType() != odb::dbTechLayerType::ROUTING ||
+            layer->getRoutingLevel() <= 0) {
+            throw std::invalid_argument("invalid min_route_layer: " +
+                                        inputs_.min_route_layer);
+        }
+        low = layer->getRoutingLevel();
+    } else if (low <= 0) {
+        low = 1;
+    }
+    if (!inputs_.max_route_layer.empty()) {
+        auto* layer = tech->findLayer(inputs_.max_route_layer.c_str());
+        if (!layer || layer->getType() != odb::dbTechLayerType::ROUTING ||
+            layer->getRoutingLevel() <= 0) {
+            throw std::invalid_argument("invalid max_route_layer: " +
+                                        inputs_.max_route_layer);
+        }
+        high = layer->getRoutingLevel();
+    } else if (high < low) {
+        high = tech->getRoutingLayerCount();
+    }
+    if (high < low) {
+        throw std::invalid_argument(
+            "invalid routing-layer range: min_route_layer > max_route_layer");
+    }
+    auto* min_layer = tech->findRoutingLayer(low);
+    auto* max_layer = tech->findRoutingLayer(high);
+    if (!min_layer || !max_layer) {
+        throw std::runtime_error("no routing layers");
+    }
+    router->setMinRoutingLayer(low);
+    router->setMaxRoutingLayer(high);
+    if (!inputs_.min_route_layer.empty()) {
+        router->setMinLayerForClock(low);
+    }
+    if (!inputs_.max_route_layer.empty()) {
+        router->setMaxLayerForClock(high);
+    }
+}
+
 void DesignSession::initializePlacementRC() {
     auto* estimator = design_->getOpenRoad()->getEstimateParasitics();
     auto* tech = tech_->getTech();
     if (!tech) {
         throw std::runtime_error("no technology loaded");
     }
-    // Keep explicitly configured RC. Otherwise derive signal RC from the
-    // lowest routing layer with physical RC in the LEF, without platform names.
+
+    const double override_r = inputs_.placement_wire_r_ohm_per_um;
+    const double override_c = inputs_.placement_wire_c_pf_per_um;
+    if (!std::isfinite(override_r) || !std::isfinite(override_c) ||
+        override_r < 0.0 || override_c < 0.0) {
+        throw std::invalid_argument("invalid placement wire RC override");
+    }
+    if ((override_r > 0.0) != (override_c > 0.0)) {
+        throw std::invalid_argument(
+            "incomplete placement wire RC override; supply both resistance and "
+            "capacitance");
+    }
+    const bool has_override =
+        override_r > 0.0 && override_c > 0.0 && !inputs_.global_routing;
+    const sta::Scene* override_scene = nullptr;
+    if (has_override) {
+        if (!inputs_.placement_wire_rc_corner.empty()) {
+            override_scene =
+                timing()->findScene(inputs_.placement_wire_rc_corner);
+        }
+        if (!override_scene && !inputs_.min_liberty.empty()) {
+            override_scene = timing()->findScene("min");
+        }
+    }
+
+    // Keep explicitly configured RC. Otherwise apply per-corner override or
+    // derive signal RC from min_route_layer / lowest routing layer in the LEF.
     for (auto* scene : timing()->scenes()) {
+        if (has_override &&
+            (override_scene == nullptr || scene == override_scene)) {
+            const double r_ohm_per_m = override_r * 1e6;
+            const double c_f_per_m = override_c * 1e-6;
+            estimator->setHWireSignalRC(scene, r_ohm_per_m, c_f_per_m);
+            estimator->setVWireSignalRC(scene, r_ohm_per_m, c_f_per_m);
+            estimator->setHWireClkRC(scene, r_ohm_per_m, c_f_per_m);
+            estimator->setVWireClkRC(scene, r_ohm_per_m, c_f_per_m);
+            spdlog::info(
+                "Placement wire RC override corner={} R={} ohm/um C={} pF/um "
+                "source={}",
+                scene->name(), override_r, override_c,
+                inputs_.placement_wire_rc_corner.empty()
+                    ? "cli"
+                    : inputs_.placement_wire_rc_corner);
+            continue;
+        }
         const double resistance = estimator->wireSignalResistance(scene);
         const double capacitance = estimator->wireSignalCapacitance(scene);
         if (std::isfinite(resistance) && std::isfinite(capacitance) && resistance > 0 &&
@@ -216,18 +406,46 @@ void DesignSession::initializePlacementRC() {
         }
         odb::dbTechLayer* selected = nullptr;
         std::optional<LefLayerRC> selected_rc;
-        for (auto* layer : tech->getLayers()) {
-            if (layer->getType() != odb::dbTechLayerType::ROUTING) {
-                continue;
+        if (!inputs_.min_route_layer.empty()) {
+            if (auto* preferred = tech->findLayer(inputs_.min_route_layer.c_str());
+                preferred &&
+                preferred->getType() == odb::dbTechLayerType::ROUTING) {
+                double layer_r = 0.0;
+                double layer_c = 0.0;
+                estimator->layerRC(preferred, scene, layer_r, layer_c);
+                if (std::isfinite(layer_r) && std::isfinite(layer_c) &&
+                    layer_r > 0.0 && layer_c > 0.0) {
+                    selected = preferred;
+                    selected_rc = LefLayerRC{layer_r, layer_c};
+                } else {
+                    const auto rc = lefLayerRC(
+                        double(preferred->getWidth()) / tech->getDbUnitsPerMicron(),
+                        preferred->getResistance(), preferred->getCapacitance(),
+                        preferred->getEdgeCapacitance());
+                    if (rc && rc->resistance_per_meter > 0 &&
+                        rc->capacitance_per_meter > 0) {
+                        selected = preferred;
+                        selected_rc = rc;
+                    }
+                }
             }
-            const auto rc =
-                lefLayerRC(double(layer->getWidth()) / tech->getDbUnitsPerMicron(),
-                           layer->getResistance(), layer->getCapacitance(),
-                           layer->getEdgeCapacitance());
-            if (rc && rc->resistance_per_meter > 0 && rc->capacitance_per_meter > 0 &&
-                (!selected || layer->getRoutingLevel() < selected->getRoutingLevel())) {
-                selected = layer;
-                selected_rc = rc;
+        }
+        if (!selected_rc) {
+            for (auto* layer : tech->getLayers()) {
+                if (layer->getType() != odb::dbTechLayerType::ROUTING) {
+                    continue;
+                }
+                const auto rc =
+                    lefLayerRC(double(layer->getWidth()) / tech->getDbUnitsPerMicron(),
+                               layer->getResistance(), layer->getCapacitance(),
+                               layer->getEdgeCapacitance());
+                if (rc && rc->resistance_per_meter > 0 &&
+                    rc->capacitance_per_meter > 0 &&
+                    (!selected ||
+                     layer->getRoutingLevel() < selected->getRoutingLevel())) {
+                    selected = layer;
+                    selected_rc = rc;
+                }
             }
         }
         if (!selected_rc) {
@@ -238,6 +456,13 @@ void DesignSession::initializePlacementRC() {
                                     selected_rc->capacitance_per_meter);
         estimator->setVWireSignalRC(scene, selected_rc->resistance_per_meter,
                                     selected_rc->capacitance_per_meter);
+        if (estimator->wireClkResistance(scene) == 0.0 &&
+            estimator->wireClkCapacitance(scene) == 0.0) {
+            estimator->setHWireClkRC(scene, selected_rc->resistance_per_meter,
+                                     selected_rc->capacitance_per_meter);
+            estimator->setVWireClkRC(scene, selected_rc->resistance_per_meter,
+                                     selected_rc->capacitance_per_meter);
+        }
         spdlog::info("Placement RC from LEF layer {}", selected->getName());
     }
 }
@@ -245,24 +470,21 @@ void DesignSession::initializePlacementRC() {
 void DesignSession::initializeParasitics() {
     initializePlacementRC();
     auto* estimate_parasitics = design_->getOpenRoad()->getEstimateParasitics();
-    if (inputs_.global_routing || !inputs_.spef.empty() || hasExtractedParasitics()) {
+    const bool need_layer_rc_validation =
+        inputs_.global_routing || !inputs_.spef.empty() || hasExtractedParasitics();
+    const bool has_explicit_route_layers =
+        !inputs_.min_route_layer.empty() || !inputs_.max_route_layer.empty();
+    if (need_layer_rc_validation || has_explicit_route_layers) {
+        configureRoutingLayers();
+    }
+    if (need_layer_rc_validation || !inputs_.min_liberty.empty()) {
         auto* tech = tech_->getTech();
         const double dbu_per_micron = tech->getDbUnitsPerMicron();
         auto* router = design_->getGlobalRouter();
-        int low = router->getMinRoutingLayer(), high = router->getMaxRoutingLayer();
-        if (low <= 0) {
-            low = 1;
-        }
-        if (high < low) {
-            high = tech->getRoutingLayerCount();
-        }
-        auto* min_layer = tech->findRoutingLayer(low);
-        auto* max_layer = tech->findRoutingLayer(high);
-        if (!min_layer || !max_layer) {
-            throw std::runtime_error("no routing layers");
-        }
-        router->setMinRoutingLayer(low);
-        router->setMaxRoutingLayer(high);
+        odb::dbTechLayer* min_layer =
+            tech->findRoutingLayer(router->getMinRoutingLayer());
+        odb::dbTechLayer* max_layer =
+            tech->findRoutingLayer(router->getMaxRoutingLayer());
         int initialized_routing_layers = 0;
         int initialized_cut_layers = 0;
         for (auto* layer : tech->getLayers()) {
@@ -327,21 +549,25 @@ void DesignSession::initializeParasitics() {
                     }
                 }
 
-                if (cut) {
-                    estimate_parasitics->layerRC(layer, scene, resistance, capacitance);
-                    if (resistance <= 0.0) {
-                        spdlog::debug("No unambiguous LEF via RC for {}",
-                                      layer->getName());
+                if (need_layer_rc_validation) {
+                    if (cut) {
+                        estimate_parasitics->layerRC(layer, scene, resistance,
+                                                     capacitance);
+                        if (resistance <= 0.0) {
+                            spdlog::debug("No unambiguous LEF via RC for {}",
+                                          layer->getName());
+                        }
                     }
-                }
-                if (routing &&
-                    layer->getRoutingLevel() >= min_layer->getRoutingLevel() &&
-                    layer->getRoutingLevel() <= max_layer->getRoutingLevel()) {
-                    estimate_parasitics->layerRC(layer, scene, resistance, capacitance);
-                    if (!std::isfinite(resistance) || !std::isfinite(capacitance) ||
-                        resistance <= 0.0 || capacitance <= 0.0) {
-                        throw std::runtime_error(
-                            "invalid routing-layer RC; configure --rc");
+                    if (routing && min_layer && max_layer &&
+                        layer->getRoutingLevel() >= min_layer->getRoutingLevel() &&
+                        layer->getRoutingLevel() <= max_layer->getRoutingLevel()) {
+                        estimate_parasitics->layerRC(layer, scene, resistance,
+                                                     capacitance);
+                        if (!std::isfinite(resistance) || !std::isfinite(capacitance) ||
+                            resistance <= 0.0 || capacitance <= 0.0) {
+                            throw std::runtime_error(
+                                "invalid routing-layer RC; configure --rc");
+                        }
                     }
                 }
             }
@@ -366,6 +592,71 @@ bool DesignSession::hasExtractedParasitics() const {
            design_->getOpenRoad()->getEstimateParasitics()->hasSpefNets();
 }
 
+void DesignSession::placeNewInstance(odb::dbInst* inst) {
+    if (!inst) {
+        return;
+    }
+    auto* blk = block();
+    auto* master = inst->getMaster();
+    if (!blk || !master) {
+        return;
+    }
+    const odb::Rect core = blk->getCoreArea();
+    const bool core_exists = core.xMin() != 0 || core.xMax() != 0 ||
+                             core.yMin() != 0 || core.yMax() != 0;
+    const odb::Point pt = inst->getLocation();
+    odb::Point loc = pt;
+    if (core_exists) {
+        const int x_max = std::max(
+            core.xMin(), core.xMax() - static_cast<int>(master->getWidth()));
+        const int y_max = std::max(
+            core.yMin(), core.yMax() - static_cast<int>(master->getHeight()));
+        loc = {std::clamp(pt.x(), core.xMin(), x_max),
+               std::clamp(pt.y(), core.yMin(), y_max)};
+    }
+    inst->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+    inst->setLocation(loc.x(), loc.y());
+
+    auto* estimator = design_->getOpenRoad()->getEstimateParasitics();
+    const auto src = estimator->getParasiticsSrc();
+    if ((src == est::ParasiticsSrc::kGlobalRouting ||
+         src == est::ParasiticsSrc::kDetailedRouting) &&
+        !blk->getRows().empty()) {
+        if (!opendp_grid_initialized_) {
+            design_->getOpendp()->initMacrosAndGrid();
+            opendp_grid_initialized_ = true;
+        }
+        design_->getOpendp()->legalCellPos(inst);
+    }
+}
+
+rsz::BufferedNetPtr DesignSession::makeBufferedNet(const sta::Pin* drvr_pin,
+                                                   const sta::Scene* scene) const {
+    if (!drvr_pin) {
+        return nullptr;
+    }
+    auto* resizer = design_->getResizer();
+    if (!scene) {
+        scene = timing()->cmdScene();
+    }
+    auto* estimator = design_->getOpenRoad()->getEstimateParasitics();
+    const auto src = estimator->getParasiticsSrc();
+    const bool gr_mode = src == est::ParasiticsSrc::kGlobalRouting ||
+                         src == est::ParasiticsSrc::kDetailedRouting;
+    if (!gr_mode) {
+        return resizer->makeBufferedNet(drvr_pin, scene);
+    }
+    try {
+        if (auto bnet = resizer->makeBufferedNet(drvr_pin, scene)) {
+            return bnet;
+        }
+    } catch (const std::exception& err) {
+        spdlog::warn("makeBufferedNetGroute failed ({}); falling back to Steiner",
+                     err.what());
+    }
+    return resizer->makeBufferedNetSteiner(drvr_pin, scene);
+}
+
 void DesignSession::reconnectSupplies() {
     if (!block()->getGlobalConnects().empty()) {
         block()->globalConnect(false, false);
@@ -382,47 +673,99 @@ void DesignSession::refreshFullGlobalRouting() {
     incremental_gr_guard_.reset();
     gr_move_observer_.reset();
     gr_initialized_ = false;
+    opendp_grid_initialized_ = false;
     refresh();
 }
 
 void DesignSession::refresh() {
     reconnectSupplies();
     auto* estimator = design_->getOpenRoad()->getEstimateParasitics();
+    auto* resizer = design_->getResizer();
     if (hasExtractedParasitics()) {
-        design_->getResizer()->updateParasiticsAndTiming();
+        resizer->updateParasiticsAndTiming();
         estimator->refreshNonSpefParasitics(inputs_.global_routing);
     } else if (inputs_.global_routing) {
         if (!gr_initialized_) {
             command({"estimate_parasitics", "-placement"});
             design_->getGlobalRouter()->clear();
+            configureRoutingLayers();
             if (inputs_.gr_adjustment >= 0.0) {
                 command({"set_global_routing_layer_adjustment", "*",
                          std::to_string(inputs_.gr_adjustment)});
             }
             command({"global_route", "-allow_congestion"});
             command({"estimate_parasitics", "-global_routing"});
+            if (!block()->getRows().empty()) {
+                design_->getOpendp()->initMacrosAndGrid();
+                opendp_grid_initialized_ = true;
+            }
             gr_initialized_ = true;
             gr_move_observer_ = std::make_unique<GrMoveObserver>(
                 block(), estimator, design_->getGlobalRouter());
             incremental_gr_guard_ =
                 std::make_unique<est::IncrementalParasiticsGuard>(estimator);
         } else {
-            design_->getResizer()->updateParasiticsAndTiming();
+            if (gr_move_observer_) {
+                gr_move_observer_->syncGeometryChanges();
+            }
+            resizer->updateParasiticsAndTiming();
         }
     } else {
         command({"estimate_parasitics", "-placement"});
     }
+    resizer->invalidateVertexOrdering();
     timing()->findRequireds();
 }
 
 void DesignSession::write(const std::string& prefix) const {
-    const auto parent = std::filesystem::path(prefix).parent_path();
-    if (!parent.empty()) {
-        std::filesystem::create_directories(parent);
+    const std::string def_path = !inputs_.def_out_path.empty()
+                                     ? inputs_.def_out_path
+                                     : (!prefix.empty() ? prefix + ".def" : "");
+    const std::string verilog_path =
+        !inputs_.verilog_out_path.empty()
+            ? inputs_.verilog_out_path
+            : (!prefix.empty() ? prefix + ".v" : "");
+    const std::string odb_path =
+        (inputs_.write_odb && !prefix.empty()) ? prefix + ".odb" : "";
+
+    const auto ensure_parent = [](const std::string& path) {
+        if (path.empty()) {
+            return;
+        }
+        const auto parent = std::filesystem::path(path).parent_path();
+        if (!parent.empty()) {
+            std::filesystem::create_directories(parent);
+        }
+    };
+    ensure_parent(def_path);
+    ensure_parent(verilog_path);
+    ensure_parent(odb_path);
+
+    std::vector<std::string> written;
+    if (!def_path.empty()) {
+        // OpenROAD DefOut uses utl::OutStreamHandler, which transparently
+        // compresses .def.gz outputs.
+        design_->writeDef(def_path);
+        written.push_back(def_path);
     }
-    design_->writeDef(prefix + ".def");
-    command({"write_verilog", prefix + ".v"});
-    design_->writeDb(prefix + ".odb");
-    spdlog::info("Wrote {}.def, {}.v and {}.odb", prefix, prefix, prefix);
+    if (!verilog_path.empty()) {
+        // OpenSTA VerilogWriter transparently compresses .v.gz outputs.
+        command({"write_verilog", verilog_path});
+        written.push_back(verilog_path);
+    }
+    if (!odb_path.empty()) {
+        design_->writeDb(odb_path);
+        written.push_back(odb_path);
+    }
+    if (!written.empty()) {
+        std::string joined;
+        for (size_t i = 0; i < written.size(); ++i) {
+            if (i > 0) {
+                joined += ", ";
+            }
+            joined += written[i];
+        }
+        spdlog::info("Wrote {}", joined);
+    }
 }
 } // namespace ecc

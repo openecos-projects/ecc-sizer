@@ -11,6 +11,7 @@ BINARY = Path(sys.argv.pop(1)).resolve()
 ROOT = Path(__file__).resolve().parents[1]
 TECH = ROOT / "thirdparty/OpenROAD/test/Nangate45/Nangate45.lef"
 LIB = ROOT / "thirdparty/OpenROAD/test/Nangate45/Nangate45_typ.lib"
+MIN_LIB = ROOT / "thirdparty/OpenROAD/test/Nangate45/Nangate45_fast.lib"
 SDC = ROOT / "tests/data/fanout_repair_sta.sdc"
 
 
@@ -288,6 +289,144 @@ read_spef {{{spef}}}
                                 "--output", self.work / "drv-setup-power")
         self.assertIn("power finished", output)
         self.assertTrue((self.work / "drv-setup-power.odb").is_file())
+
+    def test_legacy_ecc_preflight_probe(self):
+        self.run_sizer("-env", "/dev/null", "-f", "/dev/null")
+        self.run_sizer("-env", "/dev/null", ok=False)
+        self.run_sizer("-env", str(self.work / "missing.env"), "-f", "/dev/null", ok=False)
+
+    def test_ord_design_ord_setup_and_route_layer_cli_options(self):
+        with self.script.open("a") as script:
+            script.write("make_tracks\n")
+        output = self.run_sizer(
+            self.script, "--flow", "ord-design,ord-setup",
+            "--min-route-layer", "metal2", "--max-route-layer", "metal6",
+            "--dp-padding", "1", "--legalizer", "abacus",
+            "--set", "ord.slew_margin=10", "--set", "ord.cap_margin=10",
+            "--set", "ord.setup_margin=0", "--threads", "1",
+            "--output", self.work / "ord-flow")
+        self.assertLess(output.index("Starting ord-design"),
+                        output.index("Starting ord-setup"))
+        self.assertIn("ord-design finished", output)
+        self.assertIn("ord-setup finished", output)
+        self.assertTrue((self.work / "ord-flow.odb").is_file())
+        self.run_sizer(self.script, "--dp-padding", "-1", ok=False)
+
+    def test_legacy_ecc_env_cmd_modes(self):
+        # Verify sentinel file required by upstream ECC runtime probe.
+        self.assertTrue((ROOT / "src" / "sizer_os.tcl").is_file())
+
+        seed_prefix = self.work / "seed"
+        self.run_sizer(self.script, "--threads", "1", "--flow", "legalize",
+                       "--output", seed_prefix)
+
+        env_file = self.work / "design.env_file"
+        env_file.write_text(
+            f"# base env\n"
+            f"-num_vt 1\n"
+            f"-lef {TECH}\n"
+            f"-lib {LIB}\n"
+            f"-tclFile {ROOT / 'src' / 'sizer_os.tcl'}\n"
+        )
+
+        # 1. -legalize_only with explicit .def.gz / .v.gz outputs (no .odb).
+        leg_cmd = self.work / "legalize.cmd_file"
+        leg_cmd.write_text(
+            f"-useOpenSTA\n"
+            f"-use_gr_rc 0\n"
+            f"-top top\n"
+            f"-def seed.def\n"
+            f"-v seed.v\n"
+            f"-sdc {SDC}\n"
+            f"-outputPath .\n"
+            f"-def_out_path leg_out.def.gz\n"
+            f"-verilog_out_path leg_out.v.gz\n"
+            f"-dp_padding 1\n"
+            f"-legalize_only\n"
+        )
+        output = self.run_sizer("-env", "design.env_file", "-f", "legalize.cmd_file")
+        self.assertIn("legalize finished", output)
+        self.assertTrue((self.work / "leg_out.def.gz").is_file())
+        self.assertTrue((self.work / "leg_out.v.gz").is_file())
+        self.assertFalse((self.work / "top.size.odb").exists())
+
+        # 2. Dual-corner -hold_only with -minlib, -hold_margin, and placement wire RC.
+        hold_env = self.work / "hold.env_file"
+        hold_env.write_text(
+            f"-num_vt 1\n"
+            f"-lef {TECH}\n"
+            f"-lib {LIB}\n"
+            f"-minlib {MIN_LIB}\n"
+            f"-tclFile {ROOT / 'src' / 'sizer_os.tcl'}\n"
+        )
+        hold_cmd = self.work / "hold.cmd_file"
+        hold_cmd.write_text(
+            f"-useOpenSTA\n"
+            f"-use_gr_rc 0\n"
+            f"-top top\n"
+            f"-def seed.def\n"
+            f"-v seed.v\n"
+            f"-sdc {SDC}\n"
+            f"-outputPath .\n"
+            f"-def_out_path hold_out.def.gz\n"
+            f"-verilog_out_path hold_out.v.gz\n"
+            f"-hold_margin 0.04\n"
+            f"-dp_padding 1\n"
+            f"-placement_wire_rc_corner min\n"
+            f"-placement_wire_resistance_ohm_per_um 0.5\n"
+            f"-placement_wire_capacitance_pf_per_um 0.0002\n"
+            f"-hold_only\n"
+        )
+        output = self.run_sizer("-env", "hold.env_file", "-f", "hold.cmd_file")
+        self.assertIn("hold finished", output)
+        self.assertIn("dual_corner_slack", output)
+        self.assertTrue((self.work / "hold_out.def.gz").is_file())
+        self.assertTrue((self.work / "hold_out.v.gz").is_file())
+
+        # 3. -preplace mode.
+        preplace_cmd = self.work / "preplace.cmd_file"
+        preplace_cmd.write_text(
+            f"-useOpenSTA\n"
+            f"-use_gr_rc 0\n"
+            f"-preplace\n"
+            f"-top top\n"
+            f"-def seed.def\n"
+            f"-v seed.v\n"
+            f"-sdc {SDC}\n"
+            f"-outputPath .\n"
+            f"-def_out_path preplace_out.def.gz\n"
+            f"-verilog_out_path preplace_out.v.gz\n"
+        )
+        output = self.run_sizer("-env", "design.env_file", "-f", "preplace.cmd_file")
+        self.assertIn("preplace finished", output)
+        self.assertTrue((self.work / "preplace_out.def.gz").is_file())
+        self.assertTrue((self.work / "preplace_out.v.gz").is_file())
+
+        # 4. Default ECC Post-CTS setup flow (setup, ord-design, path, legalize).
+        setup_cmd = self.work / "setup.cmd_file"
+        setup_cmd.write_text(
+            f"-useOpenSTA\n"
+            f"-use_gr_rc 0\n"
+            f"-top top\n"
+            f"-def seed.def\n"
+            f"-v seed.v\n"
+            f"-sdc {SDC}\n"
+            f"-outputPath .\n"
+            f"-def_out_path setup_out.def.gz\n"
+            f"-verilog_out_path setup_out.v.gz\n"
+            f"-min_route_layer metal2\n"
+            f"-max_route_layer metal6\n"
+            f"-dp_padding 1\n"
+        )
+        output = self.run_sizer("-env", "design.env_file", "-f", "setup.cmd_file")
+        self.assertLess(output.index("Starting setup"),
+                        output.index("Starting ord-design"))
+        self.assertLess(output.index("Starting ord-design"),
+                        output.index("Starting path"))
+        self.assertLess(output.index("Starting path"),
+                        output.index("Starting legalize"))
+        self.assertTrue((self.work / "setup_out.def.gz").is_file())
+        self.assertTrue((self.work / "setup_out.v.gz").is_file())
 
 
 if __name__ == "__main__":

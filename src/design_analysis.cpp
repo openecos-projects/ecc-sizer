@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 ICT, CAS
 // SPDX-License-Identifier: Apache-2.0
 #include "design_analysis.h"
+#include "spdlog/spdlog.h"
+#include "sta/EquivCells.hh"
 #include "sta/Fuzzy.hh"
 #include "db_sta/dbNetwork.hh"
 #include "db_sta/dbSta.hh"
@@ -132,6 +134,94 @@ DesignAnalysis::DesignAnalysis(odb::dbBlock* block, sta::dbSta* sta,
                   }
                   return a.master->getName() < b.master->getName();
               });
+
+    if (!cells_.empty()) {
+        std::vector<std::pair<std::string, double>> vt_observations;
+        vt_observations.reserve(cells_.size());
+        sta::LibertyLibrarySeq libs;
+        std::unordered_set<const sta::LibertyLibrary*> seen_libs;
+        for (const auto& model : cells_) {
+            auto* lib = model.cell->libertyLibrary();
+            if (lib) {
+                vt_observations.emplace_back(lib->name(), cellLeakage(model.cell));
+                if (seen_libs.insert(lib).second) {
+                    libs.push_back(lib);
+                }
+            }
+        }
+        constexpr int kMaxAutoVtGroups = 4;
+        try {
+            vt_groups_ = derive_vt_groups(vt_observations, kMaxAutoVtGroups);
+        } catch (const std::runtime_error& err) {
+            spdlog::debug("design-analysis: auto VT grouping inactive ({})",
+                          err.what());
+            vt_groups_ = {};
+        }
+
+        if (!libs.empty()) {
+            sta::EquivCells equiv(&libs, nullptr);
+            std::unordered_map<const sta::LibertyCellSeq*, std::vector<size_t>>
+                raw_groups;
+            std::vector<const sta::LibertyCellSeq*> group_order;
+            std::vector<size_t> singletons;
+            for (size_t i = 0; i < cells_.size(); ++i) {
+                const auto* seq = equiv.equivs(cells_[i].cell);
+                if (!seq) {
+                    singletons.push_back(i);
+                    continue;
+                }
+                auto [it, inserted] = raw_groups.try_emplace(seq);
+                if (inserted) {
+                    group_order.push_back(seq);
+                }
+                it->second.push_back(i);
+            }
+
+            auto register_family = [&](std::vector<size_t> members) {
+                const size_t fid = families_.size();
+                std::vector<FamilyCell> family;
+                family.reserve(members.size());
+                for (size_t idx : members) {
+                    const auto& m = cells_[idx];
+                    const auto* lib = m.cell->libertyLibrary();
+                    family.push_back({lib ? lib->name() : std::string{}, m.area,
+                                      cellLeakage(m.cell)});
+                }
+                const auto keys = derive_drive_keys(family);
+                for (size_t k = 0; k < members.size(); ++k) {
+                    auto* master = cells_[members[k]].master;
+                    drive_keys_[master] = keys[k];
+                    family_id_[master] = fid;
+                }
+                families_.push_back(std::move(members));
+            };
+
+            for (size_t idx : singletons) {
+                register_family({idx});
+            }
+            for (const auto* seq : group_order) {
+                const auto& bucket = raw_groups[seq];
+                std::vector<std::vector<size_t>> sub_families;
+                for (size_t idx : bucket) {
+                    bool placed = false;
+                    for (auto& sub : sub_families) {
+                        if (sta::equivCellsArcs(cells_[sub.front()].cell,
+                                                cells_[idx].cell)) {
+                            sub.push_back(idx);
+                            placed = true;
+                            break;
+                        }
+                    }
+                    if (!placed) {
+                        sub_families.push_back({idx});
+                    }
+                }
+                for (auto& sub : sub_families) {
+                    register_family(std::move(sub));
+                }
+            }
+        }
+    }
 }
 
 std::vector<NetState> DesignAnalysis::analyze(DesignMetrics& metrics, bool all_nets) {
@@ -378,22 +468,90 @@ const CellModel* DesignAnalysis::select(float cap, float slew_limit,
     return nullptr;
 }
 
-bool DesignAnalysis::isVtSwap(odb::dbMaster* from, odb::dbMaster* to) const {
-    if (opts_.vt_suffixes.empty() || from == to || from->getWidth() != to->getWidth() ||
-        from->getHeight() != to->getHeight()) {
+static bool samePvt(const sta::LibertyLibrary* la, const sta::LibertyLibrary* lb) {
+    if (!la || !lb) {
         return false;
     }
-    const auto stem = [&](const std::string& name) {
-        for (const auto& suffix : opts_.vt_suffixes) {
-            if (name.size() > suffix.size() &&
-                name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
-                return name.substr(0, name.size() - suffix.size());
+    const auto* oa = la->defaultOperatingConditions();
+    const auto* ob = lb->defaultOperatingConditions();
+    return la->nominalVoltage() > 0 && la->nominalVoltage() == lb->nominalVoltage() &&
+           la->nominalProcess() == lb->nominalProcess() &&
+           la->nominalTemperature() == lb->nominalTemperature() &&
+           ((!oa && !ob) ||
+            (oa && ob && oa->process() == ob->process() &&
+             oa->voltage() == ob->voltage() && oa->temperature() == ob->temperature()));
+}
+
+double DesignAnalysis::cellLeakage(const sta::LibertyCell* cell) {
+    if (!cell) {
+        return 0.0;
+    }
+    float leak = 0.0f;
+    bool exists = false;
+    cell->leakagePower(leak, exists);
+    if (exists && std::isfinite(leak) && leak > 0.0f) {
+        return static_cast<double>(leak);
+    }
+    const auto& pwrs = cell->leakagePowers();
+    if (!pwrs.empty()) {
+        double sum = 0.0;
+        size_t count = 0;
+        for (const auto& p : pwrs) {
+            if (std::isfinite(p.power()) && p.power() > 0.0f) {
+                sum += static_cast<double>(p.power());
+                ++count;
             }
         }
-        return std::string{};
-    };
-    const auto a = stem(from->getName()), b = stem(to->getName());
-    if (a.empty() || a != b) {
+        if (count > 0) {
+            return sum / static_cast<double>(count);
+        }
+    }
+    return 0.0;
+}
+
+int DesignAnalysis::vtRank(const sta::LibertyCell* cell) const {
+    if (!cell || !cell->libertyLibrary()) {
+        return 0;
+    }
+    return vt_groups_.vt_of(cell->libertyLibrary()->name());
+}
+
+int DesignAnalysis::vtRank(odb::dbMaster* master) const {
+    if (!master) {
+        return 0;
+    }
+    return vtRank(network_->libertyCell(network_->dbToSta(master)));
+}
+
+std::optional<DriveKey> DesignAnalysis::driveKey(odb::dbMaster* master) const {
+    const auto it = drive_keys_.find(master);
+    if (it == drive_keys_.end()) {
+        return std::nullopt;
+    }
+    return it->second;
+}
+
+const std::vector<size_t>*
+DesignAnalysis::equivalentFamilyIndices(odb::dbMaster* master) const {
+    const auto it = family_id_.find(master);
+    if (it == family_id_.end()) {
+        return nullptr;
+    }
+    return &families_[it->second];
+}
+
+std::string DesignAnalysis::vtStem(const std::string& name) const {
+    for (const auto& suffix : opts_.vt_suffixes) {
+        if (name.size() > suffix.size() &&
+            name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            return name.substr(0, name.size() - suffix.size());
+        }
+    }
+    return {};
+}
+
+bool DesignAnalysis::isCompatibleVtPair(odb::dbMaster* from, odb::dbMaster* to) const {
+    if (!from || !to) {
         return false;
     }
     const auto* ca = network_->libertyCell(network_->dbToSta(from));
@@ -403,14 +561,62 @@ bool DesignAnalysis::isVtSwap(odb::dbMaster* from, odb::dbMaster* to) const {
     }
     const auto* la = ca->libertyLibrary();
     const auto* lb = cb->libertyLibrary();
-    const auto* oa = la->defaultOperatingConditions();
-    const auto* ob = lb->defaultOperatingConditions();
-    return la->nominalVoltage() > 0 && la->nominalVoltage() == lb->nominalVoltage() &&
-           la->nominalProcess() == lb->nominalProcess() &&
-           la->nominalTemperature() == lb->nominalTemperature() &&
-           ((!oa && !ob) ||
-            (oa && ob && oa->process() == ob->process() &&
-             oa->voltage() == ob->voltage() && oa->temperature() == ob->temperature()));
+    if (!la || !lb) {
+        return false;
+    }
+    if (la == lb) {
+        return true;
+    }
+    if (!samePvt(la, lb)) {
+        return false;
+    }
+    if (!opts_.vt_suffixes.empty()) {
+        return !vtStem(from->getName()).empty() && !vtStem(to->getName()).empty();
+    }
+    return vt_groups_.count > 1 && vt_groups_.rank.contains(la->name()) &&
+           vt_groups_.rank.contains(lb->name());
+}
+
+bool DesignAnalysis::isVtSwap(odb::dbMaster* from, odb::dbMaster* to) const {
+    if (!from || !to || from == to || from->getWidth() != to->getWidth() ||
+        from->getHeight() != to->getHeight()) {
+        return false;
+    }
+    const auto* ca = network_->libertyCell(network_->dbToSta(from));
+    const auto* cb = network_->libertyCell(network_->dbToSta(to));
+    if (!ca || !cb) {
+        return false;
+    }
+    const auto* la = ca->libertyLibrary();
+    const auto* lb = cb->libertyLibrary();
+    if (!samePvt(la, lb)) {
+        return false;
+    }
+    if (!opts_.vt_suffixes.empty()) {
+        const auto a = vtStem(from->getName()), b = vtStem(to->getName());
+        return !a.empty() && a == b;
+    }
+    if (vt_groups_.count <= 1) {
+        return false;
+    }
+    const auto ra = vt_groups_.rank.find(la->name());
+    const auto rb = vt_groups_.rank.find(lb->name());
+    if (ra == vt_groups_.rank.end() || rb == vt_groups_.rank.end() ||
+        ra->second == rb->second) {
+        return false;
+    }
+    const auto fa = family_id_.find(from);
+    const auto fb = family_id_.find(to);
+    if (fa != family_id_.end() && fb != family_id_.end()) {
+        if (fa->second != fb->second) {
+            return false;
+        }
+        const auto ka = drive_keys_.find(from);
+        const auto kb = drive_keys_.find(to);
+        return ka != drive_keys_.end() && kb != drive_keys_.end() &&
+               ka->second == kb->second;
+    }
+    return sta::equivCellsArcs(ca, cb) && area(from) == area(to);
 }
 
 bool DesignAnalysis::protectedInputs(odb::dbInst* inst, bool allow_clock_input) const {

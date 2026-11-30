@@ -302,14 +302,39 @@ bool replaceCell(const CellReplacement& replacement) {
 BufferTreeEdits applyBufferTree(const BufferTreePlan& plan,
                                 const BufferInsertionOptions& naming) {
     BufferTreeEdits result;
-    if (plan.nodes.empty()) {
+    if (plan.nodes.empty() && !plan.driver_replacement.has_value()) {
         return result;
     }
-    if (!plan.net || plan.net->isDoNotTouch() || plan.net->isSpecial() ||
-        plan.net->getSigType() != odb::dbSigType::SIGNAL ||
-        !plan.net->getFirstDriverTerm()) {
-        throw std::invalid_argument(
-            "buffer tree requires an editable driven signal net");
+    if (!plan.nodes.empty() || plan.net != nullptr) {
+        if (!plan.net || plan.net->isDoNotTouch() || plan.net->isSpecial() ||
+            plan.net->getSigType() != odb::dbSigType::SIGNAL ||
+            !plan.net->getFirstDriverTerm()) {
+            throw std::invalid_argument(
+                "buffer tree requires an editable driven signal net");
+        }
+    }
+    if (plan.driver_replacement.has_value()) {
+        const auto& repl = *plan.driver_replacement;
+        if (!repl.instance || !repl.master) {
+            throw std::invalid_argument(
+                "buffer tree driver replacement requires instance and master");
+        }
+        if (plan.net != nullptr) {
+            odb::dbObject* driver_term = plan.net->getFirstDriverTerm();
+            if (!driver_term ||
+                driver_term->getObjectType() != odb::dbITermObj ||
+                static_cast<odb::dbITerm*>(driver_term)->getInst() !=
+                    repl.instance) {
+                throw std::invalid_argument(
+                    "buffer tree driver replacement must match net driver");
+            }
+        }
+        if (repl.instance->getMaster() != repl.master &&
+            (repl.instance->isFixed() || repl.instance->isDoNotTouch() ||
+             !compatibleCellMasters(repl.instance->getMaster(), repl.master))) {
+            throw std::invalid_argument(
+                "buffer tree driver replacement is protected or incompatible");
+        }
     }
     std::vector<bool> has_parent(plan.nodes.size(), false);
     std::unordered_set<odb::dbObject*> terminals;
@@ -355,6 +380,14 @@ BufferTreeEdits applyBufferTree(const BufferTreePlan& plan,
         if (!has_parent[i]) {
             result.roots.push_back(i);
         }
+    }
+    if (plan.driver_replacement.has_value()) {
+        const auto& repl = *plan.driver_replacement;
+        const bool changed = repl.instance->getMaster() != repl.master;
+        if (!replaceCell(repl)) {
+            throw std::runtime_error("failed to replace buffer tree driver");
+        }
+        result.driver_replaced = changed;
     }
     return result;
 }

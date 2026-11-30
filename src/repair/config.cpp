@@ -307,6 +307,14 @@ static void visitSettings(Config& c, Visitor&& visit) {
     visit("buffer.path.progress_fraction", c.buffer.path.progress_fraction, 1.0);
     visit("buffer.path.batch_size", c.buffer.path.batch_size, 1.0);
     visit("buffer.path.max_area_growth", c.buffer.path.max_area_growth, 1.0);
+    visit("buffer.path.use_dap", c.buffer.path.use_dap, 1.0);
+    visit("buffer.path.dap_area_weight", c.buffer.path.dap_area_weight, 1.0);
+    visit("buffer.path.rollback_on_final_placement",
+          c.buffer.path.rollback_on_final_placement, 1.0);
+    visit("ord.slew_margin", c.ord.slew_margin, 1.0);
+    visit("ord.cap_margin", c.ord.cap_margin, 1.0);
+    visit("ord.setup_margin", c.ord.setup_margin, 1.0);
+    visit("hold.margin", c.hold.margin, 1.0);
     visit("tolerances.wns_absolute_ns", c.common.tolerances.wns_absolute, 1e9);
     visit("tolerances.tns_absolute_ns", c.common.tolerances.tns_absolute, 1e9);
     visit("tolerances.tns_relative", c.common.tolerances.tns_relative, 1.0);
@@ -406,6 +414,19 @@ void PathSearchSettings::validate() const {
     require(!max_area_growth ||
                 (std::isfinite(*max_area_growth) && *max_area_growth >= 0),
             "buffer.path.max_area_growth >= 0 or unlimited");
+    require(std::isfinite(dap_area_weight) && dap_area_weight >= 0,
+            "buffer.path.dap_area_weight >= 0");
+}
+void OrdFlowSettings::validate() const {
+    require(std::isfinite(slew_margin) && slew_margin >= 0 && slew_margin < 100,
+            "ord.slew_margin in [0,100)");
+    require(std::isfinite(cap_margin) && cap_margin >= 0 && cap_margin < 100,
+            "ord.cap_margin in [0,100)");
+    require(std::isfinite(setup_margin) && setup_margin >= 0,
+            "ord.setup_margin >= 0");
+}
+void HoldRepairSettings::validate() const {
+    require(std::isfinite(margin) && margin >= 0, "hold.margin >= 0");
 }
 void SetupRepairOptions::validate() const {
     common.validate();
@@ -480,6 +501,8 @@ void RepairConfig::validate() const {
     setup.validate();
     buffer.path.validate();
     power.validate();
+    ord.validate();
+    hold.validate();
     buffer.vg.validate();
     buffer.pbbi.validate();
     require(sta_threads > 0 && sta_threads <= unsigned(std::numeric_limits<int>::max()),

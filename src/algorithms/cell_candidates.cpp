@@ -10,6 +10,83 @@ CellCandidates::CellCandidates(DesignAnalysis& analysis, sta::dbSta* sta,
                                const RepairCommonOptions& options)
     : analysis_(analysis), network_(sta->getDbNetwork()), opts_(options) {
 }
+const std::vector<CellModel>&
+CellCandidates::lookupEquivalents(odb::dbMaster* master,
+                                  sta::LibertyCell* original) {
+    auto [it, fresh] = equivalents_.try_emplace(original);
+    if (fresh) {
+        const auto& all_cells = analysis_.cellChoices();
+        if (const auto* fam = analysis_.equivalentFamilyIndices(master)) {
+            for (size_t idx : *fam) {
+                const auto& candidate = all_cells[idx];
+                if (analysis_.isCompatibleVtPair(master, candidate.master)) {
+                    it->second.push_back(candidate);
+                }
+            }
+        } else {
+            for (const auto& candidate : all_cells) {
+                if (!analysis_.isCompatibleVtPair(master, candidate.master) ||
+                    !sta::equivCellsArcs(original, candidate.cell)) {
+                    continue;
+                }
+                it->second.push_back(candidate);
+            }
+        }
+        std::sort(it->second.begin(), it->second.end(),
+                  [&](const CellModel& a, const CellModel& b) {
+                      const auto ka = analysis_.driveKey(a.master);
+                      const auto kb = analysis_.driveKey(b.master);
+                      if (ka && kb && *ka != *kb) {
+                          return *ka < *kb;
+                      }
+                      if (a.area != b.area) {
+                          return a.area < b.area;
+                      }
+                      const int va = analysis_.vtRank(a.cell);
+                      const int vb = analysis_.vtRank(b.cell);
+                      if (va != vb) {
+                          return va < vb;
+                      }
+                      return a.master->getName() < b.master->getName();
+                  });
+    }
+    return it->second;
+}
+
+bool CellCandidates::passesLoadCheck(const NetState& state,
+                                     const CellModel& candidate,
+                                     sta::LibertyPort* out_port) const {
+    float max_cap = candidate.max_cap;
+    if (out_port != candidate.output) {
+        bool cap_exists = false;
+        out_port->capacitanceLimit(sta::MinMax::max(), max_cap, cap_exists);
+        if (!cap_exists) {
+            candidate.cell->libertyLibrary()->defaultMaxCapacitance(max_cap,
+                                                                    cap_exists);
+        }
+        if (!cap_exists) {
+            max_cap = kInf;
+        }
+    }
+    if (state.capacitance > max_cap * (1 - opts_.margin)) {
+        return false;
+    }
+    float limit = state.slew_limit, local_limit;
+    bool exists = false;
+    out_port->slewLimit(sta::MinMax::max(), local_limit, exists);
+    if (!exists) {
+        candidate.cell->libertyLibrary()->defaultMaxSlew(local_limit, exists);
+    }
+    if (exists) {
+        limit = std::min(limit, local_limit);
+    }
+    CellModel eval = candidate;
+    eval.output = out_port;
+    const float slew =
+        analysis_.predictedSlew(eval, state.capacitance, state.input_slew);
+    return std::isfinite(slew) && slew <= limit * (1 - opts_.margin);
+}
+
 std::vector<const CellModel*> CellCandidates::resize(const NetState& state,
                                                      bool downsize, bool vt_only,
                                                      bool check_load) {
@@ -23,31 +100,32 @@ std::vector<const CellModel*> CellCandidates::resize(const NetState& state,
         (vt_only && analysis_.protectedInputs(driver, allow_clock_input))) {
         return result;
     }
-    auto [it, fresh] = equivalents_.try_emplace(original);
-    if (fresh) {
-        for (const auto& candidate : analysis_.cellChoices()) {
-            if ((candidate.cell->libertyLibrary() != original->libertyLibrary() &&
-                 !analysis_.isVtSwap(driver->getMaster(), candidate.master)) ||
-                !sta::equivCellsArcs(original, candidate.cell)) {
+    auto* master = driver->getMaster();
+    const auto& equivs = lookupEquivalents(master, original);
+    const auto orig_drive = analysis_.driveKey(master);
+    const double orig_area = area(master);
+    const char* driver_port_name = state.driver->getMTerm()->getConstName();
+    for (const auto& candidate : equivs) {
+        if (vt_only) {
+            if (!analysis_.isVtSwap(master, candidate.master)) {
                 continue;
             }
-            it->second.push_back(candidate);
+        } else {
+            if (candidate.cell->libertyLibrary() != original->libertyLibrary()) {
+                continue;
+            }
+            const auto cand_drive = analysis_.driveKey(candidate.master);
+            const bool skip =
+                (orig_drive && cand_drive)
+                    ? (downsize ? *cand_drive >= *orig_drive
+                                : *cand_drive <= *orig_drive)
+                    : (downsize ? candidate.area >= orig_area
+                                : candidate.area <= orig_area);
+            if (skip) {
+                continue;
+            }
         }
-        std::sort(it->second.begin(), it->second.end(),
-                  [](const CellModel& a, const CellModel& b) {
-                      return a.area != b.area
-                                 ? a.area < b.area
-                                 : a.master->getName() < b.master->getName();
-                  });
-    }
-    const char* driver_port_name = state.driver->getMTerm()->getConstName();
-    for (const auto& candidate : it->second) {
-        auto* master = driver->getMaster();
-        if ((vt_only ? !analysis_.isVtSwap(master, candidate.master)
-                     : candidate.cell->libertyLibrary() != original->libertyLibrary() ||
-                           (downsize ? candidate.area >= area(master)
-                                     : candidate.area <= area(master))) ||
-            !compatibleCellMasters(master, candidate.master)) {
+        if (!compatibleCellMasters(master, candidate.master)) {
             continue;
         }
         auto* out_port = candidate.cell->findLibertyPort(driver_port_name);
@@ -57,38 +135,91 @@ std::vector<const CellModel*> CellCandidates::resize(const NetState& state,
         if (!out_port) {
             continue;
         }
-        float max_cap = candidate.max_cap;
-        if (out_port != candidate.output) {
-            bool cap_exists = false;
-            out_port->capacitanceLimit(sta::MinMax::max(), max_cap, cap_exists);
-            if (!cap_exists) {
-                candidate.cell->libertyLibrary()->defaultMaxCapacitance(max_cap,
-                                                                        cap_exists);
-            }
-            if (!cap_exists) {
-                max_cap = kInf;
-            }
-        }
-        if (check_load && state.capacitance > max_cap * (1 - opts_.margin)) {
-            continue;
-        }
-        float limit = state.slew_limit, local_limit;
-        bool exists = false;
-        out_port->slewLimit(sta::MinMax::max(), local_limit, exists);
-        if (!exists) {
-            candidate.cell->libertyLibrary()->defaultMaxSlew(local_limit, exists);
-        }
-        if (exists) {
-            limit = std::min(limit, local_limit);
-        }
-        CellModel eval = candidate;
-        eval.output = out_port;
-        const float slew =
-            analysis_.predictedSlew(eval, state.capacitance, state.input_slew);
-        if (!check_load ||
-            (std::isfinite(slew) && slew <= limit * (1 - opts_.margin))) {
+        if (!check_load || passesLoadCheck(state, candidate, out_port)) {
             result.push_back(&candidate);
         }
+    }
+    return result;
+}
+
+std::vector<const CellModel*> CellCandidates::jointResize(const NetState& state,
+                                                          bool allow_downsize,
+                                                          bool check_load) {
+    std::vector<const CellModel*> result;
+    if (!state.driver) {
+        return result;
+    }
+    auto* driver = state.driver->getInst();
+    auto* original = network_->libertyCell(driver);
+    if (!original || driver->isFixed() || driver->isDoNotTouch() ||
+        analysis_.resizeExcluded(driver) ||
+        (original->hasSequentials() && !opts_.allow_sequential_resize)) {
+        return result;
+    }
+    auto* master = driver->getMaster();
+    const auto& equivs = lookupEquivalents(master, original);
+    const auto orig_drive = analysis_.driveKey(master);
+    const double orig_area = area(master);
+    const char* driver_port_name = state.driver->getMTerm()->getConstName();
+    for (const auto& candidate : equivs) {
+        if (candidate.master == master ||
+            !compatibleCellMasters(master, candidate.master)) {
+            continue;
+        }
+        if (!allow_downsize) {
+            const auto cand_drive = analysis_.driveKey(candidate.master);
+            const bool smaller = (orig_drive && cand_drive)
+                                     ? (*cand_drive < *orig_drive)
+                                     : (candidate.area < orig_area);
+            if (smaller) {
+                continue;
+            }
+        }
+        auto* out_port = candidate.cell->findLibertyPort(driver_port_name);
+        if (!out_port) {
+            out_port = candidate.output;
+        }
+        if (!out_port) {
+            continue;
+        }
+        if (!check_load || passesLoadCheck(state, candidate, out_port)) {
+            result.push_back(&candidate);
+        }
+    }
+    return result;
+}
+
+std::vector<const CellModel*>
+CellCandidates::equivalentCells(odb::dbInst* inst, bool allow_downsize) {
+    std::vector<const CellModel*> result;
+    if (!inst || inst->isFixed() || inst->isDoNotTouch() ||
+        analysis_.resizeExcluded(inst)) {
+        return result;
+    }
+    auto* original = network_->libertyCell(inst);
+    if (!original ||
+        (original->hasSequentials() && !opts_.allow_sequential_resize)) {
+        return result;
+    }
+    auto* master = inst->getMaster();
+    const auto& equivs = lookupEquivalents(master, original);
+    const auto orig_drive = analysis_.driveKey(master);
+    const double orig_area = area(master);
+    for (const auto& candidate : equivs) {
+        if (candidate.master == master ||
+            !compatibleCellMasters(master, candidate.master)) {
+            continue;
+        }
+        if (!allow_downsize) {
+            const auto cand_drive = analysis_.driveKey(candidate.master);
+            const bool smaller = (orig_drive && cand_drive)
+                                     ? (*cand_drive < *orig_drive)
+                                     : (candidate.area < orig_area);
+            if (smaller) {
+                continue;
+            }
+        }
+        result.push_back(&candidate);
     }
     return result;
 }

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ICT, CAS
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "algorithms/vt_groups.h"
 #include "repair/config.h"
 #include "repair/runtime.h"
 #include "odb/db.h"
@@ -23,6 +24,7 @@ class dbSta;
 class Vertex;
 class dbNetwork;
 class LibertyCell;
+class LibertyLibrary;
 class LibertyPort;
 class TableModel;
 class GateTimingModel;
@@ -171,13 +173,28 @@ class DesignAnalysis {
 
     const CellModel* select(float cap, float slew_limit, float in_slew) const;
 
-    // VT identity is explicit and independent of library names or VT ordering.
-    // Require the same drive stem, footprint and characterized PVT.
+    static double cellLeakage(const sta::LibertyCell* cell);
+
+    const VtGroups& vtGroups() const { return vt_groups_; }
+    bool hasAutoVt() const { return opts_.vt_suffixes.empty() && vt_groups_.count > 1; }
+    int vtRank(const sta::LibertyCell* cell) const;
+    int vtRank(odb::dbMaster* master) const;
+    std::optional<DriveKey> driveKey(odb::dbMaster* master) const;
+    const std::vector<size_t>* equivalentFamilyIndices(odb::dbMaster* master) const;
+
+    // True when two masters belong to compatible libraries under the active VT
+    // configuration (same library, explicit vt_suffixes, or auto VtGroups).
+    bool isCompatibleVtPair(odb::dbMaster* from, odb::dbMaster* to) const;
+
+    // VT identity: uses explicit vt_suffixes when configured, otherwise falls
+    // back to Liberty-derived VtGroups + DriveKey (same drive, different VT,
+    // same footprint and characterized PVT).
     bool isVtSwap(odb::dbMaster* from, odb::dbMaster* to) const;
 
     bool protectedInputs(odb::dbInst* inst, bool allow_clock_input = false) const;
 
   private:
+    std::string vtStem(const std::string& name) const;
     std::optional<NetState> analyzeNet(odb::dbNet* net, DesignMetrics& metrics);
     DesignMetrics pinCounts(const sta::Instance* inst);
     bool analysis_initialized_ = false;
@@ -220,6 +237,10 @@ class DesignAnalysis {
     std::unordered_set<odb::dbInst*> excluded_;
     std::vector<CellModel> buffers_;
     std::vector<CellModel> cells_;
+    VtGroups vt_groups_;
+    std::unordered_map<odb::dbMaster*, DriveKey> drive_keys_;
+    std::unordered_map<odb::dbMaster*, size_t> family_id_;
+    std::vector<std::vector<size_t>> families_;
 };
 inline float tnsTolerance(float baseline, const RepairTolerances& tolerances) {
     return std::max(tolerances.tns_absolute,

@@ -156,6 +156,13 @@ struct PathSearchSettings {
     unsigned batch_size = 1;
     // Absence disables the area budget; zero permits no area growth.
     std::optional<double> max_area_growth = 0.02;
+    // Enable ISPD'02 DAP joint driver sizing + buffer insertion at the root.
+    bool use_dap = false;
+    // Area penalty weight alpha in ps / um^2 used by DAP root evaluation.
+    double dap_area_weight = 1.0;
+    // When placement == Final, whether to roll back the entire phase if final
+    // legalization degrades timing.
+    bool rollback_on_final_placement = true;
     void validate() const;
 };
 struct PathSearchOptions : PathSearchSettings {
@@ -221,6 +228,20 @@ struct PowerRepairOptions : PowerRepairSettings {
     void validate() const;
 };
 
+struct OrdFlowSettings {
+    // OpenROAD repair_design percentage margins in [0, 100).
+    double slew_margin = 10.0;
+    double cap_margin = 10.0;
+    // OpenROAD repair_timing -setup margin (OpenROAD UI time units, >= 0).
+    double setup_margin = 0.0;
+    void validate() const;
+};
+struct HoldRepairSettings {
+    // OpenROAD repair_timing -hold margin (OpenROAD UI time units, >= 0).
+    double margin = 0.0;
+    void validate() const;
+};
+
 struct BufferSettings {
     std::optional<unsigned> max_inserted_buffers;
     PathSearchSettings path;
@@ -237,6 +258,8 @@ struct RepairConfig {
     SetupRepairSettings setup;
     BufferSettings buffer;
     PowerRepairSettings power;
+    OrdFlowSettings ord;
+    HoldRepairSettings hold;
     unsigned sta_threads = 32;
 
     DrvRepairOptions drvOptions() const;

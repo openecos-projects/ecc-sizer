@@ -12,13 +12,20 @@ class Design;
 } // namespace ord
 namespace odb {
 class dbBlock;
-}
+class dbInst;
+} // namespace odb
 namespace sta {
 class dbSta;
-}
+class Pin;
+class Scene;
+} // namespace sta
 namespace est {
 class IncrementalParasiticsGuard;
 }
+namespace rsz {
+class BufferedNet;
+using BufferedNetPtr = std::shared_ptr<BufferedNet>;
+} // namespace rsz
 
 namespace ecc {
 struct DesignInputs {
@@ -27,11 +34,20 @@ struct DesignInputs {
     std::string def;
     std::vector<std::string> lef;
     std::vector<std::string> liberty;
+    std::vector<std::string> min_liberty;
     std::string sdc;
     std::string rc;
     std::string spef;
     bool global_routing = false;
     double gr_adjustment = -1.0;
+    std::string min_route_layer;
+    std::string max_route_layer;
+    std::string def_out_path;
+    std::string verilog_out_path;
+    bool write_odb = true;
+    double placement_wire_r_ohm_per_um = 0.0;
+    double placement_wire_c_pf_per_um = 0.0;
+    std::string placement_wire_rc_corner;
 };
 
 // Owns the OpenROAD session. OpenDB is the only mutable design model;
@@ -53,12 +69,16 @@ class DesignSession {
     void initializePlacementRC();
     void initializeParasitics();
     bool hasExtractedParasitics() const;
+    void placeNewInstance(odb::dbInst* inst);
+    rsz::BufferedNetPtr makeBufferedNet(const sta::Pin* drvr_pin,
+                                        const sta::Scene* scene = nullptr) const;
     void refresh();
     void refreshFullGlobalRouting();
     void reconnectSupplies();
     void write(const std::string& prefix) const;
 
   private:
+    void configureRoutingLayers();
     class GrMoveObserver;
     std::unique_ptr<ord::Tech> tech_;
     std::unique_ptr<ord::Design> design_;
@@ -67,6 +87,7 @@ class DesignSession {
     DesignInputs inputs_;
     bool script_spef_ = false;
     bool gr_initialized_ = false;
+    bool opendp_grid_initialized_ = false;
     unsigned baseline_missing_supplies_ = 0;
 };
 
