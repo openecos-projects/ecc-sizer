@@ -534,9 +534,14 @@ std::vector<VgSolution> collectVgSolutions(odb::dbBlock* block,
             const char* port_name = state.driver->getMTerm()->getConstName();
             const double c_p0 = vgDriverInputCap(driver_inst, orig_drv.model.cell);
             const double area_p0_um2 = orig_drv.model.area / dbu_sq;
+            const int orig_vt_rank = analysis->vtRank(orig_drv.model.cell);
             for (const auto* cand :
                  cell_candidates->jointResize(state, /*allow_downsize=*/false,
                                               /*check_load=*/false)) {
+                if (analysis->hasAutoVt() &&
+                    analysis->vtRank(cand->cell) < orig_vt_rank) {
+                    continue;
+                }
                 detail::CellModel eval_model = *cand;
                 eval_model.input = nullptr;
                 auto* out_port = cand->cell->findLibertyPort(port_name);
@@ -565,8 +570,9 @@ std::vector<VgSolution> collectVgSolutions(odb::dbBlock* block,
                 }
                 const double c_p = vgDriverInputCap(driver_inst, cand->cell);
                 const double area_p_um2 = cand->area / dbu_sq;
-                const double penalty = dap_table.penaltyDelta(
-                    c_p, c_p0, area_p_um2, area_p0_um2, kVgDapAreaWeightPsPerUm2);
+                const double penalty = std::max(
+                    0.0, dap_table.penaltyDelta(c_p, c_p0, area_p_um2, area_p0_um2,
+                                                kVgDapAreaWeightPsPerUm2));
                 VgDriverOption opt;
                 opt.master = cand->master;
                 opt.model = eval_model;

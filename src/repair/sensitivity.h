@@ -17,18 +17,21 @@ struct SensitivitySetupOptions {
     unsigned fwd_slew_max_passes = 4;
     unsigned fwd_slew_batch_size = 64;
     // Phase B Tier 1: Dedicated zero-area same-footprint faster-VT wave FIRST
-    // (zero area growth, zero DreamPlace displacement).
+    // (zero area growth, zero DreamPlace displacement), with its OWN trial
+    // budget so Tier 1 can never starve Tier-2 Drive upsizing.
     bool run_zero_area_vt = true;
     unsigned vt_max_passes = 8;
     unsigned vt_batch_size = 64;
+    unsigned vt_max_trials = 24;
+    unsigned vt_max_rejections_per_pass = 6;
     // Phase B Tier 2: Targeted sensitivity-guided Drive / joint (Drive+VT)
     // upsizing + slack-rich side-load downsize.
     unsigned max_passes = 16;
     unsigned max_candidates = 256;
     unsigned batch_size = 32;
     double batch_backoff = 0.5;
-    // Bounded trial budget by default to prevent runaway backoff loops.
-    std::optional<unsigned> max_trials = 160;
+    // Dedicated Tier-2 Drive trial budget (Tier-1 VT has its own vt_max_trials).
+    std::optional<unsigned> max_trials = 140;
     // Maximum single-candidate probe rejections within a single pass
     // (batch-halving steps are tracked separately so halving never starves probes).
     unsigned max_rejections_per_pass = 16;

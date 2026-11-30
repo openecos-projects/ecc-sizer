@@ -1561,6 +1561,8 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
     DesignAnalysis analysis(block, sta, options.common, runtime.constraints);
     detail::CellCandidates cells(analysis, sta, options.common);
     bool needs_refresh = false;
+    unsigned tier1_accepted = 0, tier1_attempted = 0;
+    unsigned tier2_accepted = 0, tier2_attempted = 0;
 
     const auto update = [&](bool restoring) {
         PhaseTimer timer{result.refresh_ms};
@@ -1592,24 +1594,37 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
 
         // Phase B: Two-tier sensitivity-guided timing sizing in waves with exact
         // OpenSTA incremental timing and bisection backoff (NO per-trial legalize).
-        // Tier 1: Zero-area same-footprint faster-VT wave FIRST (zero area/displacement).
+        // Tier 1: Zero-area same-footprint faster-VT wave FIRST (dedicated budget).
         // Tier 2: Targeted Drive / joint (Drive+VT) upsizing + side-load downsize.
-        const auto trials_available = [&]() {
-            return !options.max_trials || result.attempted_batches < *options.max_trials;
-        };
-
         unsigned used_drive_upsizes = 0;
+
         const auto runTier = [&](unsigned tier_max_passes, unsigned tier_batch_size,
-                                 bool vt_only) -> bool {
-            constexpr unsigned kMaxHalvingsPerPass = 12;
+                                 std::optional<unsigned> tier_max_trials,
+                                 unsigned tier_max_single_rejections,
+                                 unsigned tier_max_halvings, bool vt_only,
+                                 unsigned& tier_accepted,
+                                 unsigned& tier_attempted) -> bool {
+            const auto tier_trials_available = [&]() {
+                return !tier_max_trials || tier_attempted < *tier_max_trials;
+            };
+            // Persist single-candidate failures across passes of this tier so
+            // poisonous instances never re-trigger wave rejections pass after pass.
+            std::unordered_set<odb::dbInst*> failed_single_insts;
+
             for (unsigned pass = 0; pass < tier_max_passes &&
-                                    result.after.setup_wns < 0.0f && trials_available();
+                                    result.after.setup_wns < 0.0f &&
+                                    tier_trials_available();
                  ++pass) {
                 std::vector<SensitivityCandidate> plans;
                 {
                     PhaseTimer timer{result.candidate_ms};
                     plans = buildSensitivityCandidates(analysis, cells, sta, states,
                                                        result.after, options, vt_only);
+                }
+                if (!failed_single_insts.empty()) {
+                    std::erase_if(plans, [&](const SensitivityCandidate& c) {
+                        return failed_single_insts.contains(c.inst);
+                    });
                 }
                 if (plans.empty()) {
                     break;
@@ -1628,9 +1643,9 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 unsigned single_rejections = 0;
                 bool accepted = false;
 
-                while (trials_available() &&
-                       (options.max_rejections_per_pass == 0 ||
-                        single_rejections < options.max_rejections_per_pass)) {
+                while (tier_trials_available() &&
+                       (tier_max_single_rejections == 0 ||
+                        single_rejections < tier_max_single_rejections)) {
                     if (worklist.empty()) {
                         if (next_chunk < plans.size() &&
                             chunks_tried < kMaxChunksPerPass) {
@@ -1662,7 +1677,8 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         const auto& plan = plans[i];
                         const bool is_drive_upsize =
                             !vt_only && plan.added_area > 0.0;
-                        if (touched.contains(plan.inst) ||
+                        if (failed_single_insts.contains(plan.inst) ||
+                            touched.contains(plan.inst) ||
                             result.after.area + planned_area + plan.added_area >
                                 area_limit) {
                             continue;
@@ -1706,6 +1722,7 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         }
 
                         ++result.attempted_batches;
+                        ++tier_attempted;
                         update(false);
 
                         // Fast OpenSTA timing precheck before full net scan.
@@ -1738,6 +1755,7 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         if (batch_ok) {
                             transaction.commit();
                             ++result.accepted_batches;
+                            ++tier_accepted;
                             result.resized_cells += resized;
                             result.downsized_loads += downsized;
                             result.vt_swaps += vt_swaps;
@@ -1754,7 +1772,7 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         ++result.rejected_batches;
 
                         if (hi - lo > 1) {
-                            if (halving_rejections < kMaxHalvingsPerPass) {
+                            if (halving_rejections < tier_max_halvings) {
                                 ++halving_rejections;
                                 const size_t mid = lo + (hi - lo) / 2;
                                 // Push [lo, mid) first, then [mid, hi) so the
@@ -1765,6 +1783,9 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             }
                         } else {
                             ++single_rejections;
+                            if (selected.size() == 1) {
+                                failed_single_insts.insert(plans[selected[0]].inst);
+                            }
                         }
                     } catch (const std::exception& error) {
                         result.message = error.what();
@@ -1789,19 +1810,26 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             return true;
         };
 
-        if (options.max_passes > 0 && options.run_zero_area_vt &&
-            options.vt_max_passes > 0 &&
+        const bool allow_any_trials = !options.max_trials || *options.max_trials > 0;
+        if (allow_any_trials && options.max_passes > 0 && options.run_zero_area_vt &&
+            options.vt_max_passes > 0 && options.vt_max_trials > 0 &&
             (analysis.hasAutoVt() || !options.common.vt_suffixes.empty())) {
-            if (!runTier(options.vt_max_passes, options.vt_batch_size,
-                         /*vt_only=*/true)) {
+            const unsigned vt_budget =
+                options.max_trials ? std::min(options.vt_max_trials, *options.max_trials)
+                                   : options.vt_max_trials;
+            if (!runTier(options.vt_max_passes, options.vt_batch_size, vt_budget,
+                         options.vt_max_rejections_per_pass, /*tier_max_halvings=*/6,
+                         /*vt_only=*/true, tier1_accepted, tier1_attempted)) {
                 result.elapsed_ms = std::chrono::duration<double, std::milli>(
                                         std::chrono::steady_clock::now() - wall_start)
                                         .count();
                 return result;
             }
         }
-        if (options.max_passes > 0) {
-            if (!runTier(options.max_passes, options.batch_size, /*vt_only=*/false)) {
+        if (allow_any_trials && options.max_passes > 0) {
+            if (!runTier(options.max_passes, options.batch_size, options.max_trials,
+                         options.max_rejections_per_pass, /*tier_max_halvings=*/10,
+                         /*vt_only=*/false, tier2_accepted, tier2_attempted)) {
                 result.elapsed_ms = std::chrono::duration<double, std::milli>(
                                         std::chrono::steady_clock::now() - wall_start)
                                         .count();
@@ -1844,13 +1872,15 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             .count();
     spdlog::debug(
         "SensitivitySetup: fwd_slew={} resized={} downsized={} vt={} "
-        "batches={}/{} WNS={:.4f}->{:.4f}ns TNS={:.4f}->{:.4f}ns "
+        "batches={}/{} (t1_vt={}/{} t2_drv={}/{}) WNS={:.4f}->{:.4f}ns "
+        "TNS={:.4f}->{:.4f}ns "
         "(total={:.1f}ms fwd={:.1f}ms cand={:.1f}ms ref={:.1f}ms meas={:.1f}ms "
         "prep={:.1f}ms)",
         result.fwd_slew_resized, result.resized_cells,
         result.fwd_slew_downsized_loads + result.downsized_loads,
         result.fwd_slew_vt_swaps + result.vt_swaps, result.accepted_batches,
-        result.attempted_batches, double(result.before.setup_wns) * 1e9,
+        result.attempted_batches, tier1_accepted, tier1_attempted, tier2_accepted,
+        tier2_attempted, double(result.before.setup_wns) * 1e9,
         double(result.after.setup_wns) * 1e9, double(result.before.setup_tns) * 1e9,
         double(result.after.setup_tns) * 1e9, result.elapsed_ms, result.fwd_slew_ms,
         result.candidate_ms, result.refresh_ms, result.measure_ms,

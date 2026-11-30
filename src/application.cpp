@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
@@ -189,9 +191,22 @@ static void validateFlow(const Options& options) {
     }
 }
 
+static unsigned defaultStaThreads() {
+    if (const char* env = std::getenv("OMP_NUM_THREADS")) {
+        const std::string_view sv(env);
+        unsigned parsed = 0;
+        const auto [end, ec] =
+            std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+        if (ec == std::errc{} && end == sv.data() + sv.size() && parsed > 0 &&
+            parsed <= unsigned(std::numeric_limits<int>::max())) {
+            return parsed;
+        }
+    }
+    return std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
+}
+
 static Options parseOptions(int argc, char** argv) {
-    const unsigned default_threads =
-        std::max(1u, std::thread::hardware_concurrency());
+    const unsigned default_threads = defaultStaThreads();
     if (isLegacyEccInvocation(argc, argv)) {
         const auto legacy = parseLegacyEccArgs(argc, argv, default_threads);
         Options result;

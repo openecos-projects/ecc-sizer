@@ -748,4 +748,72 @@ endmodule
     db_network_->checkAxioms();
 }
 
+// Verify Tier-1 VT trial cap (vt_max_trials) is independent of Tier-2 Drive's
+// max_trials budget, so Tier-1 rejections can never starve Tier-2 Drive sizing.
+TEST_F(SensitivitySizerTest, SensitivitySetupTier1VtDoesNotStarveTier2Drive) {
+    for (const auto* suffix : {"H", "L"}) {
+        readLiberty(std::string(ECC_SIZER_TEST_DATA_DIR) + "/repair_vt_" +
+                    suffix + ".lib");
+    }
+    ASSERT_TRUE(updateLib(lib_, std::string(ECC_SIZER_TEST_DATA_DIR) +
+                                    "/repair_vt.lef"));
+    const std::string verilog = R"(
+module top(
+    input clk,
+    input in_vt,
+    input in_drv,
+    output out_vt,
+    output out_drv0,
+    output out_drv1
+);
+  wire n_drv;
+  VTBUF_H vt_gate (.A(in_vt), .Z(out_vt));
+  BUF_X1 drv_gate (.A(in_drv), .Z(n_drv));
+  BUF_X8 ld0 (.A(n_drv), .Z(out_drv0));
+  BUF_X8 ld1 (.A(n_drv), .Z(out_drv1));
+endmodule
+)";
+    readInlineVerilog("tier1_no_starve", verilog);
+    block_->findInst("ld0")->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+    block_->findInst("ld1")->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+    const float d_vt = dialPortSlack("out_vt", -0.05e-9f);
+    dialPortSlack("out_drv0", -0.05e-9f);
+    dialPortSlack("out_drv1", -0.05e-9f);
+    refreshTiming();
+
+    auto* vt_gate = block_->findInst("vt_gate");
+    auto* drv_gate = block_->findInst("drv_gate");
+    auto* orig_vt = vt_gate->getMaster();
+    auto* orig_drv = drv_gate->getMaster();
+
+    // Poison vt_gate so Tier-1 VT exhausts its own vt_max_trials=1 budget,
+    // while Tier-2 Drive still gets its full max_trials budget and upsizes drv_gate.
+    const auto poison_vt_refresh = [&]() {
+        const bool vt_swapped = vt_gate->getMaster() != orig_vt;
+        setPortMaxOutputDelay("out_vt", vt_swapped ? d_vt + 0.20e-9f : d_vt);
+        refreshTiming();
+    };
+
+    ecc::SensitivitySetupOptions options;
+    options.run_fwd_fix_slew = false;
+    options.run_zero_area_vt = true;
+    options.vt_max_trials = 1;
+    options.max_trials = 16;
+    options.common.vt_suffixes = {"_H", "_L"};
+    options.common.actions.load_downsize = false;
+    options.common.tolerances.check_hold = false;
+    options.common.tolerances.check_drv = false;
+    options.final_legalize = false;
+
+    const auto res = ecc::SensitivitySetupRepairer::run(
+        block_, sta_.get(), poison_vt_refresh, options, runtime_);
+    ASSERT_TRUE(res.ok) << res.message;
+    EXPECT_GT(res.accepted_batches, 0u);
+    EXPECT_GT(res.after.setup_tns, res.before.setup_tns);
+    EXPECT_EQ(vt_gate->getMaster(), orig_vt);
+    EXPECT_NE(drv_gate->getMaster(), orig_drv);
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+    db_network_->checkAxioms();
+}
+
 } // namespace

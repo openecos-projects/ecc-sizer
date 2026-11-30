@@ -906,9 +906,11 @@ GrRouteInfo extractGrRouteInfo(const NetState& state,
     return info;
 }
 
-std::string criticalDriverInputPort(sta::dbSta* sta, odb::dbInst* inst) {
+std::pair<std::string, float> criticalDriverInputPort(sta::dbSta* sta,
+                                                      odb::dbInst* inst,
+                                                      bool non_clock_only = false) {
     if (!sta || !inst) {
-        return {};
+        return {{}, detail::kInf};
     }
     auto* network = sta->getDbNetwork();
     std::string best_non_clk;
@@ -936,7 +938,10 @@ std::string criticalDriverInputPort(sta::dbSta* sta, odb::dbInst* inst) {
             best_any_slack = s;
         }
     }
-    return !best_non_clk.empty() ? best_non_clk : best_any;
+    if (!best_non_clk.empty() || non_clock_only) {
+        return {best_non_clk, best_non_clk_slack};
+    }
+    return {best_any, best_any_slack};
 }
 
 double driverInputCap(odb::dbInst* inst, sta::LibertyCell* cell,
@@ -1312,13 +1317,23 @@ CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
             driver_candidates.push_back(std::move(orig));
         }
         if (cell_candidates) {
-            const std::string crit_port = criticalDriverInputPort(sta, driver_inst);
+            const bool is_seq = model.cell && model.cell->hasSequentials();
+            const auto [crit_port, crit_in_slack] =
+                criticalDriverInputPort(sta, driver_inst, is_seq);
             const double c_p0 = driverInputCap(driver_inst, model.cell, crit_port);
             const double area_p0_um2 = model.area / dbu_sq;
+            const int orig_vt_rank = analysis.vtRank(model.cell);
             const char* driver_port_name = state.driver->getMTerm()->getConstName();
+            // Never downsize or VT-downgrade critical-path drivers during setup
+            // sprint: downsizing produces negative D(C_p)-D(C_p0) that looks like
+            // a phantom gain even when it degrades the critical stage.
             const auto resized = cell_candidates->jointResize(
-                state, /*allow_downsize=*/true, /*check_load=*/false);
+                state, /*allow_downsize=*/false, /*check_load=*/false);
             for (const auto* cand : resized) {
+                if (analysis.hasAutoVt() &&
+                    analysis.vtRank(cand->cell) < orig_vt_rank) {
+                    continue;
+                }
                 detail::CellModel eval_model = *cand;
                 eval_model.input = nullptr;
                 if (auto* out_port = cand->cell->findLibertyPort(driver_port_name)) {
@@ -1330,10 +1345,20 @@ CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
                 const double c_p =
                     driverInputCap(driver_inst, eval_model.cell, crit_port);
                 const double area_p_um2 = eval_model.area / dbu_sq;
-                const double penalty =
-                    dap ? dap->penaltyDelta(c_p, c_p0, area_p_um2, area_p0_um2,
-                                            options.dap_area_weight)
-                        : 0.0;
+                // For a Flip-Flop, D belongs to the previous clock cycle (and CLK
+                // is driven by CTS); if D has ample positive slack (>50ps), only
+                // apply the area penalty rather than charging upstream D(C_p).
+                double penalty = 0.0;
+                if (dap) {
+                    if (is_seq && (crit_port.empty() || crit_in_slack > 50e-12f)) {
+                        penalty = (options.dap_area_weight * 1e-12) *
+                                  std::max(0.0, area_p_um2 - area_p0_um2);
+                    } else {
+                        penalty = dap->penaltyDelta(c_p, c_p0, area_p_um2, area_p0_um2,
+                                                    options.dap_area_weight);
+                    }
+                }
+                penalty = std::max(0.0, penalty);
                 DriverCandidate dc;
                 dc.master = eval_model.master;
                 dc.model = eval_model;
