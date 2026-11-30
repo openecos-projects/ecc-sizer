@@ -2,8 +2,11 @@
 #include "odb/db.h"
 #include "odb/dbBlockCallBackObj.h"
 #include <cstdlib>
+#include <filesystem>
 #include <new>
+#include <string>
 #include <string_view>
+#include <unistd.h>
 
 namespace {
 enum class AllocationFailure { none, standard, unknown };
@@ -50,6 +53,13 @@ int main(int argc, char** argv)
     empty.capture(nullptr);
   } else {
     ecc::replay::initialize();
+  }
+  if (mode == "expect-write-failure") {
+    const auto* directory = std::getenv("ECC_REPLAY_CAPTURE_DIR");
+    if (!directory || !std::filesystem::create_directory(
+                          std::filesystem::path(directory)
+                          / ("sizer-" + std::to_string(getpid()) + "-0-1.json")))
+      return 1;
   }
   auto* db = odb::dbDatabase::create();
   auto* tech = odb::dbTech::create(db, "tech");
@@ -111,6 +121,11 @@ int main(int argc, char** argv)
     session.capture("rolled_back");
 
     odb::dbInst::create(block, master, "inserted");
+    if (mode == "utf8") {
+      odb::dbInst::create(block, master,
+                         "cell\t_\"_\\_\xc2\xa2_\xe4\xb8\xad_\xf0\x9f\x98\x80"
+                         "_\xff_\xed\xa0\x80_\xf4\x90\x80\x80_\xe2\x82");
+    }
     resized->swapMaster(larger);
     rewired->findITerm("A")->connect(other_net);
     moved->setLocation(300, 400);

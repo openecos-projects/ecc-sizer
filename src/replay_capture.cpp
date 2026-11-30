@@ -4,33 +4,68 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <unordered_map>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unistd.h>
 #include <vector>
 
 namespace ecc::replay {
 namespace {
 std::atomic<bool> disabled{false};
 
-void quote(std::ostream& stream, const std::string& text) {
+// Consume the valid prefix of a UTF-8 sequence. Leave the first byte that
+// does not fit for the next iteration so valid neighboring text is preserved.
+std::size_t quoteUtf8(std::ostream& stream, std::string_view text) {
+    const auto first = static_cast<unsigned char>(text[0]);
+    if(first < 0xc2 || first > 0xf4) {
+        stream << "\\uFFFD";
+        return 1;
+    }
+
+    const std::size_t width = first < 0xe0 ? 2 : (first < 0xf0 ? 3 : 4);
+    // Restrict the second byte to exclude overlong encodings, surrogates,
+    // and values above U+10FFFF.
+    const unsigned char lower = first == 0xe0 ? 0xa0 : (first == 0xf0 ? 0x90 : 0x80);
+    const unsigned char upper = first == 0xed ? 0x9f : (first == 0xf4 ? 0x8f : 0xbf);
+    std::size_t length = 1;
+    while(length < width && length < text.size()) {
+        const auto byte = static_cast<unsigned char>(text[length]);
+        if(byte < (length == 1 ? lower : 0x80) || byte > (length == 1 ? upper : 0xbf))
+            break;
+        ++length;
+    }
+    if(length == width)
+        stream.write(text.data(), length);
+    else
+        stream << "\\uFFFD";
+    return length;
+}
+
+void quote(std::ostream& stream, std::string_view text) {
+    constexpr char hex[] = "0123456789abcdef";
     stream << '"';
-    for(unsigned char c : text) {
+    for(std::size_t i = 0; i < text.size();) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        if(c >= 0x80) {
+            i += quoteUtf8(stream, text.substr(i));
+            continue;
+        }
         if(c == '"' || c == '\\')
             stream << '\\' << c;
         else if(c < 32)
-            stream << "\\u00" << std::hex << std::setw(2) << std::setfill('0')
-                   << unsigned(c) << std::dec;
+            stream << "\\u00" << hex[c >> 4] << hex[c & 0x0f];
         else
             stream << c;
+        ++i;
     }
     stream << '"';
 }
@@ -140,15 +175,16 @@ bool enabled() noexcept {
 }
 
 namespace {
-void failCapture(const char* message) noexcept {
+void failCapture(const char* message, const char* directory = nullptr) noexcept {
     if(disabled.exchange(true))
         return;
     std::filesystem::path temp;
     try {
-        const char* dir = std::getenv("ECC_REPLAY_CAPTURE_DIR");
-        if(dir && *dir) {
-            const auto target = std::filesystem::path(dir) / "error.json";
-            temp = target.string() + ".tmp";
+        if(!directory)
+            directory = std::getenv("ECC_REPLAY_CAPTURE_DIR");
+        if(directory && *directory) {
+            const auto target = std::filesystem::path(directory) / "error.json";
+            temp = target.string() + "." + std::to_string(getpid()) + ".tmp";
             std::ofstream stream(temp);
             stream.exceptions(std::ios::badbit | std::ios::failbit);
             stream << "{\"error\":\"sizer capture failed\"}";
@@ -206,10 +242,11 @@ void write(const char* phase, const char* domain, const char* scope,
            Content&& content) noexcept {
     if(!phase || !domain || !scope)
         return;
+    std::string dir;
     std::filesystem::path temp;
     std::unique_lock< std::mutex > lock;
     const auto reportFailure = [&](const char* message) noexcept {
-        failCapture(message);
+        failCapture(message, dir.empty() ? nullptr : dir.c_str());
         try {
             if(!temp.empty()) {
                 std::error_code ec;
@@ -222,7 +259,7 @@ void write(const char* phase, const char* domain, const char* scope,
         const auto* dir_env = std::getenv("ECC_REPLAY_CAPTURE_DIR");
         if(!dir_env || !*dir_env)
             return;
-        const std::string dir(dir_env);
+        dir = dir_env;
         auto& state = writerState();
         lock = std::unique_lock< std::mutex >(state.mutex);
         if(disabled.load())
@@ -238,7 +275,7 @@ void write(const char* phase, const char* domain, const char* scope,
         const auto elapsed = delta > max_elapsed - offset ? max_elapsed : offset + delta;
         const auto directory = std::filesystem::path(dir);
         const auto target =
-            directory / ("sizer-" + std::to_string(offset) + "-" +
+            directory / ("sizer-" + std::to_string(getpid()) + "-" + std::to_string(offset) + "-" +
                          std::to_string(sequence) + ".json");
         temp = target.string() + ".tmp";
         std::ofstream stream(temp);
