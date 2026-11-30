@@ -715,10 +715,30 @@ std::vector<std::string> rejectionReasons(const DesignMetrics& before,
     if (!(after.area <= area_limit)) {
         reasons.emplace_back("area");
     }
-    if (!(after.setup_wns + tolerance.wns_absolute >= before.setup_wns)) {
+    // In Post-CTS setup sprint mode (hold and DRV gating both disabled, e.g.
+    // under incremental GR-RC), allow tiny 2ps WNS jitter when TNS improves
+    // meaningfully (>10ps), or tiny 0.01% TNS jitter when WNS improves (>2ps).
+    const bool relaxed_gr_sprint = !tolerance.check_hold && !tolerance.check_drv;
+    const double wns_non_regress_tol =
+        (relaxed_gr_sprint &&
+         double(after.setup_tns) >
+             double(before.setup_tns) + std::max(double(tns_tolerance), 10e-12))
+            ? std::max(double(tolerance.wns_absolute), 2e-12)
+            : double(tolerance.wns_absolute);
+    const double tns_non_regress_tol =
+        (relaxed_gr_sprint &&
+         double(after.setup_wns) >
+             double(before.setup_wns) +
+                 std::max(double(tolerance.wns_absolute), 2e-12))
+            ? std::max(double(tns_tolerance),
+                       std::max(10e-12, std::abs(double(before.setup_tns)) * 1e-4))
+            : double(tns_tolerance);
+    if (!(double(after.setup_wns) + wns_non_regress_tol >=
+          double(before.setup_wns))) {
         reasons.emplace_back("setup_wns");
     }
-    if (!(after.setup_tns + tns_tolerance >= before.setup_tns)) {
+    if (!(double(after.setup_tns) + tns_non_regress_tol >=
+          double(before.setup_tns))) {
         reasons.emplace_back("setup_tns");
     }
     if (tolerance.check_hold) {

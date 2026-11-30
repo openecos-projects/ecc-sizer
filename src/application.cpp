@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <tuple>
 
 #include "db_sta/dbNetwork.hh"
 #include "db_sta/dbSta.hh"
@@ -621,11 +622,14 @@ class ApplicationFlow {
                 trial.required_wns_gain * 1e9, trial.required_tns_gain * 1e9,
                 trial.prepare_ms, trial.refresh_ms, trial.measure_ms);
             for (const auto& candidate : trial.candidates) {
-                spdlog::debug("Path candidate: trial={} net={} master={} loads={} "
-                              "planned_buffers={} position=({}, {}) generation={}",
-                              index, candidate.net, candidate.master, candidate.loads,
-                              candidate.planned_buffers, candidate.x, candidate.y,
-                              candidate.generation);
+                spdlog::debug("Path candidate: trial={} net={} master={} driver={} "
+                              "loads={} planned_buffers={} position=({}, {}) "
+                              "generation={}",
+                              index, candidate.net, candidate.master,
+                              candidate.driver_master.empty() ? "-"
+                                                              : candidate.driver_master,
+                              candidate.loads, candidate.planned_buffers, candidate.x,
+                              candidate.y, candidate.generation);
             }
         };
         buffer_runtime.event_observer = logBufferEvent;
@@ -711,6 +715,32 @@ class ApplicationFlow {
         placeAndRefresh();
         spdlog::info("Fanout repair inserted {} buffers",
                      result.inserted_buffers.size());
+    }
+
+    bool legalizeAndDetectMove() {
+        std::vector<std::tuple<unsigned, int, int, odb::dbOrientType>> before;
+        before.reserve(block->getInsts().size());
+        for (auto* inst : block->getInsts()) {
+            int x = 0;
+            int y = 0;
+            inst->getLocation(x, y);
+            before.emplace_back(inst->getId(), x, y, inst->getOrient());
+        }
+        runtime.prepare();
+        if (before.size() != block->getInsts().size()) {
+            return true;
+        }
+        size_t idx = 0;
+        for (auto* inst : block->getInsts()) {
+            int x = 0;
+            int y = 0;
+            inst->getLocation(x, y);
+            const auto& [id, bx, by, bo] = before[idx++];
+            if (id != inst->getId() || x != bx || y != by || inst->getOrient() != bo) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void execute(Stage stage) {
@@ -805,9 +835,22 @@ class ApplicationFlow {
             session.reconnectSupplies();
             break;
         }
-        case Stage::Legalize:
-            placeAndFullRefresh();
+        case Stage::Legalize: {
+            const bool was_gr_clean = session.isGrClean();
+            const bool moved = legalizeAndDetectMove();
+            if (!moved && was_gr_clean && options.inputs.global_routing &&
+                !session.hasExtractedParasitics()) {
+                session.resumeIncrementalGr();
+                spdlog::info("Legalize: placement unchanged and GR already clean; "
+                             "skipping redundant global_route");
+            } else if (options.inputs.global_routing &&
+                       !session.hasExtractedParasitics()) {
+                session.refreshFullGlobalRouting();
+            } else {
+                refresh();
+            }
             break;
+        }
         }
     }
 

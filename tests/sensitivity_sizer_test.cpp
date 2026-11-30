@@ -627,4 +627,125 @@ TEST_F(SensitivitySizerTest, SensitivitySetupVtUpgradeAndBoundedBackoff) {
     }
 }
 
+// Verify Tier 1 pure zero-area VT wave runs independently of max_drive_upsizes
+// (zero area growth, zero displacement).
+TEST_F(SensitivitySizerTest, SensitivitySetupPureVtWaveFirstIgnoresDriveCap) {
+    readVtPowerDesign();
+    dialPortSlack("out0", -0.05e-9f);
+    setPortMaxOutputDelay("out1", 0.0f);
+    setPortMaxOutputDelay("out2", 0.0f);
+    refreshTiming();
+
+    auto* driver = block_->findInst("driver");
+    ASSERT_NE(driver, nullptr);
+    ASSERT_EQ(driver->getMaster()->getName(), "VTBUF_H");
+
+    ecc::SensitivitySetupOptions options;
+    options.run_fwd_fix_slew = false;
+    options.run_zero_area_vt = true;
+    options.max_drive_upsizes = 0; // Block area-growing drive upsizes completely.
+    options.common.vt_suffixes = {"_H", "_L"};
+    options.common.actions.load_downsize = false;
+    options.final_legalize = false;
+
+    const auto res = ecc::SensitivitySetupRepairer::run(
+        block_, sta_.get(), [&]() { refreshTiming(); }, options, runtime_);
+    ASSERT_TRUE(res.ok) << res.message;
+    EXPECT_GT(res.accepted_batches, 0u);
+    EXPECT_GT(res.vt_swaps, 0u);
+    EXPECT_GT(res.after.setup_wns, res.before.setup_wns);
+    EXPECT_DOUBLE_EQ(res.after.area, res.before.area);
+    EXPECT_EQ(driver->getMaster()->getName(), "VTBUF_L");
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+    db_network_->checkAxioms();
+}
+
+// Verify bisection backoff does NOT prematurely abort when top-ranked prefix
+// candidates reject: it splits, skips poisonous candidates, and commits the
+// remaining good candidates.
+TEST_F(SensitivitySizerTest,
+       SensitivitySetupNonAbortingBisectionSkipsPoisonousPrefix) {
+    const std::string verilog = R"(
+module top(
+    input clk,
+    input in0, input in1, input in2, input in3, input in4, input in5,
+    output out0, output out1, output out2, output out3, output out4, output out5
+);
+  wire n0, n1, n2, n3, n4, n5;
+  wire u0, u1, u2, u3, u4, u5;
+  BUF_X1 b0 (.A(in0), .Z(n0));
+  BUF_X1 b1 (.A(in1), .Z(n1));
+  BUF_X1 b2 (.A(in2), .Z(n2));
+  BUF_X1 b3 (.A(in3), .Z(n3));
+  BUF_X1 b4 (.A(in4), .Z(n4));
+  BUF_X1 b5 (.A(in5), .Z(n5));
+  BUF_X8 l0a (.A(n0), .Z(out0));
+  BUF_X8 l0b (.A(n0), .Z(u0));
+  BUF_X8 l1a (.A(n1), .Z(out1));
+  BUF_X8 l1b (.A(n1), .Z(u1));
+  BUF_X8 l2a (.A(n2), .Z(out2));
+  BUF_X8 l2b (.A(n2), .Z(u2));
+  BUF_X8 l3a (.A(n3), .Z(out3));
+  BUF_X8 l3b (.A(n3), .Z(u3));
+  BUF_X8 l4a (.A(n4), .Z(out4));
+  BUF_X8 l4b (.A(n4), .Z(u4));
+  BUF_X8 l5a (.A(n5), .Z(out5));
+  BUF_X8 l5b (.A(n5), .Z(u5));
+endmodule
+)";
+    readInlineVerilog("bisection_backoff", verilog);
+
+    for (const char* name :
+         {"l0a", "l0b", "l1a", "l1b", "l2a", "l2b", "l3a", "l3b", "l4a", "l4b",
+          "l5a", "l5b"}) {
+        block_->findInst(name)->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+    }
+    // Make b0/b1 slightly more critical so they sort to the top of plans[0..1].
+    const float d0 = dialPortSlack("out0", -0.060e-9f);
+    dialPortSlack("out1", -0.058e-9f);
+    dialPortSlack("out2", -0.050e-9f);
+    dialPortSlack("out3", -0.050e-9f);
+    dialPortSlack("out4", -0.050e-9f);
+    dialPortSlack("out5", -0.050e-9f);
+    refreshTiming();
+
+    auto* b0 = block_->findInst("b0");
+    auto* b1 = block_->findInst("b1");
+    auto* orig_buf = lib_->findMaster("BUF_X1");
+
+    // Any batch touching b0 or b1 injects a WNS regression, poisoning plans[0..1].
+    const auto poison_prefix_refresh = [&]() {
+        const bool poisoned =
+            b0->getMaster() != orig_buf || b1->getMaster() != orig_buf;
+        setPortMaxOutputDelay("out0", poisoned ? d0 + 0.15e-9f : d0);
+        refreshTiming();
+    };
+
+    ecc::SensitivitySetupOptions options;
+    options.run_fwd_fix_slew = false;
+    options.run_zero_area_vt = false;
+    options.batch_size = 6;
+    options.max_passes = 6;
+    options.max_rejections_per_pass = 4;
+    options.common.actions.load_downsize = false;
+    options.common.tolerances.check_hold = false;
+    options.common.tolerances.check_drv = false;
+    options.final_legalize = false;
+
+    const auto res = ecc::SensitivitySetupRepairer::run(
+        block_, sta_.get(), poison_prefix_refresh, options, runtime_);
+    ASSERT_TRUE(res.ok) << res.message;
+    // Must NOT abort 0/N: bisection isolates and commits b2..b5!
+    EXPECT_GT(res.accepted_batches, 0u);
+    EXPECT_GE(res.resized_cells, 4u);
+    EXPECT_GT(res.after.setup_tns, res.before.setup_tns);
+    EXPECT_EQ(b0->getMaster(), orig_buf);
+    EXPECT_EQ(b1->getMaster(), orig_buf);
+    for (const char* good : {"b2", "b3", "b4", "b5"}) {
+        EXPECT_NE(block_->findInst(good)->getMaster(), orig_buf) << good;
+    }
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+    db_network_->checkAxioms();
+}
+
 } // namespace

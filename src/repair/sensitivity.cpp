@@ -1089,7 +1089,8 @@ std::vector<SensitivityCandidate>
 buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cells,
                            sta::dbSta* sta, const std::vector<NetState>& states,
                            const DesignMetrics& current_metrics,
-                           const SensitivitySetupOptions& options) {
+                           const SensitivitySetupOptions& options,
+                           bool vt_only = false) {
     std::vector<SensitivityCandidate> result;
     auto* network = sta->getDbNetwork();
 
@@ -1122,6 +1123,8 @@ buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cel
     };
 
     PredictionEpochGuard epoch(analysis);
+    const float drive_slack_cutoff =
+        current_metrics.setup_wns * options.drive_upsize_slack_fraction;
 
     for (const auto& state : states) {
         const auto w_it = weights.find(state.net);
@@ -1137,6 +1140,7 @@ buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cel
         }
 
         auto* driver_inst = state.driver->getInst();
+        auto* orig_master = driver_inst->getMaster();
         const CellModel original = analysis.driverModel(state);
         const bool sequential = original.cell && original.cell->hasSequentials();
         const bool allow_clock_input =
@@ -1165,26 +1169,43 @@ buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cel
                 if (analysis.hasAutoVt() && cand_vt_rank < orig_vt_rank) {
                     continue; // Never downgrade VT on a negative-slack driver.
                 }
-                if (options.max_drive_step > 0) {
-                    const unsigned step = driveStepDistance(
-                        analysis, driver_inst->getMaster(), cand->master, replacements);
-                    if (step > options.max_drive_step) {
+                const double added_area = cand->area - original.area;
+                const bool same_footprint =
+                    cand->master->getWidth() == orig_master->getWidth() &&
+                    cand->master->getHeight() == orig_master->getHeight() &&
+                    added_area <= 0.0;
+                const bool vt_changed =
+                    isVtChange(analysis, orig_master, cand->master);
+                const bool zero_area_vt =
+                    same_footprint &&
+                    (analysis.hasAutoVt() ? (cand_vt_rank > orig_vt_rank) : vt_changed);
+
+                if (vt_only) {
+                    if (!zero_area_vt) {
                         continue;
                     }
+                } else {
+                    if (added_area > 0.0 && out_slack > drive_slack_cutoff) {
+                        // Avoid widening lightly-violating cells that bloat
+                        // DreamPlace displacement and GR congestion.
+                        continue;
+                    }
+                    if (options.max_drive_step > 0) {
+                        const unsigned step = driveStepDistance(
+                            analysis, orig_master, cand->master, replacements);
+                        if (step > options.max_drive_step) {
+                            continue;
+                        }
+                    }
                 }
+
                 const float net_gain = evaluateTwoStageDelayGain(
                     analysis, sta, state, original, *cand, net_to_state);
                 if (!std::isfinite(net_gain) || net_gain <= options.min_improvement) {
                     continue;
                 }
-                const double added_area = cand->area - original.area;
-                const bool vt_changed =
-                    isVtChange(analysis, driver_inst->getMaster(), cand->master);
-                // Same-footprint faster-VT swaps (added_area <= 0) cause zero
-                // placement displacement and get top sensitivity priority.
-                const bool zero_area_vt =
-                    added_area <= 0.0 &&
-                    (analysis.hasAutoVt() ? (cand_vt_rank > orig_vt_rank) : vt_changed);
+                // Same-footprint faster-VT swaps cause zero placement
+                // displacement and get top sensitivity priority.
                 const double area_cost =
                     zero_area_vt ? 0.15 : (1.0 + std::max(0.0, added_area) / unit_area);
                 const double score = (weight * double(net_gain)) / area_cost;
@@ -1193,8 +1214,8 @@ buildSensitivityCandidates(DesignAnalysis& analysis, detail::CellCandidates& cel
             }
         }
 
-        // 2. Slack-rich side-load downsize on critical nets.
-        if (options.common.actions.load_downsize) {
+        // 2. Slack-rich side-load downsize on critical nets (Tier 2 only).
+        if (!vt_only && options.common.actions.load_downsize) {
             std::unordered_set<odb::dbObject*> critical_loads;
             for (const auto& load : state.loads) {
                 const float l_slack = float(sta->slack(
@@ -1486,10 +1507,17 @@ void SensitivitySetupOptions::validate() const {
     if (run_fwd_fix_slew && fwd_slew_max_passes > 0 && fwd_slew_batch_size == 0) {
         throw std::invalid_argument("fwd_slew_batch_size must be positive");
     }
+    if (run_zero_area_vt && vt_max_passes > 0 && vt_batch_size == 0) {
+        throw std::invalid_argument("vt_batch_size must be positive");
+    }
     if (max_passes > 0 && batch_size == 0) {
         throw std::invalid_argument("batch_size must be positive");
     }
     checkBackoff("batch_backoff", batch_backoff);
+    if (!std::isfinite(drive_upsize_slack_fraction) ||
+        drive_upsize_slack_fraction < 0.0f || drive_upsize_slack_fraction > 1.0f) {
+        throw std::invalid_argument("drive_upsize_slack_fraction must be in [0, 1]");
+    }
     if (max_area_growth) {
         checkFiniteNonNegative("max_area_growth", *max_area_growth);
     }
@@ -1562,165 +1590,222 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                update, inspect, needs_refresh, result);
         }
 
-        // Phase B: Sensitivity-guided timing sizing in waves with exact OpenSTA
-        // incremental timing and batch backoff (NO per-trial legalization).
+        // Phase B: Two-tier sensitivity-guided timing sizing in waves with exact
+        // OpenSTA incremental timing and bisection backoff (NO per-trial legalize).
+        // Tier 1: Zero-area same-footprint faster-VT wave FIRST (zero area/displacement).
+        // Tier 2: Targeted Drive / joint (Drive+VT) upsizing + side-load downsize.
         const auto trials_available = [&]() {
             return !options.max_trials || result.attempted_batches < *options.max_trials;
         };
 
-        for (unsigned pass = 0; pass < options.max_passes &&
-                                result.after.setup_wns < 0.0f && trials_available();
-             ++pass) {
-            std::vector<SensitivityCandidate> plans;
-            {
-                PhaseTimer timer{result.candidate_ms};
-                plans = buildSensitivityCandidates(analysis, cells, sta, states,
-                                                   result.after, options);
-            }
-            if (plans.empty()) {
-                break;
-            }
-
-            std::set<std::vector<size_t>> rejected_edits;
-            size_t cursor = 0;
-            size_t width = std::min(size_t(options.batch_size), plans.size());
-            unsigned pass_rejections = 0;
-            bool accepted = false;
-
-            const auto backoff = [&]() {
-                if (width > 1) {
-                    width = std::min(
-                        width - 1,
-                        std::max<size_t>(1, size_t(std::floor(width * options.batch_backoff))));
-                } else {
-                    ++cursor;
-                    // Keep probing individual top candidates without resetting
-                    // width back to batch_size (prevents O(N*log(B)) thrashing).
-                    width = 1;
+        unsigned used_drive_upsizes = 0;
+        const auto runTier = [&](unsigned tier_max_passes, unsigned tier_batch_size,
+                                 bool vt_only) -> bool {
+            constexpr unsigned kMaxHalvingsPerPass = 12;
+            for (unsigned pass = 0; pass < tier_max_passes &&
+                                    result.after.setup_wns < 0.0f && trials_available();
+                 ++pass) {
+                std::vector<SensitivityCandidate> plans;
+                {
+                    PhaseTimer timer{result.candidate_ms};
+                    plans = buildSensitivityCandidates(analysis, cells, sta, states,
+                                                       result.after, options, vt_only);
                 }
-            };
+                if (plans.empty()) {
+                    break;
+                }
 
-            while (cursor < plans.size() && trials_available() &&
-                   (options.max_rejections_per_pass == 0 ||
-                    pass_rejections < options.max_rejections_per_pass)) {
-                std::vector<size_t> selected;
-                std::unordered_set<odb::dbInst*> touched;
-                double planned_area = 0.0;
-                for (size_t i = cursor; i < std::min(cursor + width, plans.size());
-                     ++i) {
-                    const auto& plan = plans[i];
-                    if (touched.contains(plan.inst) ||
-                        result.after.area + planned_area + plan.added_area >
-                            area_limit) {
+                std::set<std::vector<size_t>> rejected_edits;
+                std::vector<std::pair<size_t, size_t>> worklist;
+                const size_t initial_end =
+                    std::min(size_t(tier_batch_size), plans.size());
+                worklist.emplace_back(0, initial_end);
+                size_t next_chunk = initial_end;
+                unsigned chunks_tried = 1;
+                constexpr unsigned kMaxChunksPerPass = 4;
+                size_t next_single_probe = 0;
+                unsigned halving_rejections = 0;
+                unsigned single_rejections = 0;
+                bool accepted = false;
+
+                while (trials_available() &&
+                       (options.max_rejections_per_pass == 0 ||
+                        single_rejections < options.max_rejections_per_pass)) {
+                    if (worklist.empty()) {
+                        if (next_chunk < plans.size() &&
+                            chunks_tried < kMaxChunksPerPass) {
+                            const size_t chunk_end = std::min(
+                                next_chunk + size_t(tier_batch_size), plans.size());
+                            worklist.emplace_back(next_chunk, chunk_end);
+                            next_chunk = chunk_end;
+                            ++chunks_tried;
+                        } else if (next_single_probe < plans.size()) {
+                            worklist.emplace_back(next_single_probe,
+                                                  next_single_probe + 1);
+                            ++next_single_probe;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    const auto [lo, hi] = worklist.back();
+                    worklist.pop_back();
+                    if (lo >= hi || hi > plans.size()) {
                         continue;
                     }
-                    selected.push_back(i);
-                    touched.insert(plan.inst);
-                    planned_area += plan.added_area;
-                }
-                if (selected.empty()) {
-                    cursor += width;
-                    width = std::min(width, plans.size() - cursor);
-                    continue;
-                }
-                if (rejected_edits.contains(selected)) {
-                    backoff();
-                    continue;
-                }
 
-                EcoTransaction transaction(block);
-                unsigned resized = 0, downsized = 0, vt_swaps = 0;
-                double actual_added_area = 0.0;
-                try {
-                    for (const size_t i : selected) {
+                    std::vector<size_t> selected;
+                    std::unordered_set<odb::dbInst*> touched;
+                    double planned_area = 0.0;
+                    unsigned planned_drive_upsizes = 0;
+                    for (size_t i = lo; i < hi; ++i) {
                         const auto& plan = plans[i];
-                        auto* old_master = plan.inst->getMaster();
-                        if (!replaceCell({plan.inst, plan.master})) {
+                        const bool is_drive_upsize =
+                            !vt_only && plan.added_area > 0.0;
+                        if (touched.contains(plan.inst) ||
+                            result.after.area + planned_area + plan.added_area >
+                                area_limit) {
                             continue;
                         }
-                        actual_added_area +=
-                            detail::area(plan.master) - detail::area(old_master);
-                        ++resized;
-                        downsized += plan.is_load_downsize;
-                        vt_swaps += plan.is_vt;
+                        if (is_drive_upsize && options.max_drive_upsizes &&
+                            used_drive_upsizes + planned_drive_upsizes >=
+                                *options.max_drive_upsizes) {
+                            continue;
+                        }
+                        selected.push_back(i);
+                        touched.insert(plan.inst);
+                        planned_area += plan.added_area;
+                        planned_drive_upsizes += is_drive_upsize;
                     }
-                    if (resized == 0) {
-                        transaction.rollback();
-                        cursor += width;
-                        width = std::min(width, plans.size() - cursor);
+                    if (selected.empty() || rejected_edits.contains(selected)) {
                         continue;
                     }
 
-                    ++result.attempted_batches;
-                    update(false);
-
-                    // Fast OpenSTA timing precheck before full net scan.
-                    const auto quick = queryQuickTiming(sta);
-                    const double new_area = result.after.area + actual_added_area;
-                    bool batch_ok =
-                        new_area <= area_limit &&
-                        quickSetupImproved(result.after, quick, options.min_improvement,
-                                           options.wns_noise_tolerance,
-                                           options.common.tolerances);
-
-                    DesignMetrics after;
-                    std::vector<NetState> next_states;
-                    if (batch_ok) {
-                        next_states = inspect(after);
-                        batch_ok =
-                            after.area <= area_limit &&
-                            detail::drvNonRegressing(result.after, after,
-                                                     options.common.tolerances) &&
-                            setupWaveImproved(result.after.setup_wns,
-                                              result.after.setup_tns,
-                                              result.after.hold_wns,
-                                              result.after.hold_tns, after.setup_wns,
-                                              after.setup_tns, after.hold_wns,
-                                              after.hold_tns, options.min_improvement,
-                                              options.wns_noise_tolerance,
-                                              options.common.tolerances);
-                    }
-
-                    if (batch_ok) {
-                        transaction.commit();
-                        ++result.accepted_batches;
-                        result.resized_cells += resized;
-                        result.downsized_loads += downsized;
-                        result.vt_swaps += vt_swaps;
-                        result.after = after;
-                        states = std::move(next_states);
-                        accepted = true;
-                        break;
-                    }
-
-                    transaction.rollback();
-                    needs_refresh = true;
-                    rejected_edits.insert(selected);
-                    ++result.rejected_batches;
-                    ++pass_rejections;
-                    backoff();
-                } catch (const std::exception& error) {
-                    result.message = error.what();
-                    if (transaction.active()) {
-                        transaction.rollback();
-                        try {
-                            update(true);
-                            states = inspect(result.after);
-                        } catch (const std::exception& restore_error) {
-                            result.message +=
-                                std::string("; timing refresh after rollback failed: ") +
-                                restore_error.what();
+                    EcoTransaction transaction(block);
+                    unsigned resized = 0, downsized = 0, vt_swaps = 0,
+                             drive_upsizes = 0;
+                    double actual_added_area = 0.0;
+                    try {
+                        for (const size_t i : selected) {
+                            const auto& plan = plans[i];
+                            auto* old_master = plan.inst->getMaster();
+                            if (!replaceCell({plan.inst, plan.master})) {
+                                continue;
+                            }
+                            const double delta_a =
+                                detail::area(plan.master) - detail::area(old_master);
+                            actual_added_area += delta_a;
+                            ++resized;
+                            downsized += plan.is_load_downsize;
+                            vt_swaps += plan.is_vt;
+                            drive_upsizes += (delta_a > 0.0);
                         }
+                        if (resized == 0) {
+                            transaction.rollback();
+                            continue;
+                        }
+
+                        ++result.attempted_batches;
+                        update(false);
+
+                        // Fast OpenSTA timing precheck before full net scan.
+                        const auto quick = queryQuickTiming(sta);
+                        const double new_area = result.after.area + actual_added_area;
+                        bool batch_ok =
+                            new_area <= area_limit &&
+                            quickSetupImproved(result.after, quick,
+                                               options.min_improvement,
+                                               options.wns_noise_tolerance,
+                                               options.common.tolerances);
+
+                        DesignMetrics after;
+                        std::vector<NetState> next_states;
+                        if (batch_ok) {
+                            next_states = inspect(after);
+                            batch_ok =
+                                after.area <= area_limit &&
+                                detail::drvNonRegressing(result.after, after,
+                                                         options.common.tolerances) &&
+                                setupWaveImproved(
+                                    result.after.setup_wns, result.after.setup_tns,
+                                    result.after.hold_wns, result.after.hold_tns,
+                                    after.setup_wns, after.setup_tns, after.hold_wns,
+                                    after.hold_tns, options.min_improvement,
+                                    options.wns_noise_tolerance,
+                                    options.common.tolerances);
+                        }
+
+                        if (batch_ok) {
+                            transaction.commit();
+                            ++result.accepted_batches;
+                            result.resized_cells += resized;
+                            result.downsized_loads += downsized;
+                            result.vt_swaps += vt_swaps;
+                            used_drive_upsizes += drive_upsizes;
+                            result.after = after;
+                            states = std::move(next_states);
+                            accepted = true;
+                            break;
+                        }
+
+                        transaction.rollback();
+                        needs_refresh = true;
+                        rejected_edits.insert(selected);
+                        ++result.rejected_batches;
+
+                        if (hi - lo > 1) {
+                            if (halving_rejections < kMaxHalvingsPerPass) {
+                                ++halving_rejections;
+                                const size_t mid = lo + (hi - lo) / 2;
+                                // Push [lo, mid) first, then [mid, hi) so the
+                                // second half is tried immediately — skipping
+                                // poisonous top-prefix candidates without aborting.
+                                worklist.emplace_back(lo, mid);
+                                worklist.emplace_back(mid, hi);
+                            }
+                        } else {
+                            ++single_rejections;
+                        }
+                    } catch (const std::exception& error) {
+                        result.message = error.what();
+                        if (transaction.active()) {
+                            transaction.rollback();
+                            try {
+                                update(true);
+                                states = inspect(result.after);
+                            } catch (const std::exception& restore_error) {
+                                result.message +=
+                                    std::string("; timing refresh after rollback failed: ") +
+                                    restore_error.what();
+                            }
+                        }
+                        return false;
                     }
-                    result.elapsed_ms =
-                        std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - wall_start)
-                            .count();
-                    return result;
+                }
+                if (!accepted) {
+                    break;
                 }
             }
-            if (!accepted) {
-                break;
+            return true;
+        };
+
+        if (options.max_passes > 0 && options.run_zero_area_vt &&
+            options.vt_max_passes > 0 &&
+            (analysis.hasAutoVt() || !options.common.vt_suffixes.empty())) {
+            if (!runTier(options.vt_max_passes, options.vt_batch_size,
+                         /*vt_only=*/true)) {
+                result.elapsed_ms = std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - wall_start)
+                                        .count();
+                return result;
+            }
+        }
+        if (options.max_passes > 0) {
+            if (!runTier(options.max_passes, options.batch_size, /*vt_only=*/false)) {
+                result.elapsed_ms = std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - wall_start)
+                                        .count();
+                return result;
             }
         }
 

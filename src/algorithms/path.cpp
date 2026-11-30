@@ -1256,7 +1256,7 @@ CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
                           }
                           return *a.loads < *b.loads;
                       });
-            const size_t limit = std::min<size_t>(gr_groups.size(), 8);
+            const size_t limit = std::min<size_t>(gr_groups.size(), 4);
             for (size_t k = 0; k < limit; ++k) {
                 add_group(*gr_groups[k].loads);
             }
@@ -1649,6 +1649,12 @@ CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
             const double predicted_gain =
                 double(before_delay) - double(driver_delay) - total_dap_penalty;
             const double buf_cin = double(buffer.input->capacitance());
+            const double gr_wire_gain =
+                gr_cut
+                    ? std::min(gr_cut->upstream_elmore,
+                               gr_cut->upstream_r *
+                                   std::max(0.0, gr_cut->downstream_c - buf_cin))
+                    : 0.0;
             PathTreeTiming tree_timing;
             if (tree) {
                 const auto tree_start = std::chrono::steady_clock::now();
@@ -1658,9 +1664,7 @@ CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
                 }
                 r /= std::max(size_t(1), wire_resistance.size());
                 const double tree_up_delay =
-                    gr_cut ? std::max(0.0, gr_cut->upstream_elmore -
-                                               gr_cut->upstream_r *
-                                                   (gr_cut->downstream_c - buf_cin))
+                    gr_cut ? std::max(0.0, gr_cut->upstream_elmore - gr_wire_gain)
                            : r * upstream_length * new_cap;
                 tree_timing = predictPathTree(analysis, state, buffer, *tree,
                                               driver_slew, tree_up_delay, r);
@@ -1675,11 +1679,6 @@ CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
                     return false;
                 }
             }
-            const double gr_up_elmore =
-                gr_cut ? std::max(0.0, gr_cut->upstream_elmore -
-                                           gr_cut->upstream_r *
-                                               (gr_cut->downstream_c - buf_cin))
-                       : 0.0;
             double side_wns_after = 0;
             for (size_t i = 0; i < state.loads.size(); ++i) {
                 const auto& load = state.loads[i];
@@ -1689,9 +1688,10 @@ CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
                     (state.capacitance > 0 ? new_cap / state.capacitance : 1);
                 if (selected[i]) {
                     if (gr_cut) {
-                        const double down_elmore = std::max(
-                            0.0, gr_info.load_elmore[i] - gr_cut->upstream_elmore);
-                        new_wire_delay = gr_up_elmore + down_elmore;
+                        // Differential RC decoupling gain at gr_cut relative to
+                        // OpenSTA's measured elmore[i], avoiding baseline offset
+                        // bias between findElmore() and BufferedNet tree Elmore.
+                        new_wire_delay = std::max(0.0, double(elmore[i]) - gr_wire_gain);
                     } else {
                         new_wire_delay =
                             resistance_per_length *
@@ -1851,7 +1851,7 @@ CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
                         distance(bx, by, state.loads[i].x, state.loads[i].y);
                 }
                 const float buffer_cap =
-                    gr_cut ? float(gr_cut->downstream_c)
+                    gr_cut ? float(std::max(selected_cap, gr_cut->downstream_c))
                            : float(selected_cap + cap_per_length * downstream_length);
                 for (size_t buf_idx = 0; buf_idx < setup_buffers.size(); ++buf_idx) {
                     const auto& buf_entry = setup_buffers[buf_idx];
@@ -1884,7 +1884,8 @@ CandidateCollection generatePathCandidates(detail::DesignAnalysis& analysis,
                     const float new_cap =
                         gr_cut
                             ? float(std::max(0.0, double(state.capacitance) -
-                                                      gr_cut->downstream_c) +
+                                                      std::max(selected_cap,
+                                                               gr_cut->downstream_c)) +
                                     buf_cin)
                             : float(std::max(0.0, double(state.capacitance) -
                                                       selected_cap -

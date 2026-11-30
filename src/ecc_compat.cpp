@@ -137,6 +137,7 @@ LegacyEccOptions parseLegacyEccFiles(const std::string& env_path,
     std::optional<unsigned> dp_padding_override;
     std::optional<double> hold_margin_override;
     std::optional<double> setup_margin_override;
+    std::optional<double> gr_adjustment_override;
 
     while (std::getline(cmd_file, line)) {
         const OptionLine opt = parseOptionLine(line);
@@ -151,6 +152,12 @@ LegacyEccOptions parseLegacyEccFiles(const std::string& env_path,
                 throw std::invalid_argument("-use_gr_rc must be 0 or 1");
             }
             result.inputs.global_routing = (val == 1);
+        } else if (opt.key == "-gr_adjustment" && opt.has_value) {
+            const double val = parseStrictDouble(opt.key, opt.value);
+            if (val < 0.0 || val >= 1.0) {
+                throw std::invalid_argument("-gr_adjustment must be in [0, 1)");
+            }
+            gr_adjustment_override = val;
         } else if (opt.key == "-top" && opt.has_value) {
             result.top_module = opt.value;
         } else if (opt.key == "-def" && opt.has_value) {
@@ -329,10 +336,16 @@ LegacyEccOptions parseLegacyEccFiles(const std::string& env_path,
         result.repair.buffer.path.max_area_growth.reset();
         result.repair.buffer.path.rollback_on_final_placement = false;
         result.repair.buffer.path.use_dap = true;
+        result.repair.buffer.path.max_paths = 32;
+        result.repair.buffer.path.search_patience = 64;
         result.repair.buffer.path.placement = PathPlacement::Final;
         if (result.inputs.global_routing) {
             result.repair.buffer.path.verification = PathVerification::Final;
+            result.inputs.gr_adjustment = gr_adjustment_override.value_or(0.5);
         }
+    }
+    if (gr_adjustment_override && result.inputs.global_routing) {
+        result.inputs.gr_adjustment = *gr_adjustment_override;
     }
 
     result.repair.validate();

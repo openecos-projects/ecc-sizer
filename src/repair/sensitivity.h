@@ -16,18 +16,32 @@ struct SensitivitySetupOptions {
     bool run_fwd_fix_slew = true;
     unsigned fwd_slew_max_passes = 4;
     unsigned fwd_slew_batch_size = 64;
-    // Phase B: Sensitivity-guided timing sizing (2-stage delay gain + path criticality).
-    unsigned max_passes = 24;
+    // Phase B Tier 1: Dedicated zero-area same-footprint faster-VT wave FIRST
+    // (zero area growth, zero DreamPlace displacement).
+    bool run_zero_area_vt = true;
+    unsigned vt_max_passes = 8;
+    unsigned vt_batch_size = 64;
+    // Phase B Tier 2: Targeted sensitivity-guided Drive / joint (Drive+VT)
+    // upsizing + slack-rich side-load downsize.
+    unsigned max_passes = 16;
     unsigned max_candidates = 256;
-    unsigned batch_size = 64;
+    unsigned batch_size = 32;
     double batch_backoff = 0.5;
     // Bounded trial budget by default to prevent runaway backoff loops.
     std::optional<unsigned> max_trials = 160;
-    // Maximum rejected trials within a single pass before concluding the pass.
-    unsigned max_rejections_per_pass = 12;
+    // Maximum single-candidate probe rejections within a single pass
+    // (batch-halving steps are tracked separately so halving never starves probes).
+    unsigned max_rejections_per_pass = 16;
     // Maximum single-wave drive-strength rank jump (0 = unlimited, rely purely on
     // 2-stage upstream delay penalty). Prevents reckless X0P5 -> X16 jumps.
     unsigned max_drive_step = 4;
+    // Only consider area-growing drive upsizes on drivers with slack <=
+    // drive_upsize_slack_fraction * WNS (in [0, 1]; 0 allows all negative-slack
+    // drivers). Avoids widening lightly-violating cells that bloat displacement.
+    float drive_upsize_slack_fraction = 0.35f;
+    // Optional cap on total area-growing drive upsizes (zero-area VT swaps and
+    // area-shrinking side-load downsizes are uncapped).
+    std::optional<unsigned> max_drive_upsizes = 250;
     // Unlocked by default (std::nullopt = unlimited area growth) for Post-CTS setup.
     std::optional<double> max_area_growth;
     float min_improvement = 1e-13f;

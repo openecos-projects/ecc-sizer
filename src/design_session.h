@@ -76,6 +76,8 @@ class DesignSession {
     void refreshTimingOnly();
     void refreshFullGlobalRouting();
     void suspendIncrementalGr();
+    void resumeIncrementalGr();
+    bool isGrClean() const { return gr_clean_ && gr_initialized_; }
     void prepareForOpenRoadRepair();
     void reconnectSupplies();
     void write(const std::string& prefix) const;

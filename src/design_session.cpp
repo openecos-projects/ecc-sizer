@@ -686,6 +686,27 @@ void DesignSession::suspendIncrementalGr() {
     opendp_grid_initialized_ = false;
 }
 
+void DesignSession::resumeIncrementalGr() {
+    if (!inputs_.global_routing || hasExtractedParasitics()) {
+        return;
+    }
+    auto* estimator = design_->getOpenRoad()->getEstimateParasitics();
+    if (!block()->getRows().empty() && !opendp_grid_initialized_) {
+        design_->getOpendp()->initMacrosAndGrid();
+        opendp_grid_initialized_ = true;
+    }
+    gr_clean_ = true;
+    gr_initialized_ = true;
+    if (!gr_move_observer_) {
+        gr_move_observer_ = std::make_unique<GrMoveObserver>(
+            block(), estimator, design_->getGlobalRouter(), gr_clean_);
+    }
+    if (!incremental_gr_guard_) {
+        incremental_gr_guard_ =
+            std::make_unique<est::IncrementalParasiticsGuard>(estimator);
+    }
+}
+
 void DesignSession::runFullGlobalRouting(bool attach_incremental_guard) {
     reconnectSupplies();
     suspendIncrementalGr();
@@ -698,7 +719,7 @@ void DesignSession::runFullGlobalRouting(bool attach_incremental_guard) {
         command({"set_global_routing_layer_adjustment", "*",
                  std::to_string(inputs_.gr_adjustment)});
     }
-    command({"global_route", "-allow_congestion"});
+    command({"global_route", "-congestion_iterations", "50", "-allow_congestion"});
     command({"estimate_parasitics", "-global_routing"});
     gr_clean_ = true;
     if (attach_incremental_guard) {
