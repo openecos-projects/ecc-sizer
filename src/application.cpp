@@ -15,19 +15,26 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "db_sta/dbNetwork.hh"
 #include "db_sta/dbSta.hh"
+#include "dpl/Opendp.h"
 #include "odb/db.h"
 #include "ord/Design.h"
+#include "ord/OpenRoad.hh"
 #include "est/EstimateParasitics.h"
 #include "repair/config.h"
 #include "repair/drv.h"
 #include "repair/ord_flow.h"
+#include "repair/area_recovery.h"
+#include "repair/cone_opt.h"
 #include "repair/sensitivity.h"
 #include "algorithms/gobi.h"
 #include "algorithms/gobi_cuda.h"
 #include "parasitics.h"
+#include "actions/incremental_abacus.h"
 #include "actions/netlist.h"
 #include "actions/placement.h"
 #include "repair/setup.h"
@@ -45,8 +52,11 @@ namespace ecc {
 enum class Stage {
     Drv,
     Setup,
+    FwdSlew,
     SensSetup,
     SensPower,
+    AreaRecovery,
+    ConeOpt,
     Path,
     Pbbi,
     Vg,
@@ -66,15 +76,17 @@ struct StageName {
     Stage stage;
 };
 constexpr StageName stage_names[] = {
-    {"drv", Stage::Drv},           {"setup", Stage::Setup},
-    {"sens-setup", Stage::SensSetup}, {"sens-power", Stage::SensPower},
-    {"path", Stage::Path},         {"vg", Stage::Vg},
+    {"drv", Stage::Drv},               {"setup", Stage::Setup},
+    {"fwd-slew", Stage::FwdSlew},      {"sens-setup", Stage::SensSetup},
+    {"sens-power", Stage::SensPower},  {"area-recovery", Stage::AreaRecovery},
+    {"arearecovery", Stage::AreaRecovery}, {"cone-opt", Stage::ConeOpt},
+    {"path", Stage::Path},             {"vg", Stage::Vg},
     {"pbbi", Stage::Pbbi},
-    {"gobi", Stage::Gobi},         {"ord", Stage::Ord},
-    {"ord-design", Stage::OrdDesign}, {"ord-setup", Stage::OrdSetup},
-    {"power", Stage::Power},       {"fanout", Stage::Fanout},
-    {"legalize", Stage::Legalize}, {"hold", Stage::Hold},
-    {"preplace", Stage::Preplace}, {"preplace-gain", Stage::PreplaceGain}};
+    {"gobi", Stage::Gobi},             {"ord", Stage::Ord},
+    {"ord-design", Stage::OrdDesign},  {"ord-setup", Stage::OrdSetup},
+    {"power", Stage::Power},           {"fanout", Stage::Fanout},
+    {"legalize", Stage::Legalize},     {"hold", Stage::Hold},
+    {"preplace", Stage::Preplace},     {"preplace-gain", Stage::PreplaceGain}};
 
 struct Options {
     DesignInputs inputs;
@@ -97,9 +109,9 @@ constexpr auto help = R"(Usage:
 
 The default flow is drv,setup (electrical repair followed by setup repair).
 --flow accepts comma-separated stages, e.g. path,drv,setup,power.
-Stages: drv, setup, sens-setup, sens-power, path, vg, gobi, pbbi, ord,
-        ord-design, ord-setup, power, fanout, legalize, hold, preplace,
-        preplace-gain.
+Stages: drv, setup, fwd-slew, sens-setup, sens-power, area-recovery, cone-opt,
+        path, vg, gobi, pbbi, ord, ord-design, ord-setup, power, fanout,
+        legalize, hold, preplace, preplace-gain.
 Inputs are loaded once; every stage sees the preceding committed design.
 
 Options:
@@ -203,7 +215,7 @@ static unsigned defaultStaThreads() {
             return parsed;
         }
     }
-    return std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
+    return std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
 }
 
 static Options parseOptions(int argc, char** argv) {
@@ -237,12 +249,8 @@ static Options parseOptions(int argc, char** argv) {
             result.stages = {Stage::Legalize};
             break;
         case LegacyEccMode::PostCtsSetup:
-            if (!result.inputs.spef.empty()) {
-                result.stages = {Stage::SensSetup, Stage::OrdDesign, Stage::Legalize};
-            } else {
-                result.stages = {Stage::SensSetup, Stage::OrdDesign, Stage::Path,
-                                 Stage::Legalize};
-            }
+            result.stages = {Stage::FwdSlew, Stage::OrdDesign, Stage::ConeOpt,
+                             Stage::Legalize};
             break;
         }
         validateFlow(result);
@@ -517,7 +525,8 @@ class ApplicationFlow {
         if (sta->scenes().size() != 1 && !allows_multi_scene) {
             throw std::runtime_error("repair currently requires one STA scene");
         }
-        sta->setThreadCount(static_cast<int>(options.repair.sta_threads));
+        session.design().getOpenRoad()->setThreadCount(
+            static_cast<int>(options.repair.sta_threads), /*print_info=*/false);
         const bool placement_only = std::any_of(
             options.stages.begin(), options.stages.end(), requiresPlacementRc);
         if ((placement_only &&
@@ -788,6 +797,9 @@ class ApplicationFlow {
     }
 
     void execute(Stage stage, size_t stage_index) {
+        if (stage != Stage::Legalize) {
+            last_cone_opt_legalized_ = false;
+        }
         switch (stage) {
         case Stage::Drv:
             report("drv", DrvRepairer::run(block, sta, refresh,
@@ -797,6 +809,116 @@ class ApplicationFlow {
             report("setup", SetupRepairer::run(block, sta, refresh,
                                                options.repair.setupOptions(), runtime));
             break;
+        case Stage::FwdSlew: {
+            const bool gr_mode =
+                options.inputs.global_routing && !session.hasExtractedParasitics();
+            const bool was_gr_clean = session.isGrClean();
+            IncrementalAbacus fwd_abacus;
+            std::unordered_map<uint32_t, odb::dbMaster*> orig_masters;
+            const bool use_inc_abacus =
+                gr_mode && was_gr_clean && !preplace &&
+                fwd_abacus.init(block, runtime.constraints.excluded_instances);
+            if (use_inc_abacus) {
+                orig_masters.reserve(block->getInsts().size());
+                for (auto* inst : block->getInsts()) {
+                    if (inst && inst->getMaster()) {
+                        orig_masters.emplace(inst->getId(), inst->getMaster());
+                    }
+                }
+            }
+            if (gr_mode) {
+                session.suspendIncrementalGr();
+            }
+            SensitivitySetupOptions fwd_options;
+            fwd_options.common = options.repair.common;
+            fwd_options.side_load_slack_margin =
+                options.repair.common.load_downsize_slack_margin;
+            fwd_options.run_timing_tiers = false;
+            fwd_options.final_legalize = (!preplace && !use_inc_abacus);
+            const auto res = SensitivitySetupRepairer::run(
+                block, sta, [this]() { session.refreshTimingOnly(); }, fwd_options,
+                runtime);
+            report("fwd-slew", res);
+            const bool next_is_ord =
+                (stage_index + 1 < options.stages.size() &&
+                 (options.stages[stage_index + 1] == Stage::OrdDesign ||
+                  options.stages[stage_index + 1] == Stage::OrdSetup));
+            const unsigned total_edits = res.fwd_slew_resized + res.resized_cells;
+            if (gr_mode) {
+                if (total_edits == 0 && was_gr_clean) {
+                    session.resumeIncrementalGr();
+                    session.markGrClean();
+                } else if (total_edits > 0 && use_inc_abacus) {
+                    std::vector<odb::dbInst*> resized_insts;
+                    bool ok = true;
+                    for (auto* inst : block->getInsts()) {
+                        if (!inst || !inst->getMaster()) {
+                            continue;
+                        }
+                        const auto it = orig_masters.find(inst->getId());
+                        if (it == orig_masters.end()) {
+                            ok = false;
+                            break;
+                        }
+                        if (it->second != inst->getMaster()) {
+                            resized_insts.push_back(inst);
+                            const int old_w =
+                                static_cast<int>(it->second->getWidth());
+                            const int new_w =
+                                static_cast<int>(inst->getMaster()->getWidth());
+                            if (new_w != old_w &&
+                                !fwd_abacus.resizeCell(inst, new_w)) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    std::vector<odb::dbInst*> moved_insts;
+                    if (ok) {
+                        fwd_abacus.applyPendingToDb(&moved_insts);
+                        ok = fwd_abacus.verifyLegal();
+                    }
+                    if (ok) {
+                        try {
+                            session.design().getOpendp()->checkPlacement(false);
+                        } catch (const std::exception& err) {
+                            spdlog::warn(
+                                "fwd-slew: incremental Abacus check_placement "
+                                "failed ({}); falling back to full legalize",
+                                err.what());
+                            ok = false;
+                        }
+                    }
+                    if (ok) {
+                        session.resumeIncrementalGr();
+                        std::vector<odb::dbInst*> dirty_insts = resized_insts;
+                        dirty_insts.insert(dirty_insts.end(),
+                                           moved_insts.begin(), moved_insts.end());
+                        session.markInstancesDirtyForIncrementalGr(dirty_insts);
+                        session.refresh();
+                        session.markGrClean();
+                        const double dbu = std::max(
+                            1.0, double(block->getDbUnitsPerMicron()));
+                        spdlog::info(
+                            "fwd-slew: incremental Abacus legalized "
+                            "({} resized, {} moved, max_disp={:.2f}um) "
+                            "+ incremental GR refresh",
+                            resized_insts.size(), moved_insts.size(),
+                            fwd_abacus.maxDisplacementDbu() / dbu);
+                    } else {
+                        runtime.prepare();
+                        if (!next_is_ord) {
+                            session.refreshFullGlobalRouting();
+                        }
+                    }
+                } else if (!next_is_ord) {
+                    session.refreshFullGlobalRouting();
+                }
+            } else if (total_edits > 0) {
+                refresh();
+            }
+            break;
+        }
         case Stage::SensSetup: {
             if (options.inputs.global_routing && !session.hasExtractedParasitics()) {
                 session.suspendIncrementalGr();
@@ -814,6 +936,61 @@ class ApplicationFlow {
             } else {
                 refresh();
             }
+            break;
+        }
+        case Stage::ConeOpt: {
+            ConeOptOptions cone_options;
+            cone_options.common = options.repair.common;
+            cone_options.side_load_slack_margin =
+                options.repair.common.load_downsize_slack_margin;
+            cone_options.max_area_growth = options.repair.buffer.path.max_area_growth;
+            cone_options.max_inserted_buffers =
+                options.repair.buffer.max_inserted_buffers;
+            cone_options.dap_area_weight = options.repair.buffer.path.dap_area_weight;
+            if (session.hasExtractedParasitics()) {
+                cone_options.common.actions.buffer = false;
+            }
+            ConeOptRuntime cone_runtime;
+            static_cast<RepairRuntime&>(cone_runtime) = runtime;
+            if (!session.hasExtractedParasitics()) {
+                cone_runtime.fast_refresh = [this]() {
+                    session.refreshTimingOnly();
+                };
+            }
+            cone_runtime.authoritative_refresh = [this]() {
+                if (options.inputs.global_routing &&
+                    !session.hasExtractedParasitics()) {
+                    session.refreshFullGlobalRouting();
+                } else {
+                    refresh();
+                }
+            };
+            cone_runtime.congestion_refresh = [this](int min_iters) {
+                if (options.inputs.global_routing &&
+                    !session.hasExtractedParasitics()) {
+                    session.refreshFullGlobalRouting(min_iters);
+                } else {
+                    refresh();
+                }
+            };
+            cone_runtime.suspend_incremental_gr = [this]() {
+                if (options.inputs.global_routing &&
+                    !session.hasExtractedParasitics()) {
+                    session.suspendIncrementalGr();
+                }
+            };
+            cone_runtime.resume_incremental_gr = [this]() {
+                if (options.inputs.global_routing &&
+                    !session.hasExtractedParasitics()) {
+                    session.resumeIncrementalGr();
+                }
+            };
+            const auto cone_result =
+                ConeOptRepairer::run(block, sta, refresh,
+                                     session.design().getResizer(), cone_options,
+                                     cone_runtime);
+            last_cone_opt_legalized_ = cone_result.final_legalized;
+            report("cone-opt", cone_result);
             break;
         }
         case Stage::SensPower: {
@@ -838,6 +1015,30 @@ class ApplicationFlow {
             }
             break;
         }
+        case Stage::AreaRecovery: {
+            AreaRecoveryOptions rec_opts;
+            rec_opts.common = options.repair.common;
+            rec_opts.recover_vt_leakage = true;
+            IncrementalAbacus rec_ab;
+            const bool ab_ok = rec_ab.init(block);
+            AreaRecoveryRuntime rec_rt;
+            rec_rt.base = runtime;
+            rec_rt.abacus = ab_ok ? &rec_ab : nullptr;
+            rec_rt.refresh = [this](bool) { refresh(); };
+            const auto rr =
+                AreaRecoveryRepairer::run(block, sta, rec_opts, rec_rt);
+            const double dbu = std::max(1.0, double(block->getDbUnitsPerMicron()));
+            const double dbu2 = dbu * dbu;
+            spdlog::info(
+                "area-recovery summary: od={} rsz={} vt={} del_buf={} "
+                "area {:.1f}->{:.1f}um2 util {:.1f}%->{:.1f}% ({:.2f}s)",
+                rr.overdrive_resized, rr.area_resized, rr.vt_recovered,
+                rr.deleted_buffers, rr.area_before / dbu2, rr.area_after / dbu2,
+                rr.util_before * 100.0, rr.util_after * 100.0,
+                rr.elapsed_ms / 1000.0);
+            report("area-recovery", rr);
+            break;
+        }
         case Stage::Path:
         case Stage::Pbbi:
         case Stage::Vg:
@@ -848,9 +1049,151 @@ class ApplicationFlow {
             report("ord", OrdDrvRepairer::run(block, sta, refresh,
                                               options.repair.drvOptions(), runtime));
             break;
-        case Stage::OrdDesign:
-            runOrdDesign(session, options.repair.ord, placeAndFullRefresh);
+        case Stage::OrdDesign: {
+            const bool has_cone_opt_after =
+                std::find(options.stages.begin() + static_cast<ptrdiff_t>(stage_index) + 1,
+                          options.stages.end(), Stage::ConeOpt) != options.stages.end();
+            if (!has_cone_opt_after) {
+                runOrdDesign(session, options.repair.ord, placeAndFullRefresh);
+                break;
+            }
+            const bool gr_mode =
+                options.inputs.global_routing && !session.hasExtractedParasitics();
+            if (gr_mode && !session.isGrClean()) {
+                session.refreshFullGlobalRouting();
+            }
+            sta->checkSlewsPreamble();
+            sta->checkCapacitancesPreamble(sta->scenes());
+            sta->checkFanoutPreamble();
+            const unsigned drv_before =
+                sta->maxSlewViolationCount() +
+                sta->maxCapacitanceViolationCount() +
+                sta->fanoutViolationCount(sta::MinMax::max(), sta->modes());
+            const float wns_before = float(sta->worstSlack(sta::MinMax::max()));
+
+            IncrementalAbacus ord_abacus;
+            std::unordered_map<uint32_t, std::pair<std::string, int>> pre_insts;
+            const bool use_inc_abacus =
+                gr_mode && !preplace &&
+                ord_abacus.init(block, runtime.constraints.excluded_instances);
+            if (use_inc_abacus) {
+                pre_insts.reserve(block->getInsts().size());
+                for (auto* inst : block->getInsts()) {
+                    if (inst && inst->getMaster()) {
+                        pre_insts.emplace(
+                            inst->getId(),
+                            std::make_pair(
+                                inst->getName(),
+                                static_cast<int>(inst->getMaster()->getWidth())));
+                    }
+                }
+            }
+
+            EcoTransaction ord_tx(block);
+            auto ord_place_and_refresh = [&]() {
+                if (!use_inc_abacus) {
+                    placeAndFullRefresh();
+                    return;
+                }
+                session.resumeIncrementalGr();
+                unsigned inserted_cnt = 0;
+                unsigned resized_cnt = 0;
+                bool ok = true;
+                size_t matched_pre = 0;
+                for (auto* inst : block->getInsts()) {
+                    if (!inst || !inst->getMaster()) {
+                        continue;
+                    }
+                    const int cur_w =
+                        static_cast<int>(inst->getMaster()->getWidth());
+                    const auto it = pre_insts.find(inst->getId());
+                    if (it == pre_insts.end()) {
+                        int x = 0, y = 0;
+                        inst->getLocation(x, y);
+                        if (!ord_abacus.insertCell(inst, x, y)) {
+                            ok = false;
+                            break;
+                        }
+                        ++inserted_cnt;
+                    } else if (it->second.first != inst->getName()) {
+                        ok = false;
+                        break;
+                    } else {
+                        ++matched_pre;
+                        if (it->second.second != cur_w) {
+                            if (!ord_abacus.resizeCell(inst, cur_w)) {
+                                ok = false;
+                                break;
+                            }
+                            ++resized_cnt;
+                        }
+                    }
+                }
+                if (ok && matched_pre != pre_insts.size()) {
+                    ok = false;
+                }
+                std::vector<odb::dbInst*> moved_insts;
+                if (ok) {
+                    ord_abacus.applyPendingToDb(&moved_insts);
+                    ok = ord_abacus.verifyLegal();
+                }
+                if (ok) {
+                    try {
+                        session.design().getOpendp()->checkPlacement(false);
+                    } catch (const std::exception& err) {
+                        spdlog::warn(
+                            "ord-design: incremental Abacus check_placement "
+                            "failed ({}); falling back to full legalize + GR",
+                            err.what());
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    session.markInstancesDirtyForIncrementalGr(moved_insts);
+                    session.refresh();
+                    session.markGrClean();
+                    const double dbu = std::max(
+                        1.0, double(block->getDbUnitsPerMicron()));
+                    spdlog::info(
+                        "ord-design: incremental Abacus legalized "
+                        "(+{} bufs, {} resized, {} moved, max_disp={:.2f}um) "
+                        "+ incremental GR refresh",
+                        inserted_cnt, resized_cnt, moved_insts.size(),
+                        ord_abacus.maxDisplacementDbu() / dbu);
+                    return;
+                }
+                placeAndFullRefresh();
+            };
+            runOrdDesign(session, options.repair.ord, ord_place_and_refresh);
+            sta->checkSlewsPreamble();
+            sta->checkCapacitancesPreamble(sta->scenes());
+            sta->checkFanoutPreamble();
+            const unsigned drv_after =
+                sta->maxSlewViolationCount() +
+                sta->maxCapacitanceViolationCount() +
+                sta->fanoutViolationCount(sta::MinMax::max(), sta->modes());
+            const float wns_after = float(sta->worstSlack(sta::MinMax::max()));
+            const bool sabotaged =
+                (drv_before == 0 &&
+                 (drv_after > 0 || wns_after < wns_before - 20e-12f)) ||
+                (drv_after >= drv_before && wns_after < wns_before - 40e-12f) ||
+                (wns_after < wns_before - 120e-12f);
+            if (sabotaged) {
+                spdlog::warn(
+                    "ord-design degraded design (WNS {:.4f}->{:.4f}ns, "
+                    "DRV {}->{}); rolling back pre-cone-opt repair_design",
+                    double(wns_before) * 1e9, double(wns_after) * 1e9,
+                    drv_before, drv_after);
+                if (gr_mode) {
+                    session.suspendIncrementalGr();
+                }
+                ord_tx.rollback();
+                placeAndFullRefresh();
+            } else {
+                ord_tx.commit();
+            }
             break;
+        }
         case Stage::OrdSetup:
             runOrdSetup(session, options.repair.ord, placeAndFullRefresh);
             break;
@@ -881,7 +1224,26 @@ class ApplicationFlow {
         }
         case Stage::Legalize: {
             const bool was_gr_clean = session.isGrClean();
-            const bool moved = legalizeAndDetectMove();
+            bool moved = false;
+            bool already_legal = false;
+            if (last_cone_opt_legalized_) {
+                last_cone_opt_legalized_ = false;
+                try {
+                    session.design().getOpendp()->checkPlacement(false);
+                    already_legal = true;
+                    spdlog::info(
+                        "Legalize: cone-opt incremental Abacus placement passed "
+                        "check_placement; skipping full re-legalization");
+                } catch (const std::exception& err) {
+                    spdlog::warn(
+                        "Legalize: cone-opt incremental check_placement failed ({}); "
+                        "falling back to full legalizer",
+                        err.what());
+                }
+            }
+            if (!already_legal) {
+                moved = legalizeAndDetectMove();
+            }
             if (!moved && was_gr_clean && options.inputs.global_routing &&
                 !session.hasExtractedParasitics()) {
                 session.resumeIncrementalGr();
@@ -931,6 +1293,7 @@ class ApplicationFlow {
     RepairRuntime runtime;
     float limit = 0;
     bool has_limit = false;
+    bool last_cone_opt_legalized_ = false;
     const bool preplace;
     const std::function<void()> refresh, placeAndRefresh, placeAndFullRefresh;
 };

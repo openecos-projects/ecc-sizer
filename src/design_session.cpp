@@ -25,8 +25,12 @@
 #include "rsz/Resizer.hh"
 #include "spdlog/spdlog.h"
 #include "special_net.h"
+#include "sta/Clock.hh"
+#include "sta/Liberty.hh"
 #include "sta/MinMax.hh"
+#include "sta/Mode.hh"
 #include "sta/Parasitics.hh"
+#include "sta/Sdc.hh"
 #include "sta/Scene.hh"
 #include "tcl.h"
 
@@ -34,103 +38,278 @@ namespace ecc {
 class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
   public:
     GrMoveObserver(odb::dbBlock* block, est::EstimateParasitics* estimator,
-                   grt::GlobalRouter* grouter, bool& gr_clean)
-        : estimator_(estimator), grouter_(grouter), gr_clean_(gr_clean) {
+                   grt::GlobalRouter* grouter,
+                   const std::unordered_set<uint32_t>& skipped_clock_net_ids,
+                   bool& gr_clean)
+        : block_(block), estimator_(estimator), grouter_(grouter),
+          skipped_clock_net_ids_(skipped_clock_net_ids), gr_clean_(gr_clean) {
         addOwner(block);
     }
     ~GrMoveObserver() override { removeOwner(); }
 
     void inDbInstCreate(odb::dbInst* inst) override {
         gr_clean_ = false;
+        insts_created_ = true;
         if (inst) {
-            watched_.insert(inst);
+            watched_ids_.insert(inst->getId());
         }
     }
 
     void inDbInstDestroy(odb::dbInst* inst) override {
         gr_clean_ = false;
-        watched_.erase(inst);
+        if (!inst) {
+            return;
+        }
+        const auto id = inst->getId();
+        watched_ids_.erase(id);
+        if (id < placements_.size()) {
+            placements_[id].valid = false;
+        }
     }
+
+    void inDbPreMoveInst(odb::dbInst* inst) override { recordBaseline(inst); }
 
     void inDbPostMoveInst(odb::dbInst* inst) override {
         gr_clean_ = false;
         if (!inst) {
             return;
         }
-        watched_.insert(inst);
-        if (!estimator_->isIncrementalParasiticsEnabled()) {
-            return;
-        }
-        for (auto* iterm : inst->getITerms()) {
-            if (auto* net = iterm->getNet()) {
-                if (!net->isSpecial()) {
-                    estimator_->parasiticsInvalid(net);
-                }
-            }
-        }
+        watched_ids_.insert(inst->getId());
+        markNetsDirty(inst);
+        recordSnapshot(inst);
+    }
+
+    void inDbInstSwapMasterBefore(odb::dbInst* inst,
+                                  odb::dbMaster* new_master) override {
+        recordBaseline(inst);
+        same_geom_swap_ =
+            inst && mastersPinGeomIdentical(inst->getMaster(), new_master);
     }
 
     void inDbInstSwapMasterAfter(odb::dbInst* inst) override {
-        gr_clean_ = false;
         if (!inst) {
             return;
         }
-        watched_.insert(inst);
-        // Do not force IncrementalGRoute re-routing on every master swap;
-        // OpenSTA's dbStaCbk updates cell delay and upstream pin cap against
-        // existing GR parasitics without introducing routing jitter, and
-        // stage-end DreamPlace legalize + refreshFullGlobalRouting() re-routes
-        // cleanly once.
+        watched_ids_.insert(inst->getId());
+        // Pure same-footprint identical-pin swaps (e.g. VT swaps) keep every
+        // pin GCell coordinate unchanged: re-extract exact 3D GR wire RC from
+        // existing dbGuides without invoking expensive FastRoute rip-up/reroute!
+        if (same_geom_swap_) {
+            markNetsParasiticsOnly(inst);
+        } else {
+            gr_clean_ = false;
+            markNetsDirty(inst);
+        }
+        same_geom_swap_ = false;
+        recordSnapshot(inst);
     }
 
-    // Catch silent orientation/placement restores performed by OpenDB undoEco
-    // without firing move callbacks. Master-only changes are excluded so pure
-    // sizing swaps do not trigger noisy GRT re-routing.
+    void inDbITermPreDisconnect(odb::dbITerm* iterm) override {
+        gr_clean_ = false;
+        if (iterm) {
+            if (auto* inst = iterm->getInst()) {
+                watched_ids_.insert(inst->getId());
+            }
+            markNetDirty(iterm->getNet());
+        }
+    }
+
+    void inDbITermPostConnect(odb::dbITerm* iterm) override {
+        gr_clean_ = false;
+        if (iterm) {
+            if (auto* inst = iterm->getInst()) {
+                watched_ids_.insert(inst->getId());
+            }
+            markNetDirty(iterm->getNet());
+        }
+    }
+
+    // Catch silent orientation/placement/master restores performed by OpenDB
+    // undoEco without firing callbacks. Uses getValidInst() so destroyed IDs
+    // can never be dereferenced.
     void syncGeometryChanges() {
-        if (!estimator_->isIncrementalParasiticsEnabled()) {
+        if (!block_ || !estimator_->isIncrementalParasiticsEnabled()) {
             return;
         }
-        for (auto* inst : watched_) {
+        std::vector<uint32_t> stale_ids;
+        for (uint32_t id : watched_ids_) {
+            auto* inst = odb::dbInst::getValidInst(block_, id);
+            if (!inst) {
+                stale_ids.push_back(id);
+                if (id < placements_.size()) {
+                    placements_[id].valid = false;
+                }
+                continue;
+            }
             int x = 0;
             int y = 0;
             inst->getLocation(x, y);
-            const Placement current{x, y, inst->getOrient()};
-            const auto id = inst->getId();
+            const Placement current{x, y, inst->getOrient(), inst->getMaster(),
+                                    true};
             if (id >= placements_.size()) {
                 placements_.resize(id + 1);
             }
             if (!placements_[id].valid || !(placements_[id] == current)) {
                 if (placements_[id].valid) {
-                    gr_clean_ = false;
-                    for (auto* iterm : inst->getITerms()) {
-                        if (auto* net = iterm->getNet()) {
-                            if (!net->isSpecial()) {
-                                grouter_->addDirtyNet(net);
-                                estimator_->parasiticsInvalid(net);
-                            }
-                        }
+                    const auto& prev = placements_[id];
+                    const bool same_pin_geom =
+                        prev.x == current.x && prev.y == current.y &&
+                        prev.orient == current.orient &&
+                        mastersPinGeomIdentical(prev.master, current.master);
+                    if (same_pin_geom) {
+                        markNetsParasiticsOnly(inst);
+                    } else {
+                        gr_clean_ = false;
+                        markNetsDirty(inst);
                     }
                 }
                 placements_[id] = current;
-                placements_[id].valid = true;
             }
+        }
+        for (uint32_t id : stale_ids) {
+            watched_ids_.erase(id);
         }
     }
 
+    bool takeInstsCreated() {
+        const bool v = insts_created_;
+        insts_created_ = false;
+        return v;
+    }
+
+    std::unordered_set<uint32_t> takeDirtyClockNets() {
+        std::unordered_set<uint32_t> out;
+        out.swap(dirty_clock_net_ids_);
+        return out;
+    }
+
   private:
+    static bool mastersPinGeomIdentical(odb::dbMaster* a, odb::dbMaster* b) {
+        if (!a || !b) {
+            return false;
+        }
+        if (a == b) {
+            return true;
+        }
+        if (a->getWidth() != b->getWidth() || a->getHeight() != b->getHeight()) {
+            return false;
+        }
+        unsigned sig_a = 0;
+        for (auto* ma : a->getMTerms()) {
+            if (ma->getSigType().isSupply()) {
+                continue;
+            }
+            ++sig_a;
+            auto* mb = b->findMTerm(ma->getConstName());
+            if (!mb || ma->getBBox() != mb->getBBox()) {
+                return false;
+            }
+        }
+        unsigned sig_b = 0;
+        for (auto* mb : b->getMTerms()) {
+            if (!mb->getSigType().isSupply()) {
+                ++sig_b;
+            }
+        }
+        return sig_a == sig_b;
+    }
+
     struct Placement {
         int x = 0;
         int y = 0;
         odb::dbOrientType orient;
+        odb::dbMaster* master = nullptr;
         bool valid = false;
         bool operator==(const Placement& other) const {
-            return x == other.x && y == other.y && orient == other.orient;
+            return x == other.x && y == other.y && orient == other.orient &&
+                   master == other.master;
         }
     };
+
+    void recordBaseline(odb::dbInst* inst) {
+        if (!inst) {
+            return;
+        }
+        const auto id = inst->getId();
+        if (id >= placements_.size()) {
+            placements_.resize(id + 1);
+        }
+        if (!placements_[id].valid) {
+            int x = 0;
+            int y = 0;
+            inst->getLocation(x, y);
+            placements_[id] = {x, y, inst->getOrient(), inst->getMaster(), true};
+        }
+        watched_ids_.insert(id);
+    }
+
+    void recordSnapshot(odb::dbInst* inst) {
+        if (!inst) {
+            return;
+        }
+        const auto id = inst->getId();
+        if (id >= placements_.size()) {
+            placements_.resize(id + 1);
+        }
+        int x = 0;
+        int y = 0;
+        inst->getLocation(x, y);
+        placements_[id] = {x, y, inst->getOrient(), inst->getMaster(), true};
+    }
+
+    void markNetParasiticsOnly(odb::dbNet* net) {
+        if (!net || net->isSpecial() ||
+            !estimator_->isIncrementalParasiticsEnabled()) {
+            return;
+        }
+        if (net->getSigType() == odb::dbSigType::CLOCK ||
+            skipped_clock_net_ids_.contains(net->getId())) {
+            dirty_clock_net_ids_.insert(net->getId());
+            return;
+        }
+        estimator_->parasiticsInvalid(net);
+    }
+
+    void markNetsParasiticsOnly(odb::dbInst* inst) {
+        if (!inst || !estimator_->isIncrementalParasiticsEnabled()) {
+            return;
+        }
+        for (auto* iterm : inst->getITerms()) {
+            markNetParasiticsOnly(iterm->getNet());
+        }
+    }
+
+    void markNetDirty(odb::dbNet* net) {
+        if (!net || net->isSpecial() ||
+            !estimator_->isIncrementalParasiticsEnabled()) {
+            return;
+        }
+        if (net->getSigType() == odb::dbSigType::CLOCK ||
+            skipped_clock_net_ids_.contains(net->getId())) {
+            dirty_clock_net_ids_.insert(net->getId());
+            return;
+        }
+        grouter_->addDirtyNet(net);
+        estimator_->parasiticsInvalid(net);
+    }
+
+    void markNetsDirty(odb::dbInst* inst) {
+        if (!inst || !estimator_->isIncrementalParasiticsEnabled()) {
+            return;
+        }
+        for (auto* iterm : inst->getITerms()) {
+            markNetDirty(iterm->getNet());
+        }
+    }
+    odb::dbBlock* block_ = nullptr;
     est::EstimateParasitics* estimator_;
     grt::GlobalRouter* grouter_;
+    const std::unordered_set<uint32_t>& skipped_clock_net_ids_;
     bool& gr_clean_;
-    std::unordered_set<odb::dbInst*> watched_;
+    bool same_geom_swap_ = false;
+    bool insts_created_ = false;
+    std::unordered_set<uint32_t> watched_ids_;
+    std::unordered_set<uint32_t> dirty_clock_net_ids_;
     std::vector<Placement> placements_;
 };
 
@@ -695,11 +874,11 @@ void DesignSession::resumeIncrementalGr() {
         design_->getOpendp()->initMacrosAndGrid();
         opendp_grid_initialized_ = true;
     }
-    gr_clean_ = true;
     gr_initialized_ = true;
     if (!gr_move_observer_) {
         gr_move_observer_ = std::make_unique<GrMoveObserver>(
-            block(), estimator, design_->getGlobalRouter(), gr_clean_);
+            block(), estimator, design_->getGlobalRouter(),
+            skipped_clock_net_ids_, gr_clean_);
     }
     if (!incremental_gr_guard_) {
         incremental_gr_guard_ =
@@ -707,23 +886,84 @@ void DesignSession::resumeIncrementalGr() {
     }
 }
 
-void DesignSession::runFullGlobalRouting(bool attach_incremental_guard) {
+void DesignSession::markInstancesDirtyForIncrementalGr(
+    const std::vector<odb::dbInst*>& insts) {
+    if (!inputs_.global_routing || hasExtractedParasitics() || !gr_initialized_) {
+        return;
+    }
+    auto* estimator = design_->getOpenRoad()->getEstimateParasitics();
+    auto* router = design_->getGlobalRouter();
+    if (!estimator || !router || !estimator->isIncrementalParasiticsEnabled()) {
+        return;
+    }
+    std::unordered_set<odb::dbNet*> seen;
+    for (auto* inst : insts) {
+        if (!inst) {
+            continue;
+        }
+        for (auto* iterm : inst->getITerms()) {
+            auto* net = iterm->getNet();
+            if (!net || net->isSpecial() || net->getSigType().isSupply() ||
+                net->getSigType() == odb::dbSigType::CLOCK ||
+                skipped_clock_net_ids_.contains(net->getId())) {
+                continue;
+            }
+            if (seen.insert(net).second) {
+                router->addDirtyNet(net);
+                estimator->parasiticsInvalid(net);
+            }
+        }
+    }
+}
+
+void DesignSession::markGrClean() {
+    if (gr_initialized_) {
+        gr_clean_ = true;
+    }
+}
+
+void DesignSession::runFullGlobalRouting(bool attach_incremental_guard,
+                                         int min_congestion_iters) {
     reconnectSupplies();
     suspendIncrementalGr();
     auto* estimator = design_->getOpenRoad()->getEstimateParasitics();
     auto* resizer = design_->getResizer();
+    auto* router = design_->getGlobalRouter();
+    auto* sta = timing();
+    auto* network = sta->getDbNetwork();
+
     command({"estimate_parasitics", "-placement"});
-    design_->getGlobalRouter()->clear();
+    router->clear();
+    router->clearNetsToRoute();
+    skipped_clock_net_ids_.clear();
     configureRoutingLayers();
     if (inputs_.gr_adjustment >= 0.0) {
         command({"set_global_routing_layer_adjustment", "*",
                  std::to_string(inputs_.gr_adjustment)});
     }
-    const int gr_iters =
+    if (skip_clock_nets_in_gr_) {
+        for (auto* net : block()->getNets()) {
+            if (net->isSpecial() || net->getSigType().isSupply()) {
+                continue;
+            }
+            const bool is_clk =
+                net->getSigType() == odb::dbSigType::CLOCK ||
+                sta->isClock(network->dbToSta(net), sta->cmdMode());
+            if (is_clk) {
+                skipped_clock_net_ids_.insert(net->getId());
+                continue;
+            }
+            router->addNetToRoute(net);
+        }
+    }
+
+    const int base_iters =
         inputs_.gr_congestion_iterations > 0 ? inputs_.gr_congestion_iterations : 10;
-    command({"global_route", "-congestion_iterations", std::to_string(gr_iters),
-             "-allow_congestion"});
+    const int gr_iters = std::max(base_iters, min_congestion_iters);
+    command({"global_route", "-congestion_iterations",
+             std::to_string(gr_iters), "-allow_congestion"});
     command({"estimate_parasitics", "-global_routing"});
+
     gr_clean_ = true;
     if (attach_incremental_guard) {
         if (!block()->getRows().empty()) {
@@ -732,7 +972,7 @@ void DesignSession::runFullGlobalRouting(bool attach_incremental_guard) {
         }
         gr_initialized_ = true;
         gr_move_observer_ = std::make_unique<GrMoveObserver>(
-            block(), estimator, design_->getGlobalRouter(), gr_clean_);
+            block(), estimator, router, skipped_clock_net_ids_, gr_clean_);
         incremental_gr_guard_ =
             std::make_unique<est::IncrementalParasiticsGuard>(estimator);
     }
@@ -771,16 +1011,20 @@ void DesignSession::refreshPlacementQuick() {
     timing()->findRequireds();
 }
 
-void DesignSession::refreshFullGlobalRouting() {
+void DesignSession::refreshFullGlobalRouting(int min_congestion_iters) {
     if (inputs_.global_routing && !hasExtractedParasitics()) {
-        runFullGlobalRouting(/*attach_incremental_guard=*/true);
+        runFullGlobalRouting(/*attach_incremental_guard=*/true,
+                             min_congestion_iters);
     } else {
         refresh();
     }
 }
 
 void DesignSession::refresh() {
-    reconnectSupplies();
+    if (!gr_initialized_ || !gr_move_observer_ ||
+        gr_move_observer_->takeInstsCreated()) {
+        reconnectSupplies();
+    }
     auto* estimator = design_->getOpenRoad()->getEstimateParasitics();
     auto* resizer = design_->getResizer();
     if (hasExtractedParasitics()) {
@@ -793,6 +1037,7 @@ void DesignSession::refresh() {
         }
         if (gr_move_observer_) {
             gr_move_observer_->syncGeometryChanges();
+            (void)gr_move_observer_->takeDirtyClockNets();
         }
         resizer->updateParasiticsAndTiming();
     } else {

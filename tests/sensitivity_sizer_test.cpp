@@ -1,8 +1,12 @@
 // SPDX-FileCopyrightText: 2026 ICT, CAS
 // SPDX-License-Identifier: Apache-2.0
 
+#include "repair/area_recovery.h"
 #include "repair/sensitivity.h"
+#include "repair/cone_opt.h"
+#include "repair/setup_ops.h"
 #include "repair/setup.h"
+#include "actions/incremental_abacus.h"
 #include "actions/netlist.h"
 #include "actions/placement.h"
 #include "design_analysis.h"
@@ -882,6 +886,576 @@ endmodule
     EXPECT_EQ(block_->findInst("v1")->getMaster()->getName(), "VTBUF_L");
     EXPECT_EQ(block_->findInst("v2")->getMaster()->getName(), "VTBUF_L");
     EXPECT_EQ(block_->findInst("ff")->getMaster()->getName(), "DFF_X2");
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+    db_network_->checkAxioms();
+}
+
+// Verify ConeOptRepairer seamlessly falls back to buffering when an hourglass
+// throat driver is locked against resizing, and runs post-legalize recovery.
+TEST_F(SensitivitySizerTest,
+       ConeOptFallsBackToBufferingWhenDriverLocked) {
+    const std::string verilog = R"(
+module top(
+    input clk,
+    input in,
+    output out0,
+    output out1,
+    output out2,
+    output out3,
+    output out4,
+    output out5
+);
+  wire n_throat;
+  BUF_X1 throat (.A(in), .Z(n_throat));
+  BUF_X8 crit0 (.A(n_throat), .Z(out0));
+  BUF_X8 crit1 (.A(n_throat), .Z(out1));
+  BUF_X8 side2 (.A(n_throat), .Z(out2));
+  BUF_X8 side3 (.A(n_throat), .Z(out3));
+  BUF_X8 side4 (.A(n_throat), .Z(out4));
+  BUF_X8 side5 (.A(n_throat), .Z(out5));
+endmodule
+)";
+    readInlineVerilog("cone_opt_throat_buffer", verilog);
+
+    auto* throat = block_->findInst("throat");
+    ASSERT_NE(throat, nullptr);
+    // Lock throat + loads against resizing so pure sizing cannot fix n_throat;
+    // ConeOptRepairer must fall back to side-load isolation / buffer insertion!
+    throat->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+    for (const char* name : {"crit0", "crit1", "side2", "side3", "side4", "side5"}) {
+        block_->findInst(name)->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+    }
+    dialPortSlack("out0", -0.08e-9f);
+    dialPortSlack("out1", -0.08e-9f);
+    dialPortSlack("out2", +0.20e-9f);
+    dialPortSlack("out3", +0.20e-9f);
+    dialPortSlack("out4", +0.20e-9f);
+    dialPortSlack("out5", +0.20e-9f);
+    refreshTiming();
+
+    ecc::ConeOptRuntime cone_rt;
+    cone_rt.constraints = runtime_.constraints;
+    cone_rt.prepare = [&]() { ecc::legalizeRepairPlacement(block_, &dp_); };
+    cone_rt.place_new_instance = [](odb::dbInst* inst) {
+        if (inst) {
+            inst->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+        }
+    };
+
+    ecc::ConeOptOptions options;
+    options.common.tolerances.check_hold = false;
+    options.common.tolerances.check_drv = false;
+    options.final_legalize = true;
+
+    const auto res = ecc::ConeOptRepairer::run(
+        block_, sta_.get(), [&]() { refreshTiming(); }, &resizer_, options,
+        cone_rt);
+    ASSERT_TRUE(res.ok) << res.message;
+    EXPECT_GT(res.inserted_buffers, 0u);
+    EXPECT_GT(res.after.setup_wns, res.before.setup_wns);
+    EXPECT_GT(res.after.setup_tns, res.before.setup_tns);
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+    EXPECT_NO_THROW(dp_.checkPlacement(false));
+    db_network_->checkAxioms();
+}
+
+// Verify TnsBandPass stalled-window endpoint skipping jumps past a locked WNS
+// cone and harvests remaining secondary TNS cones via VT + Resize + Downsize.
+TEST_F(SensitivitySizerTest, ConeOptTnsEndpointSkipHarvestsSecondaryConesPastLockedWns) {
+    for (const auto* suffix : {"H", "L"}) {
+        readLiberty(std::string(ECC_SIZER_TEST_DATA_DIR) + "/repair_vt_" +
+                    suffix + ".lib");
+    }
+    ASSERT_TRUE(updateLib(lib_, std::string(ECC_SIZER_TEST_DATA_DIR) +
+                                    "/repair_vt.lef"));
+    const std::string verilog = R"(
+module top(
+    input clk,
+    input a,
+    input b,
+    output out_locked,
+    output out_fix0,
+    output out_fix1
+);
+  wire n_lock, n_sec;
+  BUF_X1 locked_drv (.A(a), .Z(n_lock));
+  BUF_X8 locked_ld (.A(n_lock), .Z(out_locked));
+
+  VTBUF_H sec_vt (.A(b), .Z(n_sec));
+  BUF_X1 sec_drv0 (.A(n_sec), .Z(out_fix0));
+  BUF_X1 sec_drv1 (.A(n_sec), .Z(out_fix1));
+endmodule
+)";
+    readInlineVerilog("cone_opt_endpoint_skip", verilog);
+
+    // Lock the -120ps WNS cone completely (net + instances do_not_touch) so WNS
+    // is strictly unfixable, while secondary -40ps cones are fixable!
+    block_->findInst("locked_drv")->setDoNotTouch(true);
+    block_->findInst("locked_ld")->setDoNotTouch(true);
+    block_->findNet("n_lock")->setDoNotTouch(true);
+
+    dialPortSlack("out_locked", -0.12e-9f);
+    dialPortSlack("out_fix0", -0.04e-9f);
+    dialPortSlack("out_fix1", -0.04e-9f);
+    refreshTiming();
+
+    ecc::ConeOptRuntime cone_rt;
+    cone_rt.constraints = runtime_.constraints;
+    cone_rt.prepare = [&]() { ecc::legalizeRepairPlacement(block_, &dp_); };
+
+    ecc::ConeOptOptions options;
+    options.common.vt_suffixes = {"_H", "_L"};
+    options.common.tolerances.check_hold = false;
+    options.common.tolerances.check_drv = false;
+    options.run_zero_disp_prepass = false;
+    options.run_wide_band = false; // Isolate TnsBandPass endpoint skipping directly.
+    options.run_tns_band = true;
+    options.run_wns_focus = false;
+    options.run_post_legalize_polish = false;
+
+    const auto res = ecc::ConeOptRepairer::run(
+        block_, sta_.get(), [&]() { refreshTiming(); }, &resizer_, options,
+        cone_rt);
+    ASSERT_TRUE(res.ok) << res.message;
+    EXPECT_GT(res.skipped_endpoints_peak, 0u);
+    EXPECT_GT(res.tns_band_commits, 0u);
+    EXPECT_GT(res.after.setup_tns, res.before.setup_tns);
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+    db_network_->checkAxioms();
+}
+
+// Verify ConeOptRepairer collapses a redundant 4-stage serial daisy-chain buffer
+// tree via Unbuffer / SuperNet TreeRebuffer and recovers large WNS jump.
+TEST_F(SensitivitySizerTest,
+       ConeOptCollapsesRedundantSerialBufferDaisyChain) {
+    const std::string verilog = R"(
+module top(
+    input clk,
+    input in_sig,
+    output out_crit,
+    output out_side0,
+    output out_side1
+);
+  wire n0, n1, n2, n3, n4;
+  BUF_X8 src_drv (.A(in_sig), .Z(n0));
+  BUF_X4 b1 (.A(n0), .Z(n1));
+  BUF_X4 b2 (.A(n1), .Z(n2));
+  BUF_X4 b3 (.A(n2), .Z(n3));
+  BUF_X4 b4 (.A(n3), .Z(n4));
+  BUF_X2 crit_sink (.A(n4), .Z(out_crit));
+  BUF_X2 side_sink0 (.A(n4), .Z(out_side0));
+  BUF_X2 side_sink1 (.A(n4), .Z(out_side1));
+endmodule
+)";
+    readInlineVerilog("cone_opt_daisy_unbuf", verilog);
+    block_->findInst("src_drv")->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+    block_->findInst("crit_sink")->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+    block_->findInst("side_sink0")->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+    block_->findInst("side_sink1")->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+
+    dialPortSlack("out_crit", -0.18e-9f);
+    dialPortSlack("out_side0", +0.25e-9f);
+    dialPortSlack("out_side1", +0.25e-9f);
+    refreshTiming();
+
+    ecc::ConeOptRuntime cone_rt;
+    cone_rt.constraints = runtime_.constraints;
+    cone_rt.prepare = [&]() { ecc::legalizeRepairPlacement(block_, &dp_); };
+    cone_rt.place_new_instance = [](odb::dbInst* inst) {
+        if (inst) {
+            inst->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+        }
+    };
+
+    ecc::ConeOptOptions options;
+    options.common.tolerances.check_hold = false;
+    options.common.tolerances.check_drv = false;
+    options.final_legalize = true;
+
+    const auto res = ecc::ConeOptRepairer::run(
+        block_, sta_.get(), [&]() { refreshTiming(); }, &resizer_, options,
+        cone_rt);
+    ASSERT_TRUE(res.ok) << res.message;
+    EXPECT_GT(res.unbuffered_nets + res.tree_rebuffers, 0u);
+    EXPECT_LT(res.net_buffer_delta, 0);
+    EXPECT_GT(res.after.setup_wns, res.before.setup_wns + 0.08e-9f);
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+    EXPECT_NO_THROW(dp_.checkPlacement(false));
+    db_network_->checkAxioms();
+}
+
+// Verify 64-bit truth-table symmetry prover (1-pin NAND2 + 2-pin AOI22) and
+// local boolean restructuring (double-inverter bypass + associative late push).
+TEST_F(SensitivitySizerTest,
+       ConeOptTruthTableSymmetryAndLocalLogicRestructuring) {
+    const std::string verilog = R"(
+module top(
+    input clk,
+    input late_in,
+    input early_a,
+    input early_b,
+    output out_y
+);
+  wire n_late, n_mid, n_inv1, n_inv2;
+  BUF_X4 d_late (.A(late_in), .Z(n_late));
+  AND2_X2 g1 (.A1(n_late), .A2(early_a), .ZN(n_mid));
+  AND2_X2 g2 (.A1(n_mid), .A2(early_b), .ZN(n_inv1));
+  INV_X2 i1 (.A(n_inv1), .ZN(n_inv2));
+  INV_X2 i2 (.A(n_inv2), .ZN(out_y));
+endmodule
+)";
+    readInlineVerilog("cone_opt_logic_restruct", verilog);
+
+    // Check PinSymmetryCache on Nangate45 NAND2_X1 (1-pin) & AOI22_X1 (2-pin group):
+    ecc::setup_ops::PinSymmetryCache sym_cache;
+    auto* nand_m = lib_->findMaster("NAND2_X1");
+    auto* aoi22_m = lib_->findMaster("AOI22_X1");
+    ASSERT_NE(nand_m, nullptr);
+    ASSERT_NE(aoi22_m, nullptr);
+    const auto& nand_syms =
+        sym_cache.symmetries(db_network_->libertyCell(db_network_->dbToSta(nand_m)));
+    const auto& aoi22_syms =
+        sym_cache.symmetries(db_network_->libertyCell(db_network_->dbToSta(aoi22_m)));
+    EXPECT_FALSE(nand_syms.empty());
+    bool has_group2_sym = false;
+    for (const auto& sp : aoi22_syms) {
+        if (sp.count == 2) {
+            has_group2_sym = true;
+        }
+    }
+    EXPECT_TRUE(has_group2_sym);
+
+    // Delay late_in relative to early_a/early_b and lock sizes so restructuring fires!
+    auto* sdc = sta_->cmdMode()->sdc();
+    auto* clk = sdc->findClock("clk");
+    ASSERT_NE(clk, nullptr);
+    sta_->setInputDelay(db_network_->dbToSta(block_->findBTerm("late_in")),
+                        sta::RiseFallBoth::riseFall(), clk,
+                        sta::RiseFall::rise(), nullptr, false, false,
+                        sta::MinMaxAll::all(), true, 0.35e-9f, sdc);
+    block_->findInst("d_late")->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+    dialPortSlack("out_y", -0.10e-9f);
+    refreshTiming();
+
+    ecc::ConeOptRuntime cone_rt;
+    cone_rt.constraints = runtime_.constraints;
+    cone_rt.prepare = [&]() { ecc::legalizeRepairPlacement(block_, &dp_); };
+    cone_rt.place_new_instance = [](odb::dbInst* inst) {
+        if (inst) {
+            inst->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+        }
+    };
+
+    ecc::ConeOptOptions options;
+    options.common.tolerances.check_hold = false;
+    options.common.tolerances.check_drv = false;
+    options.final_legalize = true;
+
+    const auto res = ecc::ConeOptRepairer::run(
+        block_, sta_.get(), [&]() { refreshTiming(); }, &resizer_, options,
+        cone_rt);
+    ASSERT_TRUE(res.ok) << res.message;
+    EXPECT_GT(res.logic_restructures, 0u);
+    EXPECT_GT(res.after.setup_wns, res.before.setup_wns + 0.04e-9f);
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+    db_network_->checkAxioms();
+}
+
+// Verify EcoTransaction rollback leaves netlist & STA slacks 100% identical
+// across PinSwap, Unbuffer, and CloneGate mutations.
+TEST_F(SensitivitySizerTest, ConeOptTopologicalOperatorsEcoRollbackCleanliness) {
+    const std::string verilog = R"(
+module top(
+    input clk,
+    input a,
+    input b,
+    output y0,
+    output y1
+);
+  wire n_nand, n_buf;
+  NAND2_X2 u_nand (.A1(a), .A2(b), .ZN(n_nand));
+  BUF_X2 u_buf (.A(n_nand), .Z(n_buf));
+  BUF_X4 l0 (.A(n_buf), .Z(y0));
+  BUF_X4 l1 (.A(n_buf), .Z(y1));
+endmodule
+)";
+    readInlineVerilog("cone_opt_eco_rollback", verilog);
+    dialPortSlack("y0", -0.05e-9f);
+    dialPortSlack("y1", -0.05e-9f);
+    refreshTiming();
+
+    const size_t orig_insts = block_->getInsts().size();
+    const size_t orig_nets = block_->getNets().size();
+    const float orig_wns = float(sta_->worstSlack(sta::MinMax::max()));
+
+    // 1. Rollback PinSwap + CloneGate:
+    {
+        ecc::EcoTransaction tx(block_);
+        auto* u_nand = block_->findInst("u_nand");
+        ecc::setup_ops::PinSwapPlan psp;
+        psp.inst = u_nand;
+        psp.count = 1;
+        psp.pin_pairs[0] = {u_nand->findITerm("A1"), u_nand->findITerm("A2")};
+        ASSERT_TRUE(ecc::setup_ops::applyPinSwap(sta_.get(), psp));
+
+        auto* u_buf = block_->findInst("u_buf");
+        ecc::setup_ops::UnbufferPlan ubp;
+        ubp.buffer_inst = u_buf;
+        ubp.survivor_net = block_->findNet("n_nand");
+        ubp.removed_net = block_->findNet("n_buf");
+        ASSERT_TRUE(ecc::setup_ops::applyUnbuffer(sta_.get(), ubp));
+
+        ecc::setup_ops::CloneGatePlan cgp;
+        cgp.orig_inst = u_nand;
+        cgp.orig_net = block_->findNet("n_nand");
+        cgp.orig_master = u_nand->getMaster();
+        cgp.clone_master = u_nand->getMaster();
+        cgp.clone_loc = {2000, 2000};
+        cgp.moved_loads = {block_->findInst("l1")->findITerm("A")};
+        ASSERT_NE(ecc::setup_ops::applyCloneGate(sta_.get(), cgp, "u_clone",
+                                               "n_clone"),
+                  nullptr);
+        refreshTiming();
+        tx.rollback();
+    }
+    refreshTiming();
+    EXPECT_EQ(block_->getInsts().size(), orig_insts);
+    EXPECT_EQ(block_->getNets().size(), orig_nets);
+    EXPECT_NEAR(float(sta_->worstSlack(sta::MinMax::max())), orig_wns, 1e-13f);
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+    db_network_->checkAxioms();
+}
+
+// Verify IncrementalAbacus handles fixed obstacles splitting rows into subrows,
+// resizeCell (zero-disp fast path & cluster collapse), insertCell, moveCell,
+// removeCell, and nested rollback paired with EcoTransaction (including OpenDB
+// dbInst::destroy + undoEco pointer rebinding!), passing Opendp checkPlacement.
+TEST_F(SensitivitySizerTest, IncrementalAbacusLifecycleAndNestedEcoRollback) {
+    const std::string verilog = R"(
+module top(
+    input clk,
+    input a,
+    output y0,
+    output y1,
+    output y2,
+    output y3
+);
+  wire n0, n1, n2;
+  BUF_X1 u0 (.A(a), .Z(n0));
+  BUF_X1 u1 (.A(n0), .Z(n1));
+  BUF_X1 u2 (.A(n1), .Z(n2));
+  BUF_X1 u3 (.A(n2), .Z(y0));
+  BUF_X1 u_fix (.A(a), .Z(y1));
+  BUF_X1 u4 (.A(n0), .Z(y2));
+  BUF_X1 u5 (.A(n1), .Z(y3));
+endmodule
+)";
+    readInlineVerilog("inc_abacus", verilog);
+
+    auto* site = lib_->findMaster("BUF_X1")->getSite();
+    const int sw = static_cast<int>(site->getWidth());
+    const int sh = static_cast<int>(site->getHeight());
+
+    auto* u0 = block_->findInst("u0");
+    auto* u1 = block_->findInst("u1");
+    auto* u2 = block_->findInst("u2");
+    auto* u3 = block_->findInst("u3");
+    auto* u_fix = block_->findInst("u_fix");
+    auto* u4 = block_->findInst("u4");
+    auto* u5 = block_->findInst("u5");
+    ASSERT_NE(u0, nullptr);
+    ASSERT_NE(u_fix, nullptr);
+
+    // Pack u0, u1, u2 tightly at row 0 sites [0..), put a FIXED obstacle u_fix
+    // right next to them splitting row 0 into two subrows, and u3/u4/u5 nearby.
+    const int w1 = static_cast<int>(u0->getMaster()->getWidth());
+    u0->setOrient(odb::dbOrientType::R0);
+    u0->setLocation(0, 0);
+    u0->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+    u1->setOrient(odb::dbOrientType::R0);
+    u1->setLocation(w1, 0);
+    u1->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+    u2->setOrient(odb::dbOrientType::R0);
+    u2->setLocation(2 * w1, 0);
+    u2->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+    u_fix->setOrient(odb::dbOrientType::R0);
+    u_fix->setLocation(4 * w1, 0);
+    u_fix->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+    u3->setOrient(odb::dbOrientType::R0);
+    u3->setLocation(10 * w1, 0);
+    u3->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+    u4->setOrient(odb::dbOrientType::MX);
+    u4->setLocation(0, sh);
+    u4->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+    u5->setOrient(odb::dbOrientType::MX);
+    u5->setLocation(w1, sh);
+    u5->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+    EXPECT_NO_THROW(dp_.checkPlacement(false));
+
+    ecc::IncrementalAbacus ab;
+    ASSERT_TRUE(ab.init(block_));
+    EXPECT_TRUE(ab.active());
+    EXPECT_TRUE(ab.verifyLegal());
+    // Row 0 split by u_fix -> at least 21 subrows total across 20 rows.
+    EXPECT_GE(ab.numSubrows(), 21);
+
+    auto* buf_x8 = lib_->findMaster("BUF_X8");
+    auto* buf_x2 = lib_->findMaster("BUF_X2");
+    ASSERT_NE(buf_x8, nullptr);
+    ASSERT_NE(buf_x2, nullptr);
+
+    // 1. Committed resize causing cluster collapse + row hop (u0, u1, u2 packed
+    //    between x=0 and fixed u_fix at 4*w1; upsizing u1 to BUF_X8 exceeds
+    //    subrow 0 capacity and must cleanly hop to row 1!).
+    {
+        ecc::EcoTransaction tx(block_);
+        ab.beginTx();
+        ASSERT_TRUE(u1->swapMaster(buf_x8));
+        ASSERT_TRUE(ab.resizeCell(u1, static_cast<int>(buf_x8->getWidth())));
+        // Also test zero-disp upsize on u3 (plenty of right whitespace):
+        int u3x0 = 0, u3y0 = 0;
+        u3->getLocation(u3x0, u3y0);
+        ASSERT_TRUE(u3->swapMaster(buf_x2));
+        ASSERT_TRUE(ab.resizeCell(u3, static_cast<int>(buf_x2->getWidth())));
+        std::vector<odb::dbInst*> moved;
+        ab.applyPendingToDb(&moved);
+        EXPECT_GT(moved.size(), 0u);
+        int u3x1 = 0, u3y1 = 0;
+        u3->getLocation(u3x1, u3y1);
+        EXPECT_EQ(u3x0, u3x1);
+        EXPECT_EQ(u3y0, u3y1);
+        EXPECT_TRUE(ab.verifyLegal());
+        EXPECT_NO_THROW(dp_.checkPlacement(false));
+        ab.commitTx();
+        tx.commit();
+    }
+
+    // 2. Nested transaction with insertCell + removeCell (dbInst::destroy) +
+    //    moveCell, followed by rollback (tests OpenDB undoEco pointer rebind!).
+    int u0x_before = 0, u0y_before = 0;
+    int u2x_before = 0, u2y_before = 0;
+    u0->getLocation(u0x_before, u0y_before);
+    u2->getLocation(u2x_before, u2y_before);
+    const size_t n_before = block_->getInsts().size();
+    {
+        ecc::EcoTransaction tx(block_);
+        ab.beginTx();
+
+        // Destroy u2 (unbuffer-like deletion) and create 2 new buffers:
+        ASSERT_TRUE(ab.removeCell(u2));
+        odb::dbInst::destroy(u2);
+
+        auto* nb1 = odb::dbInst::create(block_, buf_x2, "ab_nb1");
+        auto* nb2 = odb::dbInst::create(block_, buf_x2, "ab_nb2");
+        ASSERT_NE(nb1, nullptr);
+        ASSERT_NE(nb2, nullptr);
+        ASSERT_TRUE(ab.insertCell(nb1, 0, 0));
+        ASSERT_TRUE(ab.insertCell(nb2, sw, 0));
+        ASSERT_TRUE(ab.moveCell(u0, 2 * sw, sh));
+        ab.applyPendingToDb();
+        EXPECT_TRUE(ab.verifyLegal());
+        EXPECT_NO_THROW(dp_.checkPlacement(false));
+
+        // Roll back OpenDB ECO first, then IncrementalAbacus:
+        tx.rollback();
+        ab.rollbackTx();
+    }
+    EXPECT_EQ(block_->getInsts().size(), n_before);
+    EXPECT_TRUE(ab.verifyLegal());
+    EXPECT_NO_THROW(dp_.checkPlacement(false));
+
+    auto* u2_restored = block_->findInst("u2");
+    ASSERT_NE(u2_restored, nullptr);
+    int u0x_after = 0, u0y_after = 0;
+    int u2x_after = 0, u2y_after = 0;
+    u0->getLocation(u0x_after, u0y_after);
+    u2_restored->getLocation(u2x_after, u2y_after);
+    EXPECT_EQ(u0x_after, u0x_before);
+    EXPECT_EQ(u0y_after, u0y_before);
+    EXPECT_EQ(u2x_after, u2x_before);
+    EXPECT_EQ(u2y_after, u2y_before);
+
+    // 3. Subsequent resize on the restored `u2_restored` pointer MUST work
+    //    seamlessly via IncrementalAbacus::flushPendingRebinds()!
+    {
+        ecc::EcoTransaction tx(block_);
+        ab.beginTx();
+        ASSERT_TRUE(u2_restored->swapMaster(buf_x2));
+        ASSERT_TRUE(
+            ab.resizeCell(u2_restored, static_cast<int>(buf_x2->getWidth())));
+        ab.applyPendingToDb();
+        EXPECT_TRUE(ab.verifyLegal());
+        EXPECT_NO_THROW(dp_.checkPlacement(false));
+        ab.commitTx();
+        tx.commit();
+    }
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+}
+
+// Verify AreaRecoveryRepairer shrinks positive-slack oversized gates, trims
+// timing-wasteful overdriven gates, deletes redundant positive-slack buffers,
+// releases subrow utilization in IncrementalAbacus, and never regresses WNS/DRV.
+TEST_F(SensitivitySizerTest,
+       AreaRecoveryDownsizesOverdriveAndDeletesRedundantBuffer) {
+    const std::string verilog = R"(
+module top(
+    input clk,
+    input a,
+    input b,
+    output y_crit,
+    output y_slack,
+    output y_od
+);
+  wire c0, c1, s0, s1, o0, o1;
+  // Critical negative-slack path (must NOT regress):
+  BUF_X2 u_c0 (.A(a), .Z(c0));
+  BUF_X2 u_c1 (.A(c0), .Z(c1));
+  BUF_X4 u_c2 (.A(c1), .Z(y_crit));
+
+  // Slack-rich path with oversized NAND2_X4 + redundant BUF_X4:
+  NAND2_X4 u_s0 (.A1(a), .A2(b), .ZN(s0));
+  BUF_X4 u_s_buf (.A(s0), .Z(s1));
+  INV_X1 u_s_end (.A(s1), .ZN(y_slack));
+
+  // Negative-slack path with massively overdriven BUF_X32 driving tiny INV_X1
+  // after a weak BUF_X1 (shrinking BUF_X32 speeds up u_o0 AND saves area!):
+  BUF_X1 u_o0 (.A(b), .Z(o0));
+  BUF_X32 u_o_big (.A(o0), .Z(o1));
+  INV_X1 u_o_end (.A(o1), .ZN(y_od));
+endmodule
+)";
+    readInlineVerilog("area_recovery", verilog);
+    dialPortSlack("y_crit", -0.05e-9f);
+    dialPortSlack("y_od", -0.04e-9f);
+    dialPortSlack("y_slack", 0.50e-9f);
+    refreshTiming();
+
+    ecc::IncrementalAbacus ab;
+    ASSERT_TRUE(ab.init(block_));
+    const double util_before = ab.averageSubrowUtilization();
+    const size_t insts_before = block_->getInsts().size();
+    const float wns_before = float(sta_->worstSlack(sta::MinMax::max()));
+
+    ecc::AreaRecoveryOptions opts;
+    opts.slack_floor = 45e-12f;
+    opts.drv_cushion = 0.80f;
+    ecc::AreaRecoveryRuntime rt;
+    rt.base = runtime_;
+    rt.abacus = &ab;
+    rt.refresh = [&](bool) { refreshTiming(); };
+
+    const auto res =
+        ecc::AreaRecoveryRepairer::run(block_, sta_.get(), opts, rt);
+    ASSERT_TRUE(res.ok) << res.message;
+    EXPECT_LT(res.area_after, res.area_before);
+    EXPECT_LT(ab.averageSubrowUtilization(), util_before);
+    EXPECT_GT(res.area_resized, 0u);
+    EXPECT_GT(res.overdrive_resized, 0u);
+    EXPECT_GT(res.deleted_buffers, 0u);
+    EXPECT_LT(block_->getInsts().size(), insts_before);
+    EXPECT_GE(float(sta_->worstSlack(sta::MinMax::max())), wns_before - 1e-12f);
+    EXPECT_TRUE(ab.verifyLegal());
+    EXPECT_NO_THROW(dp_.checkPlacement(false));
     EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
     db_network_->checkAxioms();
 }

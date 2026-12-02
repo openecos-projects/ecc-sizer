@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace ord {
@@ -76,9 +78,12 @@ class DesignSession {
     void refresh();
     void refreshTimingOnly();
     void refreshPlacementQuick();
-    void refreshFullGlobalRouting();
+    void refreshFullGlobalRouting(int min_congestion_iters = 0);
     void suspendIncrementalGr();
     void resumeIncrementalGr();
+    void markInstancesDirtyForIncrementalGr(const std::vector<odb::dbInst*>& insts);
+    void markGrClean();
+    void setSkipClockNetsInGr(bool skip) { skip_clock_nets_in_gr_ = skip; }
     bool isGrClean() const { return gr_clean_ && gr_initialized_; }
     void prepareForOpenRoadRepair();
     void reconnectSupplies();
@@ -86,17 +91,20 @@ class DesignSession {
 
   private:
     void configureRoutingLayers();
-    void runFullGlobalRouting(bool attach_incremental_guard);
+    void runFullGlobalRouting(bool attach_incremental_guard,
+                              int min_congestion_iters = 0);
     class GrMoveObserver;
     std::unique_ptr<ord::Tech> tech_;
     std::unique_ptr<ord::Design> design_;
     std::unique_ptr<GrMoveObserver> gr_move_observer_;
     std::unique_ptr<est::IncrementalParasiticsGuard> incremental_gr_guard_;
+    std::unordered_set<uint32_t> skipped_clock_net_ids_;
     DesignInputs inputs_;
     bool script_spef_ = false;
     bool gr_initialized_ = false;
     bool gr_clean_ = false;
     bool opendp_grid_initialized_ = false;
+    bool skip_clock_nets_in_gr_ = true;
     unsigned baseline_missing_supplies_ = 0;
 };
 

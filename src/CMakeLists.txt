@@ -14,10 +14,13 @@ include_directories(${OPENROAD_HOME}/sta ${OPENROAD_HOME}/sta/include/sta
 
 # Repair algorithms depend on OpenDB/STA and edit primitives, not cell sizing.
 set(SOURCES
-    actions/netlist.cpp actions/placement.cpp special_net.cpp lef_layer_rc.cpp
+    actions/netlist.cpp actions/placement.cpp actions/incremental_abacus.cpp
+    special_net.cpp lef_layer_rc.cpp
     repair/config.cpp design_analysis.cpp algorithms/vt_groups.cpp algorithms/cell_candidates.cpp
     algorithms/delay_penalty.cpp
-    repair/drv.cpp repair/setup.cpp repair/sensitivity.cpp repair/buffer.cpp
+    repair/drv.cpp repair/setup.cpp repair/sensitivity.cpp
+    repair/area_recovery.cpp
+    repair/setup_ops.cpp repair/cone_opt.cpp repair/buffer.cpp
     algorithms/path.cpp algorithms/pbbi.cpp algorithms/van_ginneken.cpp algorithms/vg_cuda.cpp
     algorithms/gobi.cpp algorithms/gobi_cuda.cpp)
 

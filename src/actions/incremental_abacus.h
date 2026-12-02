@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: Apache-2.0
+// Incremental cluster-based Abacus legalizer for ECO sizing & buffering.
+// Adapted from incremental Abacus cluster collapse/delete/insert (Xueyan Zhao,
+// DREAMPlace contest/layer_assignment/abacus.{h,cpp}), extended to OpenDB
+// multi-subrow obstacle grids, exact integer site-grid alignment, and
+// O(touched-subrows) nested transaction rollback synchronized with EcoTransaction.
+#pragma once
+
+#include <cstddef>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "odb/db.h"
+#include "odb/dbTypes.h"
+
+namespace ecc {
+
+class IncrementalAbacus {
+  public:
+    IncrementalAbacus() = default;
+
+    // Initialize subrow grid and cell clusters from current OpenDB block.
+    // Returns false if the block has unsupported geometry (regions, blockages,
+    // multi-row movable cells, or non-uniform rows) so callers fall back cleanly
+    // to full legalizeRepairPlacement().
+    bool init(odb::dbBlock* block,
+              const std::vector<odb::dbInst*>& protected_instances = {});
+
+    bool active() const { return active_; }
+    int siteWidth() const { return site_w_; }
+    int siteHeight() const { return site_h_; }
+    int numRows() const { return num_rows_; }
+    int numSubrows() const { return static_cast<int>(subrows_.size()); }
+
+    // Nested transaction stack mirroring EcoTransaction::begin/commit/rollback.
+    void beginTx();
+    void commitTx();
+    void rollbackTx();
+
+    // Incremental ECO placement operations (all operate in O(touched cluster)):
+    //   - insertCell: place a newly created movable instance near (target_x, target_y)
+    //   - resizeCell: update width after swapMaster (0-disp fast path if space fits)
+    //   - removeCell: remove a deleted movable instance without disturbing neighbors
+    //   - moveCell  : relocate an existing movable instance near (target_x, target_y)
+    // Returns false only if no subrow on the chip has enough free sites.
+    bool insertCell(odb::dbInst* inst, int target_x_dbu, int target_y_dbu);
+    bool resizeCell(odb::dbInst* inst, int new_width_dbu);
+    bool removeCell(odb::dbInst* inst);
+    bool moveCell(odb::dbInst* inst, int target_x_dbu, int target_y_dbu);
+
+    // Flush ONLY cells whose (x, y, orient, status) changed since the last flush
+    // into OpenDB (must be called inside the active EcoTransaction).
+    // Returns number of OpenDB instances whose geometry actually moved.
+    unsigned applyPendingToDb(std::vector<odb::dbInst*>* moved_insts = nullptr);
+
+    // Clear pending dirty list without writing (called automatically on rollback).
+    void clearPending() { pending_cells_.clear(); }
+
+    // Fast O(N) legality invariant audit (exact site bounds, zero overlaps,
+    // all alive cells placed, zero overflow failures).
+    bool verifyLegal();
+
+    // Diagnostics & density-awareness queries for AreaRecovery.
+    double subrowUtilization(odb::dbInst* inst);
+    double averageSubrowUtilization() const;
+    unsigned totalMovedCells() const { return total_moved_cells_; }
+    double maxDisplacementDbu() const { return max_disp_dbu_; }
+
+  private:
+    struct CellRec {
+        odb::dbInst* inst = nullptr;
+        std::string name;       // stable OpenDB name captured while live
+        int target_sx = 0;      // preferred site x (relative to base_x_)
+        int target_row = 0;     // preferred row index (relative to base_y_)
+        int sw = 0;             // width in site units
+        int cur_subrow = -1;    // subrow index, or -1 if unplaced/removed
+        int cur_sx = 0;         // legal site x (relative to base_x_)
+        bool alive = false;
+    };
+
+    struct Cluster {
+        int sx = 0;             // integer site x
+        int sw = 0;             // total width in sites
+        double e = 0.0;         // total cell count/weight
+        double q = 0.0;         // quadratic linear term
+        int begin_idx = 0;      // [begin_idx, end_idx) in Subrow::cells
+        int end_idx = 0;
+    };
+
+    struct Subrow {
+        int id = 0;
+        int row_idx = 0;
+        int y_dbu = 0;
+        odb::dbOrientType orient = odb::dbOrientType::R0;
+        int sx_min = 0;
+        int sx_max = 0;
+        int used_sites = 0;
+        std::vector<int> cells;       // cell_ids ordered left-to-right (non-overlapping)
+        std::vector<Cluster> clusters;
+    };
+
+    struct TxFrame {
+        std::unordered_map<int, Subrow> saved_subrows;
+        std::unordered_map<int, CellRec> saved_cells;
+        std::vector<std::pair<odb::dbInst*, int>> saved_inst_map;
+        std::vector<std::pair<int, std::string>> removed_cells;
+        size_t orig_num_cells = 0;
+        bool saved_overflow_failed = false;
+    };
+
+    void flushPendingRebinds();
+    void touchSubrow(int sr_id);
+    void touchCell(int cid);
+    void touchInstMap(odb::dbInst* inst);
+
+    // Evaluate inserting cell `cid` into subrow `sr_id` (trial or commit).
+    // When `is_trial == true`, `sr_id` and `cells_` are NOT mutated.
+    // Returns incremental quadratic displacement cost (or +inf if infeasible).
+    double placeCellInSubrow(int cid, int sr_id, bool is_trial,
+                             bool prefer_sparse);
+
+    // Remove cell `cid` from its current subrow without shifting other cells.
+    void detachCellFromSubrow(int cid);
+
+    // Rebuild exact legal clusters for a subrow from scratch (used only on
+    // subrow init or when collapsing an in-place width growth).
+    void collapseSubrowCells(int sr_id, bool record_pending);
+
+    // Find best feasible subrow near (target_sx, target_row). Returns -1 if none.
+    int selectBestSubrow(int cid, bool prefer_sparse, int preferred_sr = -1);
+
+    // Verify a single subrow has zero overlaps and exact bounds.
+    bool verifySubrow(int sr_id) const;
+
+    bool active_ = false;
+    odb::dbBlock* block_ = nullptr;
+    odb::dbSite* site_ = nullptr;
+    int site_w_ = 0;
+    int site_h_ = 0;
+    int base_x_ = 0;
+    int base_y_ = 0;
+    int num_rows_ = 0;
+    int max_sites_ = 0;
+
+    std::vector<Subrow> subrows_;
+    std::vector<std::vector<int>> row_to_subrows_;
+    std::vector<CellRec> cells_;
+    std::unordered_map<odb::dbInst*, int> inst_to_id_;
+    std::vector<TxFrame> tx_stack_;
+    std::vector<int> pending_cells_;
+    std::vector<std::pair<int, std::string>> pending_rebind_;
+    bool overflow_failed_ = false;
+
+    unsigned total_moved_cells_ = 0;
+    double max_disp_dbu_ = 0.0;
+};
+
+} // namespace ecc

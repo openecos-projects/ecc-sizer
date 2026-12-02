@@ -403,7 +403,7 @@ read_spef {{{spef}}}
         self.assertTrue((self.work / "preplace_out.def.gz").is_file())
         self.assertTrue((self.work / "preplace_out.v.gz").is_file())
 
-        # 4. Default ECC Post-CTS setup flow (sens-setup, ord-design, path, legalize).
+        # 4. Default ECC Post-CTS setup flow (fwd-slew, ord-design, cone-opt, legalize).
         setup_cmd = self.work / "setup.cmd_file"
         setup_cmd.write_text(
             f"-useOpenSTA\n"
@@ -420,12 +420,13 @@ read_spef {{{spef}}}
             f"-dp_padding 1\n"
         )
         output = self.run_sizer("-env", "design.env_file", "-f", "setup.cmd_file")
-        self.assertLess(output.index("Starting sens-setup"),
+        self.assertLess(output.index("Starting fwd-slew"),
                         output.index("Starting ord-design"))
         self.assertLess(output.index("Starting ord-design"),
-                        output.index("Starting path"))
-        self.assertLess(output.index("Starting path"),
+                        output.index("Starting cone-opt"))
+        self.assertLess(output.index("Starting cone-opt"),
                         output.index("Starting legalize"))
+        self.assertIn("ConeOpt summary:", output)
         self.assertTrue((self.work / "setup_out.def.gz").is_file())
         self.assertTrue((self.work / "setup_out.v.gz").is_file())
 
