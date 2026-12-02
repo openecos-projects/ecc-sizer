@@ -5626,15 +5626,16 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 inspect(result.after, &raw_wns);
             }
 
-            // Pass-2 Final Legalization Check + Authoritative GR Verification:
-            // When IncrementalAbacus is active & legal, skip destructive
-            // full-chip prepare() completely!
+            // Pass-2 Final Legalization Check:
+            // When IncrementalAbacus is active & legal, live placement and
+            // incremental GR guides are already synchronized — skip full-chip
+            // prepare() and redundant full-chip global_route completely!
             if (pass2_parent) {
                 const bool abacus_legal_p2 =
                     inc_abacus.active() && inc_abacus.verifyLegal();
-                if (any_displacement_edits) {
+                if (any_displacement_edits && !abacus_legal_p2) {
                     EcoTransaction p2_leg_tx(block);
-                    if (!abacus_legal_p2) {
+                    {
                         ScopedTimer ltimer{result.legalize_ms};
                         if (runtime.suspend_incremental_gr) {
                             runtime.suspend_incremental_gr();
@@ -5708,6 +5709,19 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         inspect(result.after, &raw_wns);
                     }
                 } else {
+                    if (any_displacement_edits && abacus_legal_p2) {
+                        const double dbu = std::max(
+                            1.0, double(block->getDbUnitsPerMicron()));
+                        spdlog::info(
+                            "ConeOpt Pass-2 committed (abacus_legal=true, "
+                            "incremental_gr=true, moved={}, max_disp={:.2f}um, "
+                            "WNS {:.4f}->{:.4f}ns, TNS {:.2f}->{:.2f}ns)",
+                            inc_abacus.totalMovedCells(),
+                            inc_abacus.maxDisplacementDbu() / dbu,
+                            double(pre_p2_wns) * 1e9, double(raw_wns) * 1e9,
+                            double(pre_p2_tns) * 1e9,
+                            double(result.after.setup_tns) * 1e9);
+                    }
                     pass2_parent->commit();
                     if (pass2_atx) {
                         pass2_atx->commit();
