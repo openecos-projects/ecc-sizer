@@ -1508,7 +1508,9 @@ bool applyUnbuffer(sta::dbSta* sta, const UnbufferPlan& plan) {
     return true;
 }
 
-std::vector<UnbufferMove> probeUnbufferMoves(
+// Pre-GR Pass-1 Unbuffer helper (preserves exact Pass-1 behavior before
+// mid-flow authoritative GR-25 settles congestion parasitics):
+static std::vector<UnbufferMove> probePreGrUnbufferMoves(
     DesignAnalysis& analysis, CellCandidates& cells, sta::dbSta* sta,
     const NetState& buf_out_state,
     const std::unordered_map<odb::dbNet*, const NetState*>& net_to_state,
@@ -1589,13 +1591,13 @@ std::vector<UnbufferMove> probeUnbufferMoves(
         }
     }
 
-    // Current STA arrival delta from up_state.driver to each load on out_net:
     auto* up_drvr_v =
         sta->graph()->pinDrvrVertex(network->dbToSta(up_state.driver));
     if (!up_drvr_v) {
         return out;
     }
-    const float at_up_out = fastVertexMaxArrival(sta, up_drvr_v, sta::RiseFallBoth::riseFall());
+    const float at_up_out =
+        fastVertexMaxArrival(sta, up_drvr_v, sta::RiseFallBoth::riseFall());
     if (!std::isfinite(at_up_out)) {
         return out;
     }
@@ -1618,7 +1620,6 @@ std::vector<UnbufferMove> probeUnbufferMoves(
     int ux = 0, uy = 0, bx = 0, by = 0;
     up_inst->getLocation(ux, uy);
     buf_inst->getLocation(bx, by);
-    // Estimate wire resistance per DBU from out_net / in_net Elmore:
     double r_per_dbu = 0.0;
     {
         float elm = 0.0f;
@@ -1667,9 +1668,6 @@ std::vector<UnbufferMove> probeUnbufferMoves(
                : at_up_out;
         out_cur_sub_delay[i] = std::max(0.0f, at_l - at_up_out);
     }
-    // Include ALL sibling loads on in_net inside before_active_min / after_min
-    // so unbuffering NEVER deletes an active isolation buffer protecting a
-    // critical sibling!
     struct SibLoad {
         float real_s = 0.0f;
         float act_s = 0.0f;
@@ -1743,7 +1741,6 @@ std::vector<UnbufferMove> probeUnbufferMoves(
             continue;
         }
 
-        // Upstream cap penalty if up_inst was resized:
         double dd_up_prev = 0.0;
         std::vector<std::pair<odb::dbNet*, float>> up_cap_deltas;
         if (uc != &up_orig && !up_orig.cell->hasSequentials()) {
@@ -1859,6 +1856,658 @@ std::vector<UnbufferMove> probeUnbufferMoves(
         mv.touched_nets = {in_net, out_net};
         mv.upstream_cap_deltas = std::move(up_cap_deltas);
         out.push_back(std::move(mv));
+    }
+    return out;
+}
+
+std::vector<UnbufferMove> probeUnbufferMoves(
+    DesignAnalysis& analysis, CellCandidates& cells, sta::dbSta* sta,
+    const NetState& buf_out_state,
+    const std::unordered_map<odb::dbNet*, const NetState*>& net_to_state,
+    const std::function<float(odb::dbObject*, float)>& active_load_slack,
+    const RepairCommonOptions& common, float wns_guard_floor,
+    bool post_gr_focus) {
+    if (!post_gr_focus) {
+        return probePreGrUnbufferMoves(analysis, cells, sta, buf_out_state,
+                                       net_to_state, active_load_slack, common,
+                                       wns_guard_floor);
+    }
+    std::vector<UnbufferMove> out;
+    if (!common.actions.buffer || !buf_out_state.driver || !sta->graph()) {
+        return out;
+    }
+    auto* buf_inst = buf_out_state.driver->getInst();
+    if (!buf_inst || buf_inst->isFixed() || buf_inst->isDoNotTouch() ||
+        analysis.resizeExcluded(buf_inst) || hasHierarchicalPins(buf_inst)) {
+        return out;
+    }
+    auto* network = sta->getDbNetwork();
+    const auto* buf_cell = network->libertyCell(buf_inst);
+    if (!buf_cell || !buf_cell->isBuffer() ||
+        isDelayMasterName(buf_inst->getMaster()->getName())) {
+        return out;
+    }
+    sta::LibertyPort *buf_in_p = nullptr, *buf_out_p = nullptr;
+    buf_cell->bufferPorts(buf_in_p, buf_out_p);
+    if (!buf_in_p || !buf_out_p) {
+        return out;
+    }
+    auto* buf_in_iterm = buf_inst->findITerm(buf_in_p->name().c_str());
+    auto* buf_out_iterm = buf_out_state.driver;
+    if (!buf_in_iterm || !buf_in_iterm->getNet() || !buf_out_iterm->getNet()) {
+        return out;
+    }
+    odb::dbNet* in_net = buf_in_iterm->getNet();
+    odb::dbNet* out_net = buf_out_iterm->getNet();
+    if (in_net == out_net || in_net->isDoNotTouch() || out_net->isDoNotTouch() ||
+        in_net->isSpecial() || out_net->isSpecial() ||
+        !out_net->getBTerms().empty()) {
+        return out;
+    }
+    auto* sdc = sta->cmdMode()->sdc();
+    if (sdc->isConstrained(network->dbToSta(buf_inst)) ||
+        sdc->isConstrained(network->dbToSta(buf_in_iterm)) ||
+        sdc->isConstrained(network->dbToSta(buf_out_iterm)) ||
+        sdc->isConstrained(network->dbToSta(out_net))) {
+        return out;
+    }
+
+    const auto up_it = net_to_state.find(in_net);
+    if (up_it == net_to_state.end() || !up_it->second || !up_it->second->driver) {
+        return out;
+    }
+    const NetState& up_state = *up_it->second;
+    auto* up_inst = up_state.driver->getInst();
+    if (!up_inst) {
+        return out;
+    }
+    CellModel up_orig = analysis.driverModel(up_state);
+    if (!up_orig.cell || !up_orig.output) {
+        return out;
+    }
+    const char* up_crit_in_name = nullptr;
+    float up_in_slew = up_state.input_slew;
+    if (up_orig.cell->hasSequentials()) {
+        for (auto* pin : up_inst->getITerms()) {
+            if (pin->getIoType() != odb::dbIoType::INPUT ||
+                pin->getSigType().isSupply() || !pin->getNet()) {
+                continue;
+            }
+            auto* lp = network->libertyPort(network->dbToSta(pin));
+            if (lp && lp->isClock()) {
+                up_crit_in_name = pin->getMTerm()->getConstName();
+                up_orig.input = lp;
+                up_in_slew = pinMaxSlew(sta, pin, up_state.input_slew);
+                break;
+            }
+        }
+    } else {
+        float best_in_s = kInf;
+        for (auto* pin : up_inst->getITerms()) {
+            if (pin->getIoType() != odb::dbIoType::INPUT ||
+                pin->getSigType().isSupply() || !pin->getNet()) {
+                continue;
+            }
+            auto* sp = network->dbToSta(pin);
+            const float is = fastPinMaxSlack(sta, sp);
+            if (std::isfinite(is) && is < best_in_s) {
+                best_in_s = is;
+                up_crit_in_name = pin->getMTerm()->getConstName();
+                up_orig.input = network->libertyPort(sp);
+                up_in_slew = pinMaxSlew(sta, pin, up_state.input_slew);
+            }
+        }
+    }
+
+    // Current STA arrival delta from up_state.driver to each load on out_net:
+    auto* up_drvr_v =
+        sta->graph()->pinDrvrVertex(network->dbToSta(up_state.driver));
+    if (!up_drvr_v) {
+        return out;
+    }
+    const float at_up_out = fastVertexMaxArrival(sta, up_drvr_v, sta::RiseFallBoth::riseFall());
+    if (!std::isfinite(at_up_out)) {
+        return out;
+    }
+
+    const size_t merged_load_count =
+        (up_state.loads.empty() ? 0u : (up_state.loads.size() - 1u)) +
+        buf_out_state.loads.size();
+    const double eff_fanout_lim = effectiveMaxLoads(up_state, common.max_fanout);
+    if (double(merged_load_count) > eff_fanout_lim) {
+        return out;
+    }
+
+    int ux = 0, uy = 0, bx = 0, by = 0;
+    up_inst->getLocation(ux, uy);
+    buf_inst->getLocation(bx, by);
+    const double dbu =
+        double(std::max(1, out_net->getBlock()->getDbUnitsPerMicron()));
+    const double dbu2 = dbu * dbu;
+
+    // Exact post-merge pin + Steiner-bbox wire capacitance (sheds redundant
+    // back-step / overlapping wire corridors when buf_inst detoured off-axis,
+    // while preserving live GR congestion multipliers on in_net / out_net):
+    const float buf_cin = buf_in_p->capacitance(sta::MinMax::max());
+    float sum_up_pin_c = 0.0f;
+    int in_x0 = ux, in_x1 = ux, in_y0 = uy, in_y1 = uy;
+    int mg_x0 = ux, mg_x1 = ux, mg_y0 = uy, mg_y1 = uy;
+    for (const auto& sl : up_state.loads) {
+        sum_up_pin_c += sl.capacitance;
+        in_x0 = std::min(in_x0, sl.x);
+        in_x1 = std::max(in_x1, sl.x);
+        in_y0 = std::min(in_y0, sl.y);
+        in_y1 = std::max(in_y1, sl.y);
+        if (sl.term != buf_in_iterm) {
+            mg_x0 = std::min(mg_x0, sl.x);
+            mg_x1 = std::max(mg_x1, sl.x);
+            mg_y0 = std::min(mg_y0, sl.y);
+            mg_y1 = std::max(mg_y1, sl.y);
+        }
+    }
+    for (auto* bt : in_net->getBTerms()) {
+        int px = ux, py = uy;
+        if (bt->getFirstPinLocation(px, py)) {
+            in_x0 = std::min(in_x0, px);
+            in_x1 = std::max(in_x1, px);
+            in_y0 = std::min(in_y0, py);
+            in_y1 = std::max(in_y1, py);
+            mg_x0 = std::min(mg_x0, px);
+            mg_x1 = std::max(mg_x1, px);
+            mg_y0 = std::min(mg_y0, py);
+            mg_y1 = std::max(mg_y1, py);
+        }
+    }
+    float sum_out_pin_c = 0.0f;
+    int out_x0 = bx, out_x1 = bx, out_y0 = by, out_y1 = by;
+    for (const auto& ol : buf_out_state.loads) {
+        sum_out_pin_c += ol.capacitance;
+        out_x0 = std::min(out_x0, ol.x);
+        out_x1 = std::max(out_x1, ol.x);
+        out_y0 = std::min(out_y0, ol.y);
+        out_y1 = std::max(out_y1, ol.y);
+        mg_x0 = std::min(mg_x0, ol.x);
+        mg_x1 = std::max(mg_x1, ol.x);
+        mg_y0 = std::min(mg_y0, ol.y);
+        mg_y1 = std::max(mg_y1, ol.y);
+    }
+    const float up_wire_c = std::max(0.0f, up_state.capacitance - sum_up_pin_c);
+    const float out_wire_c =
+        std::max(0.0f, buf_out_state.capacitance - sum_out_pin_c);
+    const auto steinerMult = [](size_t n) -> double {
+        return 1.0 + 0.08 * std::sqrt(double(n > 1u ? (n - 1u) : 0u));
+    };
+    const double hpwl_in_raw = double(in_x1 - in_x0) + double(in_y1 - in_y0);
+    const double hpwl_mg_raw = double(mg_x1 - mg_x0) + double(mg_y1 - mg_y0);
+    // Never unbuffer a long-span repeater shielding a logic gate / DFF from a
+    // cross-chip congested route (prevents GR-50 detour slew blowups):
+    const double max_mg_hpwl =
+        (up_orig.cell->isBuffer() || up_orig.cell->isInverter())
+            ? std::max(170.0 * dbu, hpwl_in_raw + 90.0 * dbu)
+            : std::max(90.0 * dbu, hpwl_in_raw + 45.0 * dbu);
+    if (hpwl_mg_raw > max_mg_hpwl) {
+        return out;
+    }
+    const double len_in =
+        hpwl_in_raw * steinerMult(up_state.loads.size());
+    const double len_out =
+        (double(out_x1 - out_x0) + double(out_y1 - out_y0)) *
+        steinerMult(buf_out_state.loads.size());
+    const double len_mg =
+        hpwl_mg_raw * steinerMult(merged_load_count);
+    const double wire_ratio =
+        (len_in + len_out > dbu)
+            ? std::clamp(len_mg / (len_in + len_out), 0.65, 1.05)
+            : 1.0;
+    const float new_pin_c =
+        std::max(0.0f, sum_up_pin_c - buf_cin) + sum_out_pin_c;
+    const float merged_cap =
+        std::max(0.0f, new_pin_c + float(double(up_wire_c + out_wire_c) * wire_ratio));
+
+    const auto up_rf0 = analysis.predictedTimingRf(
+        up_orig, up_state.capacitance, up_in_slew, up_in_slew);
+    if (!up_rf0.has_r && !up_rf0.has_f) {
+        return out;
+    }
+    const float up_s0 = std::max(
+        up_rf0.has_r ? up_rf0.slew_r : 0.0f,
+        up_rf0.has_f ? up_rf0.slew_f : 0.0f);
+    const float buf_s0 = pinMaxSlew(sta, buf_out_iterm, up_s0);
+
+    // Calibrate sheet resistance per DBU only on >=15um spans (so a 1.5um
+    // co_buf step with 2 vias never inflates r_per_dbu 20x!) and clamp to
+    // physical metal RC bounds [0.38, 1.30] ohm/um:
+    double r_per_dbu = 0.65 / dbu;
+    {
+        double best_span = 0.0;
+        double est_r = 0.0;
+        const double d_ub = manhattanDist(ux, uy, bx, by);
+        if (d_ub >= 15.0 * dbu && up_state.capacitance > 0.0f) {
+            float elm = 0.0f;
+            bool ex = false;
+            sta->findElmore(network->dbToSta(up_state.driver),
+                            network->dbToSta(buf_in_iterm), sta::RiseFall::rise(),
+                            sta::MinMax::max(), elm, ex);
+            if (ex && elm > 0.0f) {
+                best_span = d_ub;
+                est_r = double(elm) / (d_ub * 0.65 * double(up_state.capacitance));
+            }
+        }
+        for (const auto& ol : buf_out_state.loads) {
+            const double d_bo = manhattanDist(bx, by, ol.x, ol.y);
+            if (d_bo > best_span && d_bo >= 15.0 * dbu &&
+                buf_out_state.capacitance > 0.0f) {
+                float elm = 0.0f;
+                bool ex = false;
+                sta->findElmore(network->dbToSta(buf_out_iterm),
+                                network->dbToSta(ol.term), sta::RiseFall::rise(),
+                                sta::MinMax::max(), elm, ex);
+                if (ex && elm > 0.0f) {
+                    best_span = d_bo;
+                    est_r = double(elm) /
+                            (d_bo * 0.65 * double(buf_out_state.capacitance));
+                }
+            }
+        }
+        if (best_span > 0.0 && est_r > 0.0) {
+            r_per_dbu = std::clamp(est_r, 0.38 / dbu, 1.30 / dbu);
+        }
+    }
+
+    const double buf_area = detail::area(buf_inst->getMaster());
+    const double buf_leak = DesignAnalysis::cellLeakage(buf_cell);
+
+    // Build full LVT co-upsize ladder for up_inst (never truncating to the
+    // first 3 HVT/RVT entries of lookupEquivalents!):
+    std::vector<const CellModel*> up_choices{&up_orig};
+    if (common.actions.resize && !up_inst->isFixed() &&
+        !up_inst->isDoNotTouch() && !analysis.resizeExcluded(up_inst) &&
+        !up_orig.cell->isClockGate() && !up_orig.cell->isIsolationCell() &&
+        !up_orig.cell->isLevelShifter() &&
+        (!up_orig.cell->hasSequentials() || common.allow_sequential_resize) &&
+        !analysis.protectedInputs(up_inst, up_orig.cell->hasSequentials())) {
+        NetState virt_up = up_state;
+        virt_up.capacitance = merged_cap;
+        auto ups = cells.jointResize(virt_up, /*allow_downsize=*/false,
+                                     /*check_load=*/false);
+        int max_up_vt = analysis.vtRank(up_orig.cell);
+        for (const auto* cm : ups) {
+            if (cm && cm->cell && !isDelayMasterName(cm->master->getName())) {
+                max_up_vt = std::max(max_up_vt, analysis.vtRank(cm->cell));
+            }
+        }
+        const bool single_in_or_seq =
+            up_orig.cell->isBuffer() || up_orig.cell->isInverter() ||
+            up_orig.cell->hasSequentials();
+        const double max_up_area =
+            single_in_or_seq
+                ? kInf
+                : std::max(4.0 * up_orig.area, up_orig.area + 2.0 * buf_area);
+        std::vector<const CellModel*> lvt_ups;
+        for (const auto* cm : ups) {
+            if (!cm || !cm->master || !cm->cell ||
+                isDelayMasterName(cm->master->getName()) ||
+                cm->area > max_up_area) {
+                continue;
+            }
+            if (!analysis.hasVtGroups() ||
+                analysis.vtRank(cm->cell) == max_up_vt) {
+                lvt_ups.push_back(cm);
+            }
+        }
+        std::sort(lvt_ups.begin(), lvt_ups.end(),
+                  [](const CellModel* a, const CellModel* b) {
+                      if (a->area != b->area) {
+                          return a->area < b->area;
+                      }
+                      return a->max_cap < b->max_cap;
+                  });
+        if (lvt_ups.size() <= 6u) {
+            for (const auto* cm : lvt_ups) {
+                up_choices.push_back(cm);
+            }
+        } else {
+            // Evenly sample up to 6 LVT drive steps from same-size LVT up to top LVT:
+            std::unordered_set<odb::dbMaster*> added_m;
+            for (size_t k = 0; k < 6u; ++k) {
+                const size_t idx = (k * (lvt_ups.size() - 1u)) / 5u;
+                if (added_m.insert(lvt_ups[idx]->master).second) {
+                    up_choices.push_back(lvt_ups[idx]);
+                }
+            }
+        }
+    }
+
+    double out_before_act_min = kInf;
+    double local_before_real_min = kInf;
+    std::vector<float> out_real_s(buf_out_state.loads.size());
+    std::vector<float> out_act_s(buf_out_state.loads.size());
+    std::vector<float> out_cur_sub_delay(buf_out_state.loads.size());
+    for (size_t i = 0; i < buf_out_state.loads.size(); ++i) {
+        auto* lpin = network->dbToSta(buf_out_state.loads[i].term);
+        const float rs = fastPinMaxSlack(sta, lpin);
+        if (!std::isfinite(rs)) {
+            return out;
+        }
+        const float as =
+            active_load_slack ? active_load_slack(buf_out_state.loads[i].term, rs)
+                              : rs;
+        out_real_s[i] = rs;
+        out_act_s[i] = as;
+        out_before_act_min = std::min(out_before_act_min, double(as));
+        local_before_real_min = std::min(local_before_real_min, double(rs));
+        auto* lv = sta->graph()->pinLoadVertex(lpin);
+        const float at_l =
+            lv ? fastVertexMaxArrival(sta, lv, sta::RiseFallBoth::riseFall())
+               : at_up_out;
+        out_cur_sub_delay[i] = std::max(0.0f, at_l - at_up_out);
+    }
+    if (!std::isfinite(out_before_act_min)) {
+        return out;
+    }
+
+    struct SibLoad {
+        float real_s = 0.0f;
+        float act_s = 0.0f;
+        float elmore = 0.0f;
+        int x = 0, y = 0;
+    };
+    std::vector<SibLoad> siblings;
+    for (const auto& sl : up_state.loads) {
+        if (sl.term == buf_in_iterm) {
+            continue;
+        }
+        auto* lpin = network->dbToSta(sl.term);
+        const float rs = fastPinMaxSlack(sta, lpin);
+        if (!std::isfinite(rs)) {
+            continue;
+        }
+        local_before_real_min = std::min(local_before_real_min, double(rs));
+        const float as = active_load_slack ? active_load_slack(sl.term, rs) : rs;
+        float em = 0.0f;
+        for (const auto* rf : {sta::RiseFall::rise(), sta::RiseFall::fall()}) {
+            float wd = 0.0f;
+            bool ex = false;
+            sta->findElmore(network->dbToSta(up_state.driver), lpin, rf,
+                            sta::MinMax::max(), wd, ex);
+            if (ex && std::isfinite(wd)) {
+                em = std::max(em, wd);
+            }
+        }
+        siblings.push_back({rs, as, em, sl.x, sl.y});
+    }
+
+    struct ScoredUnbuf {
+        UnbufferMove mv;
+        double eff_score = -kInf;
+    };
+    std::vector<ScoredUnbuf> scored;
+
+    for (const CellModel* uc : up_choices) {
+        CellModel u_eval = *uc;
+        if (uc != &up_orig) {
+            u_eval.output = uc->cell->findLibertyPort(
+                up_state.driver->getMTerm()->getConstName());
+            if (up_crit_in_name) {
+                u_eval.input = uc->cell->findLibertyPort(up_crit_in_name);
+            }
+            if (!u_eval.output || (up_crit_in_name && !u_eval.input)) {
+                continue;
+            }
+        }
+        float max_c = kInf;
+        bool lim_ok = false;
+        u_eval.output->capacitanceLimit(sta::MinMax::max(), max_c, lim_ok);
+        if (!lim_ok) {
+            u_eval.cell->libertyLibrary()->defaultMaxCapacitance(max_c, lim_ok);
+        }
+        if (lim_ok && max_c > 0.0f && merged_cap > max_c * 0.96f &&
+            up_state.cap_ratio <= 0.96f && buf_out_state.cap_ratio <= 0.96f) {
+            continue;
+        }
+
+        const auto up_rf1 =
+            analysis.predictedTimingRf(u_eval, merged_cap, up_in_slew, up_in_slew);
+        if (!up_rf1.has_r && !up_rf1.has_f) {
+            continue;
+        }
+        const float up_s1 = std::max(
+            up_rf1.has_r ? up_rf1.slew_r : 0.0f,
+            up_rf1.has_f ? up_rf1.slew_f : 0.0f);
+        if (std::isfinite(up_state.slew_limit) && up_state.slew_limit > 0.0f) {
+            const float new_sr = up_s1 / up_state.slew_limit;
+            const float max_sr =
+                std::max(0.68f, std::max(up_state.slew_ratio,
+                                         buf_out_state.slew_ratio) -
+                                    0.03f);
+            if (new_sr > max_sr) {
+                continue;
+            }
+        }
+        const float abs_slew_cap =
+            (up_orig.cell->isBuffer() || up_orig.cell->isInverter())
+                ? 0.24e-9f
+                : 0.20e-9f;
+        if (up_s1 > std::max(abs_slew_cap, std::max(up_s0, buf_s0) * 1.10f)) {
+            continue;
+        }
+
+        // Upstream input cap & sibling/endpoint protection if up_inst was resized:
+        double dd_up_prev = 0.0;
+        double up_prev_tns_delta = 0.0;
+        double cand_before_real_min = local_before_real_min;
+        double after_real_min = kInf;
+        bool up_in_blocked = false;
+        std::vector<std::pair<odb::dbNet*, float>> up_cap_deltas;
+        if (uc != &up_orig) {
+            for (auto* pin : up_inst->getITerms()) {
+                if (pin->getIoType() != odb::dbIoType::INPUT ||
+                    pin->getSigType().isSupply() || !pin->getNet()) {
+                    continue;
+                }
+                auto* sta_pin = network->dbToSta(pin);
+                const auto* op = network->libertyPort(sta_pin);
+                const auto* np =
+                    uc->cell->findLibertyPort(pin->getMTerm()->getConstName());
+                if (!op || !np || op->isClock() ||
+                    sta->isClock(sta_pin, sta->cmdMode())) {
+                    continue;
+                }
+                const float dc = np->capacitance(sta::MinMax::max()) -
+                                 op->capacitance(sta::MinMax::max());
+                if (dc <= 0.0f) {
+                    continue;
+                }
+                up_cap_deltas.emplace_back(pin->getNet(), dc);
+                double p_pen = 0.0;
+                if (const auto pit = net_to_state.find(pin->getNet());
+                    pit != net_to_state.end() && pit->second &&
+                    pit->second->driver) {
+                    const auto pmod = analysis.driverModel(*pit->second);
+                    if (pmod.cell && pmod.output) {
+                        const auto pr0 = analysis.predictedTimingRf(
+                            pmod, pit->second->capacitance,
+                            pit->second->input_slew, pit->second->input_slew);
+                        const auto pr1 = analysis.predictedTimingRf(
+                            pmod, pit->second->capacitance + dc,
+                            pit->second->input_slew, pit->second->input_slew);
+                        double pdd = 0.0, pds = 0.0;
+                        if (pr0.has_r && pr1.has_r) {
+                            pdd = std::max(pdd, double(pr1.delay_r - pr0.delay_r));
+                            pds = std::max(pds, double(pr1.slew_r - pr0.slew_r));
+                        }
+                        if (pr0.has_f && pr1.has_f) {
+                            pdd = std::max(pdd, double(pr1.delay_f - pr0.delay_f));
+                            pds = std::max(pds, double(pr1.slew_f - pr0.slew_f));
+                        }
+                        p_pen = pdd + 0.30 * std::max(0.0, pds);
+                        if (!up_orig.cell->hasSequentials()) {
+                            dd_up_prev = std::max(dd_up_prev, p_pen);
+                        } else {
+                            // Protect launch DFF's D-input setup endpoint!
+                            const float d_rs = fastPinMaxSlack(sta, sta_pin);
+                            if (std::isfinite(d_rs)) {
+                                cand_before_real_min =
+                                    std::min(cand_before_real_min, double(d_rs));
+                                const double d_new = double(d_rs) - p_pen;
+                                after_real_min = std::min(after_real_min, d_new);
+                                if (d_rs < 0.0f || d_new < 0.0) {
+                                    up_prev_tns_delta +=
+                                        std::min(0.0, d_new) -
+                                        std::min(0.0, double(d_rs));
+                                }
+                                if (d_rs < 15e-12f && p_pen > 2.0e-12) {
+                                    up_in_blocked = true;
+                                    break;
+                                }
+                            }
+                        }
+                        // Check upstream siblings on pin->getNet():
+                        for (const auto& pld : pit->second->loads) {
+                            if (pld.term == pin) {
+                                continue;
+                            }
+                            const float s_rs =
+                                fastPinMaxSlack(sta, network->dbToSta(pld.term));
+                            if (std::isfinite(s_rs)) {
+                                cand_before_real_min =
+                                    std::min(cand_before_real_min, double(s_rs));
+                                const double s_new = double(s_rs) - p_pen;
+                                after_real_min = std::min(after_real_min, s_new);
+                                if (s_rs < 0.0f || s_new < 0.0) {
+                                    up_prev_tns_delta +=
+                                        std::min(0.0, s_new) -
+                                        std::min(0.0, double(s_rs));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (up_in_blocked) {
+            continue;
+        }
+
+        double up_self_dd = -double(kInf);
+        if (up_rf0.has_r && up_rf1.has_r) {
+            up_self_dd = std::max(up_self_dd, double(up_rf1.delay_r - up_rf0.delay_r));
+        }
+        if (up_rf0.has_f && up_rf1.has_f) {
+            up_self_dd = std::max(up_self_dd, double(up_rf1.delay_f - up_rf0.delay_f));
+        }
+        if (!std::isfinite(up_self_dd)) {
+            continue;
+        }
+        const double delta_up_gate = up_self_dd + dd_up_prev;
+        const double extra_up_cap = double(merged_cap - up_state.capacitance);
+        const double sib_slew_pen =
+            0.34 * std::max(0.0, double(up_s1 - up_s0));
+
+        double after_active_min = kInf;
+        double tns_delta = up_prev_tns_delta;
+        bool sib_blocked = false;
+        for (const auto& sib : siblings) {
+            const double pos_extra = std::max(0.0, extra_up_cap);
+            const double sib_wire_dd =
+                (sib.elmore > 0.0f && up_state.capacitance > 0.0f)
+                    ? double(sib.elmore) * (pos_extra / double(up_state.capacitance))
+                    : r_per_dbu * manhattanDist(ux, uy, sib.x, sib.y) * 0.65 * pos_extra;
+            const double sib_pen = delta_up_gate + sib_wire_dd + sib_slew_pen;
+            const double sib_new_act = double(sib.act_s) - sib_pen;
+            const double sib_new_real = double(sib.real_s) - sib_pen;
+            after_real_min = std::min(after_real_min, sib_new_real);
+            if (sib.real_s < 0.0f || sib_new_real < 0.0) {
+                tns_delta +=
+                    std::min(0.0, sib_new_real) - std::min(0.0, double(sib.real_s));
+            }
+            if (double(sib.act_s) <= out_before_act_min + 2.0e-12) {
+                // Never delete an isolation buffer if it degrades an equally or
+                // more-critical sibling by > 1.5ps (forces co-upsize instead!):
+                if (sib_pen > 1.5e-12) {
+                    sib_blocked = true;
+                    break;
+                }
+            } else {
+                after_active_min = std::min(after_active_min, sib_new_act);
+            }
+        }
+        if (sib_blocked) {
+            continue;
+        }
+
+        for (size_t i = 0; i < buf_out_state.loads.size(); ++i) {
+            const auto& ld = buf_out_state.loads[i];
+            const double new_wire =
+                r_per_dbu * manhattanDist(ux, uy, ld.x, ld.y) *
+                0.65 * double(merged_cap);
+            const double ld_s1 = double(up_s1) + 2.0 * new_wire;
+            const double ds_load = ld_s1 - double(buf_s0);
+            // Downstream cell-delay slew shift: penalize degraded slew at 0.35x,
+            // credit sharpened LVT slew conservatively (<= 28ps):
+            const double ld_slew_pen =
+                (ds_load >= 0.0)
+                    ? (0.35 * ds_load)
+                    : std::max(-28e-12, 0.20 * ds_load);
+            const double g =
+                double(out_cur_sub_delay[i]) - new_wire - delta_up_gate - ld_slew_pen;
+            const double new_act = double(out_act_s[i]) + g;
+            const double new_real = double(out_real_s[i]) + g;
+            after_active_min = std::min(after_active_min, new_act);
+            after_real_min = std::min(after_real_min, new_real);
+            if (out_real_s[i] < 0.0f || new_real < 0.0) {
+                tns_delta +=
+                    std::min(0.0, new_real) - std::min(0.0, double(out_real_s[i]));
+            }
+        }
+        if (!std::isfinite(after_active_min) || !std::isfinite(after_real_min) ||
+            (std::isfinite(wns_guard_floor) &&
+             after_real_min < double(wns_guard_floor))) {
+            continue;
+        }
+        const double gain = after_active_min - out_before_act_min;
+        if (gain <= 4e-12 || tns_delta < -5e-12) {
+            continue;
+        }
+
+        UnbufferMove mv;
+        mv.plan.buffer_inst = buf_inst;
+        mv.plan.survivor_net = in_net;
+        mv.plan.removed_net = out_net;
+        if (uc != &up_orig) {
+            mv.plan.upstream_driver_replacement =
+                CellReplacement{up_inst, uc->master};
+        }
+        mv.action_key = "unbuf:" + std::to_string(buf_inst->getId()) + ":" +
+                        (uc != &up_orig ? uc->master->getName() : "keep");
+        mv.active_slack_gain = gain;
+        mv.real_after_min_slack = after_real_min;
+        mv.added_area =
+            (uc != &up_orig ? (uc->area - up_orig.area) : 0.0) - buf_area;
+        mv.added_leakage =
+            (uc != &up_orig
+                 ? (DesignAnalysis::cellLeakage(uc->cell) -
+                    DesignAnalysis::cellLeakage(up_orig.cell))
+                 : 0.0) -
+            buf_leak;
+        mv.touched_insts = {buf_inst, up_inst};
+        mv.touched_nets = {in_net, out_net};
+        mv.upstream_cap_deltas = std::move(up_cap_deltas);
+
+        const double net_added_um2 = mv.added_area / dbu2;
+        const double eff_score =
+            gain + 0.06 * std::clamp(tns_delta, -30e-12, 200e-12) -
+            0.6e-12 * std::max(0.0, net_added_um2);
+        scored.push_back({std::move(mv), eff_score});
+    }
+
+    std::sort(scored.begin(), scored.end(),
+              [](const ScoredUnbuf& a, const ScoredUnbuf& b) {
+                  return a.eff_score > b.eff_score;
+              });
+    out.reserve(scored.size());
+    for (auto& s : scored) {
+        out.push_back(std::move(s.mv));
     }
     return out;
 }
@@ -1985,7 +2634,7 @@ std::vector<TreeRebufferMove> probeTreeRebufferMoves(
     const std::unordered_map<odb::dbInst*, const NetState*>& /*driven_by_inst*/,
     const std::function<float(odb::dbObject*, float)>& active_load_slack,
     const RepairCommonOptions& common, float wns_guard_floor,
-    bool star_flatten_only) {
+    bool star_flatten_only, bool zero_displacement_only, bool post_gr_focus) {
     std::vector<TreeRebufferMove> out;
     if (!common.actions.buffer || !root_state.driver || !sta->graph()) {
         return out;
@@ -2037,7 +2686,10 @@ std::vector<TreeRebufferMove> probeTreeRebufferMoves(
         odb::dbInst* inst = nullptr;
         odb::dbITerm* in_iterm = nullptr;
         odb::dbNet* cur_in_net = nullptr;
+        odb::dbNet* out_net = nullptr;
+        size_t out_load_count = 0;
         float in_cap = 0.0f;
+        float in_slew = 0.0f;
         int bx = 0, by = 0;
         double parent_dist = 0.0;
         float in_arrival = 0.0f;
@@ -2055,6 +2707,7 @@ std::vector<TreeRebufferMove> probeTreeRebufferMoves(
         float cur_delay_from_root = 0.0f;
         unsigned buf_depth = 0;
         std::vector<int> ancestor_deep_bufs; // ordered shallow -> deep
+        std::vector<odb::dbNet*> path_nets;  // root_net -> ... -> leaf's net
     };
 
     std::vector<DeepBuf> deep_bufs;
@@ -2083,12 +2736,14 @@ std::vector<TreeRebufferMove> probeTreeRebufferMoves(
         const NetState* st = nullptr;
         unsigned depth = 0;
         std::vector<int> anc_deep;
+        std::vector<odb::dbNet*> path_nets;
     };
-    std::vector<QueueNet> q{{&root_state, 0u, {}}};
+    std::vector<QueueNet> q{{&root_state, 0u, {}, {root_state.net}}};
     for (size_t qi = 0; qi < q.size(); ++qi) {
         const NetState* cur_st = q[qi].st;
         const unsigned cur_d = q[qi].depth;
         const std::vector<int> cur_anc = q[qi].anc_deep;
+        const std::vector<odb::dbNet*> cur_pnets = q[qi].path_nets;
         for (const auto& ld : cur_st->loads) {
             bool expanded = false;
             if (ld.term->getObjectType() == odb::dbITermObj &&
@@ -2150,14 +2805,21 @@ std::vector<TreeRebufferMove> probeTreeRebufferMoves(
                                 const float arr_in =
                                     lv ? fastVertexMaxArrival(sta, lv, sta::RiseFallBoth::riseFall())
                                        : at_root;
+                                const float slw_in =
+                                    pinMaxSlew(sta, iterm, cur_st->input_slew);
                                 const int db_idx = static_cast<int>(deep_bufs.size());
                                 deep_bufs.push_back(
-                                    {b_inst, iterm, cur_st->net, ld.capacitance,
-                                     bx, by, pdist, arr_in, kInf, cur_d + 1,
-                                     cur_anc});
+                                    {b_inst, iterm, cur_st->net, out_n,
+                                     nit->second->loads.size(), ld.capacitance,
+                                     slw_in, bx, by, pdist, arr_in, kInf,
+                                     cur_d + 1, cur_anc});
                                 next_anc.push_back(db_idx);
                             }
-                            q.push_back({nit->second, cur_d + 1, std::move(next_anc)});
+                            std::vector<odb::dbNet*> next_pnets = cur_pnets;
+                            next_pnets.push_back(out_n);
+                            q.push_back({nit->second, cur_d + 1,
+                                         std::move(next_anc),
+                                         std::move(next_pnets)});
                             expanded = true;
                         }
                     }
@@ -2183,7 +2845,7 @@ std::vector<TreeRebufferMove> probeTreeRebufferMoves(
                 }
                 sinks.push_back({ld.term, rec_it, ld.capacitance, ld.x, ld.y,
                                  rs, as, std::max(0.0f, atl - at_root), cur_d,
-                                 cur_anc});
+                                 cur_anc, cur_pnets});
             }
         }
     }
@@ -2215,6 +2877,7 @@ std::vector<TreeRebufferMove> probeTreeRebufferMoves(
     // Exact SI units: Farads/DBU (~0.19 fF/um) and Ohms/DBU (~0.65 ohm/um):
     const double dbu =
         double(std::max(1, root_state.net->getBlock()->getDbUnitsPerMicron()));
+    const double dbu2 = dbu * dbu;
     const double c_per_dbu = 0.00019 * 1e-12 / dbu;
     const double r_per_dbu = 0.65 / dbu;
 
@@ -2222,6 +2885,7 @@ std::vector<TreeRebufferMove> probeTreeRebufferMoves(
     if (!root_orig.cell || !root_orig.output) {
         return out;
     }
+    const char* root_crit_in_name = nullptr;
     float root_in_slew = root_state.input_slew;
     if (root_orig.cell->hasSequentials()) {
         for (auto* pin : root_inst->getITerms()) {
@@ -2229,8 +2893,12 @@ std::vector<TreeRebufferMove> probeTreeRebufferMoves(
                 pin->getSigType().isSupply() || !pin->getNet()) {
                 continue;
             }
-            const auto* lp = network->libertyPort(network->dbToSta(pin));
+            auto* lp = network->libertyPort(network->dbToSta(pin));
             if (lp && lp->isClock()) {
+                if (post_gr_focus) {
+                    root_crit_in_name = pin->getMTerm()->getConstName();
+                    root_orig.input = lp;
+                }
                 root_in_slew = pinMaxSlew(sta, pin, root_state.input_slew);
                 break;
             }
@@ -2246,6 +2914,7 @@ std::vector<TreeRebufferMove> probeTreeRebufferMoves(
             const float is = fastPinMaxSlack(sta, sp);
             if (std::isfinite(is) && is < worst_rs) {
                 worst_rs = is;
+                root_crit_in_name = pin->getMTerm()->getConstName();
                 root_orig.input = network->libertyPort(sp);
                 root_in_slew = pinMaxSlew(sta, pin, root_state.input_slew);
             }
@@ -2285,22 +2954,289 @@ std::vector<TreeRebufferMove> probeTreeRebufferMoves(
         effectiveMaxLoads(root_state, common.max_fanout);
 
     // -------------------------------------------------------------------------
-    // Strategy 0: Zero-Area Daisy-Chain Star-Flatten!
-    // Re-roots deep downstream buffers (depth >= 2, e.g. b3, b4, b5 in a 5-deep
-    // BUFX20 serial chain like double_fpu mul_b_38 489ps or BM64 Booth_2/4!)
-    // directly onto root_state.net in parallel: ZERO new cells, ZERO area, ZERO
-    // placement displacement, +100..+300ps instant latency reduction!
+    // Strategy 0: Daisy-Chain Star-Flatten (with optional atomic root LVT
+    // co-upsizing & unloaded intermediate buffer speedup!)
+    // Re-roots deep downstream buffers (depth >= 2, including full multi-tap
+    // serial chains {b2, b3, b4, b5}!) directly onto root_state.net in parallel:
+    // ZERO new buffer cells, ZERO routing congestion, +80..+300ps instant
+    // stage-collapse latency reduction!
     // -------------------------------------------------------------------------
-    if (!deep_bufs.empty() &&
-        double(root_state.loads.size() + 1) <= eff_root_fanout_lim) {
+    // Pre-GR Pass-1 StarFlatten (preserves exact Pass-1 behavior before
+    // mid-flow authoritative GR-25 settles congestion parasitics):
+    if (!post_gr_focus) {
+        if (!deep_bufs.empty() &&
+            double(root_state.loads.size() + 1) <= eff_root_fanout_lim) {
+            std::vector<size_t> db_ord;
+            db_ord.reserve(deep_bufs.size());
+            for (size_t i = 0; i < deep_bufs.size(); ++i) {
+                const auto& db = deep_bufs[i];
+                const double max_span_dbu =
+                    std::max(180.0 * dbu, db.parent_dist + 60.0 * dbu);
+                if (!std::isfinite(db.in_arrival) ||
+                    db.in_arrival <= at_root + 50e-12f ||
+                    manhattanDist(rx, ry, db.bx, db.by) > max_span_dbu) {
+                    continue;
+                }
+                db_ord.push_back(i);
+            }
+            std::sort(db_ord.begin(), db_ord.end(), [&](size_t a, size_t b) {
+                if (deep_bufs[a].min_act_slack != deep_bufs[b].min_act_slack) {
+                    return deep_bufs[a].min_act_slack <
+                           deep_bufs[b].min_act_slack;
+                }
+                return deep_bufs[a].depth > deep_bufs[b].depth;
+            });
+
+            float root_max_c = kInf;
+            bool rlim = false;
+            root_orig.output->capacitanceLimit(sta::MinMax::max(), root_max_c,
+                                               rlim);
+            const size_t free_slots = static_cast<size_t>(std::max(
+                0.0, eff_root_fanout_lim - double(root_state.loads.size())));
+            const size_t max_m = std::min<size_t>(
+                db_ord.size(), std::min<size_t>(6u, free_slots));
+
+            auto isNested = [&](size_t a, size_t b) -> bool {
+                for (int anc : deep_bufs[a].anc_deep) {
+                    if (static_cast<size_t>(anc) == b) {
+                        return true;
+                    }
+                }
+                for (int anc : deep_bufs[b].anc_deep) {
+                    if (static_cast<size_t>(anc) == a) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            std::vector<std::vector<size_t>> cand_sets;
+            const size_t single_lim = std::min<size_t>(db_ord.size(), 12u);
+            for (size_t j = 0; j < single_lim; ++j) {
+                cand_sets.push_back({db_ord[j]});
+            }
+            if (max_m >= 2u) {
+                std::vector<size_t> indep;
+                for (size_t dbi : db_ord) {
+                    bool conflict = false;
+                    for (size_t chosen_i : indep) {
+                        if (isNested(dbi, chosen_i)) {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                    if (!conflict) {
+                        indep.push_back(dbi);
+                        if (indep.size() >= 2u &&
+                            indep.size() <= std::min<size_t>(max_m, 4u)) {
+                            cand_sets.push_back(indep);
+                        }
+                    }
+                }
+                if (single_lim >= 3u) {
+                    for (size_t a = 0; a < std::min<size_t>(single_lim, 6u);
+                         ++a) {
+                        for (size_t b = a + 1;
+                             b < std::min<size_t>(single_lim, 8u); ++b) {
+                            if (deep_bufs[db_ord[a]].depth !=
+                                deep_bufs[db_ord[b]].depth) {
+                                cand_sets.push_back({db_ord[a], db_ord[b]});
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            std::set<std::string> seen_sf_keys;
+            for (const auto& chosen_dbs : cand_sets) {
+                if (chosen_dbs.empty() || chosen_dbs.size() > free_slots) {
+                    continue;
+                }
+                std::vector<int> chosen_mask(deep_bufs.size(), 0);
+                float extra_c = 0.0f;
+                std::vector<odb::dbITerm*> reroot_iterms;
+                reroot_iterms.reserve(chosen_dbs.size());
+                for (size_t dbi : chosen_dbs) {
+                    const auto& db = deep_bufs[dbi];
+                    chosen_mask[dbi] = 1;
+                    extra_c +=
+                        db.in_cap +
+                        float(manhattanDist(rx, ry, db.bx, db.by) * c_per_dbu);
+                    reroot_iterms.push_back(db.in_iterm);
+                }
+                const float new_rcap = root_state.capacitance + extra_c;
+                if (rlim && root_max_c > 0.0f && new_rcap > root_max_c * 0.85f) {
+                    continue;
+                }
+                const auto root_rf1 = analysis.predictedTimingRf(
+                    root_orig, new_rcap, root_in_slew, root_in_slew);
+                if (!root_rf1.has_r && !root_rf1.has_f) {
+                    continue;
+                }
+                const float rs1 =
+                    std::max(root_rf1.has_r ? root_rf1.slew_r : 0.0f,
+                             root_rf1.has_f ? root_rf1.slew_f : 0.0f);
+                if (std::isfinite(root_state.slew_limit) &&
+                    root_state.slew_limit > 0.0f &&
+                    rs1 > root_state.slew_limit * 0.90f) {
+                    continue;
+                }
+                double root_dd = 0.0;
+                double root_ds = 0.0;
+                if (root_rf0.has_r && root_rf1.has_r) {
+                    root_dd = std::max(
+                        root_dd, double(root_rf1.delay_r - root_rf0.delay_r));
+                    root_ds = std::max(
+                        root_ds, double(root_rf1.slew_r - root_rf0.slew_r));
+                }
+                if (root_rf0.has_f && root_rf1.has_f) {
+                    root_dd = std::max(
+                        root_dd, double(root_rf1.delay_f - root_rf0.delay_f));
+                    root_ds = std::max(
+                        root_ds, double(root_rf1.slew_f - root_rf0.slew_f));
+                }
+                const double root_pen = root_dd + 0.35 * std::max(0.0, root_ds);
+
+                double after_act = kInf;
+                double after_real = kInf;
+                double tns_gain = 0.0;
+                for (const auto& sk : sinks) {
+                    int reroot_anc = -1;
+                    for (auto it = sk.ancestor_deep_bufs.rbegin();
+                         it != sk.ancestor_deep_bufs.rend(); ++it) {
+                        if (chosen_mask[static_cast<size_t>(*it)]) {
+                            reroot_anc = *it;
+                            break;
+                        }
+                    }
+                    double delta = -root_pen;
+                    if (reroot_anc >= 0) {
+                        const auto& db =
+                            deep_bufs[static_cast<size_t>(reroot_anc)];
+                        const double saved_up = double(db.in_arrival - at_root);
+                        const double new_w =
+                            r_per_dbu * manhattanDist(rx, ry, db.bx, db.by) *
+                            double(new_rcap);
+                        delta = saved_up - new_w - root_pen;
+                    }
+                    const double new_as = double(sk.active_slack) + delta;
+                    const double new_rs = double(sk.real_slack) + delta;
+                    after_act = std::min(after_act, new_as);
+                    after_real = std::min(after_real, new_rs);
+                    if (sk.real_slack < 0.0f || new_rs < 0.0) {
+                        tns_gain += std::min(0.0, new_rs) -
+                                    std::min(0.0, double(sk.real_slack));
+                    }
+                }
+                if (!std::isfinite(after_act) || !std::isfinite(after_real)) {
+                    continue;
+                }
+                if (std::isfinite(wns_guard_floor) &&
+                    after_real < double(wns_guard_floor)) {
+                    continue;
+                }
+                const double wns_gain = after_act - before_active_min;
+                if (wns_gain < 15e-12 || tns_gain < -50e-12) {
+                    continue;
+                }
+
+                std::ostringstream skey;
+                skey << "starflatten:" << root_state.net->getId() << ":m"
+                     << chosen_dbs.size() << ":"
+                     << deep_bufs[chosen_dbs[0]].inst->getId();
+                if (!seen_sf_keys.insert(skey.str()).second) {
+                    continue;
+                }
+
+                TreeRebufferMove mv;
+                mv.plan.root_net = root_state.net;
+                mv.plan.reconnected_leaf_iterms = std::move(reroot_iterms);
+                mv.action_key = skey.str();
+                mv.active_slack_gain = wns_gain;
+                mv.real_after_min_slack = after_real;
+                mv.added_area = 0.0;
+                mv.added_leakage = 0.0;
+                mv.new_buffer_count = 0u;
+                mv.net_buffer_delta = 0;
+                mv.locked_insts.push_back(root_inst);
+                mv.locked_nets.push_back(root_state.net);
+                for (size_t dbi : chosen_dbs) {
+                    const auto& db = deep_bufs[dbi];
+                    mv.locked_insts.push_back(db.inst);
+                    if (db.cur_in_net) {
+                        mv.locked_nets.push_back(db.cur_in_net);
+                    }
+                }
+                for (auto* rb : rem_bufs) {
+                    mv.locked_insts.push_back(rb);
+                }
+                out.push_back(std::move(mv));
+            }
+        }
+        if (star_flatten_only) {
+            return out;
+        }
+    }
+
+    // Exact integer-safe fanout ceiling for StarFlatten on strong buffers (e.g.
+    // fo=18/19 out of 20 on BUFX20H7L) vs conservative 0.90x for weaker gates:
+    double sf_root_fanout_lim = eff_root_fanout_lim;
+    if (root_orig.cell->isBuffer() || root_orig.cell->isInverter()) {
+        double exact_lim = double(common.max_fanout) * 0.96;
+        if (std::isfinite(root_state.fanout_ratio) &&
+            root_state.fanout_ratio > 1e-6f && !root_state.loads.empty()) {
+            exact_lim = std::min(
+                exact_lim,
+                0.96 * double(root_state.loads.size()) /
+                    double(root_state.fanout_ratio));
+        }
+        sf_root_fanout_lim = std::max(sf_root_fanout_lim, exact_lim);
+    }
+
+    // Driver-strength-aware wire span & slew/cap ceilings (prevents DFF /
+    // complex logic gates from pulling in 85..160um congested wires that
+    // explode under GR-50, while allowing nearby trunk collapse!):
+    const bool root_is_buf_inv =
+        root_orig.cell->isBuffer() || root_orig.cell->isInverter();
+    const bool root_is_seq = root_orig.cell->hasSequentials();
+    const auto sfMaxSpanDbu = [&](double parent_d) -> double {
+        if (root_is_buf_inv) {
+            return std::max(180.0 * dbu, parent_d + 60.0 * dbu);
+        }
+        if (root_is_seq) {
+            return 48.0 * dbu;
+        }
+        return 30.0 * dbu;
+    };
+    const float sf_max_c_frac =
+        root_is_buf_inv ? 0.78f : (root_is_seq ? 0.68f : 0.55f);
+    const float sf_max_sr =
+        root_is_buf_inv ? 0.72f : (root_is_seq ? 0.68f : 0.62f);
+    const float sf_abs_slew_cap =
+        root_is_buf_inv ? 0.22e-9f : (root_is_seq ? 0.18e-9f : 0.16e-9f);
+    const float root_s0 = std::max(
+        root_rf0.has_r ? root_rf0.slew_r : 0.0f,
+        root_rf0.has_f ? root_rf0.slew_f : 0.0f);
+    const double c_per_dbu_sf = 0.00028 * 1e-12 / dbu;
+
+    double sf_before_real_min = kInf;
+    for (const auto& sk : sinks) {
+        if (std::isfinite(sk.real_slack)) {
+            sf_before_real_min =
+                std::min(sf_before_real_min, double(sk.real_slack));
+        }
+    }
+
+    if (post_gr_focus && !deep_bufs.empty() &&
+        double(root_state.loads.size() + 1) <= sf_root_fanout_lim) {
         std::vector<size_t> db_ord;
         db_ord.reserve(deep_bufs.size());
         for (size_t i = 0; i < deep_bufs.size(); ++i) {
             const auto& db = deep_bufs[i];
-            const double max_span_dbu =
-                std::max(180.0 * dbu, db.parent_dist + 60.0 * dbu);
+            const double max_span_dbu = sfMaxSpanDbu(db.parent_dist);
             if (!std::isfinite(db.in_arrival) ||
-                db.in_arrival <= at_root + 50e-12f ||
+                db.in_arrival <= at_root + 40e-12f ||
                 manhattanDist(rx, ry, db.bx, db.by) > max_span_dbu) {
                 continue;
             }
@@ -2313,11 +3249,8 @@ std::vector<TreeRebufferMove> probeTreeRebufferMoves(
             return deep_bufs[a].depth > deep_bufs[b].depth;
         });
 
-        float root_max_c = kInf;
-        bool rlim = false;
-        root_orig.output->capacitanceLimit(sta::MinMax::max(), root_max_c, rlim);
         const size_t free_slots = static_cast<size_t>(std::max(
-            0.0, eff_root_fanout_lim - double(root_state.loads.size())));
+            0.0, sf_root_fanout_lim - double(root_state.loads.size())));
         const size_t max_m =
             std::min<size_t>(db_ord.size(), std::min<size_t>(6u, free_slots));
 
@@ -2335,17 +3268,74 @@ std::vector<TreeRebufferMove> probeTreeRebufferMoves(
             return false;
         };
 
+        // Prune any intermediate buffer in a candidate set whose output net
+        // loses 100% of its loads when deeper buffers in the set are detached
+        // (applyTreeRebuffer auto-deletes vacated buffers up to 6 hops!).
+        auto pruneVacated = [&](std::vector<size_t> raw) -> std::vector<size_t> {
+            std::sort(raw.begin(), raw.end(), [&](size_t a, size_t b) {
+                if (deep_bufs[a].depth != deep_bufs[b].depth) {
+                    return deep_bufs[a].depth > deep_bufs[b].depth;
+                }
+                return a < b;
+            });
+            raw.erase(std::unique(raw.begin(), raw.end()), raw.end());
+            std::unordered_map<odb::dbNet*, size_t> det_cnt;
+            std::vector<size_t> kept;
+            kept.reserve(raw.size());
+            for (size_t dbi : raw) {
+                const auto& db = deep_bufs[dbi];
+                const size_t lost = det_cnt[db.out_net];
+                if (db.out_load_count > lost) {
+                    kept.push_back(dbi);
+                }
+                if (db.cur_in_net) {
+                    det_cnt[db.cur_in_net] += 1u;
+                }
+            }
+            return kept;
+        };
+
         // Build diverse candidate subsets:
-        // (1) Every individual top-12 critical deep buffer (so an intermediate
-        //     trunk like d=6 Hi_97 covering d=7/d=8 at 43um is evaluated
-        //     cleanly instead of being shadowed by a distant d=7 leaf!).
-        // (2) Independent (non-nested) multi-buffer cuts of size 2..4!
+        // (1) Individual top-12 critical deep buffers
+        // (2) Full multi-tap serial daisy-chain star-cuts {b2, b3, ..., bk}
+        //     (collapsing all stages of Booth_2_ / mul_b_7_ simultaneously!)
+        // (3) Independent (non-nested) multi-branch cuts of size 2..4
         std::vector<std::vector<size_t>> cand_sets;
         const size_t single_lim = std::min<size_t>(db_ord.size(), 12u);
         for (size_t j = 0; j < single_lim; ++j) {
             cand_sets.push_back({db_ord[j]});
         }
         if (max_m >= 2u) {
+            // (2a) Prefix star-cuts over db_ord (captures multi-tap serial chains!):
+            std::vector<size_t> chain_cut;
+            for (size_t dbi : db_ord) {
+                chain_cut.push_back(dbi);
+                auto pruned = pruneVacated(chain_cut);
+                if (pruned.size() >= 2u && pruned.size() <= max_m) {
+                    cand_sets.push_back(std::move(pruned));
+                }
+                if (chain_cut.size() >= 8u) {
+                    break;
+                }
+            }
+            // (2b) Ancestor-chain closure of the #1 worst deep buffer:
+            if (!db_ord.empty() && !deep_bufs[db_ord[0]].anc_deep.empty()) {
+                std::vector<size_t> full_anc{db_ord[0]};
+                for (int anc : deep_bufs[db_ord[0]].anc_deep) {
+                    const size_t ai = static_cast<size_t>(anc);
+                    const double max_sp =
+                        sfMaxSpanDbu(deep_bufs[ai].parent_dist);
+                    if (manhattanDist(rx, ry, deep_bufs[ai].bx,
+                                      deep_bufs[ai].by) <= max_sp) {
+                        full_anc.push_back(ai);
+                    }
+                }
+                auto pruned = pruneVacated(std::move(full_anc));
+                if (pruned.size() >= 2u && pruned.size() <= max_m) {
+                    cand_sets.push_back(std::move(pruned));
+                }
+            }
+            // (3) Independent multi-branch cuts:
             std::vector<size_t> indep;
             for (size_t dbi : db_ord) {
                 bool conflict = false;
@@ -2357,26 +3347,80 @@ std::vector<TreeRebufferMove> probeTreeRebufferMoves(
                 }
                 if (!conflict) {
                     indep.push_back(dbi);
-                    if (indep.size() >= 2u && indep.size() <= std::min<size_t>(max_m, 4u)) {
+                    if (indep.size() >= 2u &&
+                        indep.size() <= std::min<size_t>(max_m, 5u)) {
                         cand_sets.push_back(indep);
-                    }
-                }
-            }
-            // Also try balanced mid-chain + deep-chain 2-cut (e.g. d=4 & d=6):
-            if (single_lim >= 3u) {
-                for (size_t a = 0; a < std::min<size_t>(single_lim, 6u); ++a) {
-                    for (size_t b = a + 1; b < std::min<size_t>(single_lim, 8u); ++b) {
-                        if (deep_bufs[db_ord[a]].depth !=
-                            deep_bufs[db_ord[b]].depth) {
-                            cand_sets.push_back({db_ord[a], db_ord[b]});
-                            break;
-                        }
                     }
                 }
             }
         }
 
+        // Build optional LVT root co-upsize choices:
+        std::vector<const CellModel*> root_choices{&root_orig};
+        if (common.actions.resize && !root_inst->isFixed() &&
+            !root_inst->isDoNotTouch() &&
+            !analysis.resizeExcluded(root_inst) &&
+            !root_orig.cell->isClockGate() &&
+            !root_orig.cell->isIsolationCell() &&
+            !root_orig.cell->isLevelShifter() &&
+            (!root_orig.cell->hasSequentials() ||
+             common.allow_sequential_resize) &&
+            !analysis.protectedInputs(root_inst,
+                                      root_orig.cell->hasSequentials())) {
+            auto* orig_rm = root_inst->getMaster();
+            auto ups = cells.jointResize(root_state, false, false);
+            int max_rvt = analysis.vtRank(root_orig.cell);
+            for (const auto* cm : ups) {
+                if (cm && cm->cell &&
+                    !isDelayMasterName(cm->master->getName())) {
+                    max_rvt = std::max(max_rvt, analysis.vtRank(cm->cell));
+                }
+            }
+            const bool r_single_or_seq =
+                root_orig.cell->isBuffer() || root_orig.cell->isInverter() ||
+                root_orig.cell->hasSequentials();
+            const double max_r_area =
+                r_single_or_seq ? kInf : (4.0 * root_orig.area);
+            std::vector<const CellModel*> lvt_rups;
+            for (const auto* cm : ups) {
+                if (!cm || !cm->master || !cm->cell ||
+                    isDelayMasterName(cm->master->getName()) ||
+                    cm->area > max_r_area) {
+                    continue;
+                }
+                if (zero_displacement_only &&
+                    (cm->master->getWidth() != orig_rm->getWidth() ||
+                     cm->master->getHeight() != orig_rm->getHeight() ||
+                     cm->area > root_orig.area)) {
+                    continue;
+                }
+                if (!analysis.hasVtGroups() ||
+                    analysis.vtRank(cm->cell) == max_rvt) {
+                    lvt_rups.push_back(cm);
+                }
+            }
+            std::sort(lvt_rups.begin(), lvt_rups.end(),
+                      [](const CellModel* a, const CellModel* b) {
+                          if (a->area != b->area) {
+                              return a->area < b->area;
+                          }
+                          return a->max_cap < b->max_cap;
+                      });
+            if (!lvt_rups.empty()) {
+                root_choices.push_back(lvt_rups[lvt_rups.size() / 2]);
+                if (lvt_rups.back() != root_choices.back()) {
+                    root_choices.push_back(lvt_rups.back());
+                }
+            }
+        }
+
+        struct ScoredSf {
+            TreeRebufferMove mv;
+            double eff_score = -kInf;
+        };
+        std::vector<ScoredSf> sf_scored;
         std::set<std::string> seen_sf_keys;
+
         for (const auto& chosen_dbs : cand_sets) {
             if (chosen_dbs.empty() || chosen_dbs.size() > free_slots) {
                 continue;
@@ -2385,117 +3429,342 @@ std::vector<TreeRebufferMove> probeTreeRebufferMoves(
             float extra_c = 0.0f;
             std::vector<odb::dbITerm*> reroot_iterms;
             reroot_iterms.reserve(chosen_dbs.size());
+            std::unordered_map<odb::dbNet*, float> shed_cap_by_net;
             for (size_t dbi : chosen_dbs) {
                 const auto& db = deep_bufs[dbi];
                 chosen_mask[dbi] = 1;
-                extra_c += db.in_cap +
-                           float(manhattanDist(rx, ry, db.bx, db.by) * c_per_dbu);
+                extra_c +=
+                    db.in_cap +
+                    float(manhattanDist(rx, ry, db.bx, db.by) * c_per_dbu_sf);
                 reroot_iterms.push_back(db.in_iterm);
+                if (db.cur_in_net) {
+                    shed_cap_by_net[db.cur_in_net] +=
+                        db.in_cap + float(db.parent_dist * c_per_dbu);
+                }
             }
             const float new_rcap = root_state.capacitance + extra_c;
-            if (rlim && root_max_c > 0.0f && new_rcap > root_max_c * 0.85f) {
-                continue;
-            }
-            const auto root_rf1 = analysis.predictedTimingRf(
-                root_orig, new_rcap, root_in_slew, root_in_slew);
-            if (!root_rf1.has_r && !root_rf1.has_f) {
-                continue;
-            }
-            const float rs1 = std::max(
-                root_rf1.has_r ? root_rf1.slew_r : 0.0f,
-                root_rf1.has_f ? root_rf1.slew_f : 0.0f);
-            if (std::isfinite(root_state.slew_limit) &&
-                root_state.slew_limit > 0.0f &&
-                rs1 > root_state.slew_limit * 0.90f) {
-                continue;
-            }
-            double root_dd = 0.0;
-            double root_ds = 0.0;
-            if (root_rf0.has_r && root_rf1.has_r) {
-                root_dd = std::max(root_dd, double(root_rf1.delay_r - root_rf0.delay_r));
-                root_ds = std::max(root_ds, double(root_rf1.slew_r - root_rf0.slew_r));
-            }
-            if (root_rf0.has_f && root_rf1.has_f) {
-                root_dd = std::max(root_dd, double(root_rf1.delay_f - root_rf0.delay_f));
-                root_ds = std::max(root_ds, double(root_rf1.slew_f - root_rf0.slew_f));
-            }
-            const double root_pen = root_dd + 0.35 * std::max(0.0, root_ds);
 
-            double after_act = kInf;
-            double after_real = kInf;
-            double tns_gain = 0.0;
-            for (const auto& sk : sinks) {
-                // Find the deepest re-rooted ancestor buffer on sk's path:
-                int reroot_anc = -1;
-                for (auto it = sk.ancestor_deep_bufs.rbegin();
-                     it != sk.ancestor_deep_bufs.rend(); ++it) {
-                    if (chosen_mask[static_cast<size_t>(*it)]) {
-                        reroot_anc = *it;
-                        break;
+            // Precompute unloading speedup on intermediate buffer nets (b1, b2, ...)
+            // that shed child buffers when chosen_dbs are re-rooted onto root_net:
+            std::unordered_map<odb::dbNet*, double> unload_gain_by_net;
+            for (const auto& [snet, sc] : shed_cap_by_net) {
+                if (sc <= 0.0f || snet == root_state.net) {
+                    continue;
+                }
+                const auto sit = net_to_state.find(snet);
+                if (sit == net_to_state.end() || !sit->second ||
+                    !sit->second->driver) {
+                    continue;
+                }
+                const auto smod = analysis.driverModel(*sit->second);
+                if (!smod.cell || !smod.output) {
+                    continue;
+                }
+                const float sd0 = analysis.predictedDelay(
+                    smod, sit->second->capacitance, sit->second->input_slew);
+                const float sd1 = analysis.predictedDelay(
+                    smod, std::max(0.0f, sit->second->capacitance - sc),
+                    sit->second->input_slew);
+                if (std::isfinite(sd0) && std::isfinite(sd1) && sd0 > sd1) {
+                    unload_gain_by_net[snet] =
+                        std::min(40e-12, double(sd0 - sd1));
+                }
+            }
+
+            for (const CellModel* rc : root_choices) {
+                CellModel r_eval = *rc;
+                if (rc != &root_orig) {
+                    r_eval.output = rc->cell->findLibertyPort(
+                        root_state.driver->getMTerm()->getConstName());
+                    if (root_crit_in_name) {
+                        r_eval.input =
+                            rc->cell->findLibertyPort(root_crit_in_name);
+                    }
+                    if (!r_eval.output ||
+                        (root_crit_in_name && !r_eval.input)) {
+                        continue;
                     }
                 }
-                double delta = -root_pen;
-                if (reroot_anc >= 0) {
-                    const auto& db = deep_bufs[static_cast<size_t>(reroot_anc)];
-                    const double saved_up = double(db.in_arrival - at_root);
-                    const double new_w =
-                        r_per_dbu * manhattanDist(rx, ry, db.bx, db.by) *
-                        double(new_rcap);
-                    delta = saved_up - new_w - root_pen;
+                float r_max_c = kInf;
+                bool rlim = false;
+                r_eval.output->capacitanceLimit(sta::MinMax::max(), r_max_c, rlim);
+                if (rlim && r_max_c > 0.0f &&
+                    new_rcap > r_max_c * sf_max_c_frac) {
+                    continue;
                 }
-                const double new_as = double(sk.active_slack) + delta;
-                const double new_rs = double(sk.real_slack) + delta;
-                after_act = std::min(after_act, new_as);
-                after_real = std::min(after_real, new_rs);
-                if (sk.real_slack < 0.0f || new_rs < 0.0) {
-                    tns_gain +=
-                        std::min(0.0, new_rs) - std::min(0.0, double(sk.real_slack));
+                const auto root_rf1 = analysis.predictedTimingRf(
+                    r_eval, new_rcap, root_in_slew, root_in_slew);
+                if (!root_rf1.has_r && !root_rf1.has_f) {
+                    continue;
                 }
-            }
-            if (!std::isfinite(after_act) || !std::isfinite(after_real)) {
-                continue;
-            }
-            if (std::isfinite(wns_guard_floor) &&
-                after_real < double(wns_guard_floor)) {
-                continue;
-            }
-            const double wns_gain = after_act - before_active_min;
-            if (wns_gain < 15e-12 || tns_gain < -50e-12) {
-                continue;
-            }
-            const double eff_gain = wns_gain;
+                const float rs1 = std::max(
+                    root_rf1.has_r ? root_rf1.slew_r : 0.0f,
+                    root_rf1.has_f ? root_rf1.slew_f : 0.0f);
+                if (std::isfinite(root_state.slew_limit) &&
+                    root_state.slew_limit > 0.0f) {
+                    const float max_rs =
+                        std::max(sf_max_sr, root_state.slew_ratio - 0.03f);
+                    if ((rs1 / root_state.slew_limit) > max_rs) {
+                        continue;
+                    }
+                }
+                if (rs1 > std::max(sf_abs_slew_cap, root_s0 * 1.10f)) {
+                    continue;
+                }
 
-            std::ostringstream skey;
-            skey << "starflatten:" << root_state.net->getId() << ":m"
-                 << chosen_dbs.size() << ":"
-                 << deep_bufs[chosen_dbs[0]].inst->getId();
-            if (!seen_sf_keys.insert(skey.str()).second) {
-                continue;
-            }
-
-            TreeRebufferMove mv;
-            mv.plan.root_net = root_state.net;
-            mv.plan.reconnected_leaf_iterms = std::move(reroot_iterms);
-            mv.action_key = skey.str();
-            mv.active_slack_gain = eff_gain;
-            mv.real_after_min_slack = after_real;
-            mv.added_area = 0.0;
-            mv.added_leakage = 0.0;
-            mv.new_buffer_count = 0u;
-            mv.net_buffer_delta = 0;
-            mv.locked_insts.push_back(root_inst);
-            mv.locked_nets.push_back(root_state.net);
-            for (size_t dbi : chosen_dbs) {
-                const auto& db = deep_bufs[dbi];
-                mv.locked_insts.push_back(db.inst);
-                if (db.cur_in_net) {
-                    mv.locked_nets.push_back(db.cur_in_net);
+                // Upstream input cap protection if root_inst was co-upsized:
+                double dd_root_prev = 0.0;
+                double root_up_tns = 0.0;
+                double cand_sf_before_real = sf_before_real_min;
+                double after_real = kInf;
+                bool root_in_blocked = false;
+                std::vector<std::pair<odb::dbNet*, float>> up_cap_deltas;
+                if (rc != &root_orig) {
+                    for (auto* pin : root_inst->getITerms()) {
+                        if (pin->getIoType() != odb::dbIoType::INPUT ||
+                            pin->getSigType().isSupply() || !pin->getNet()) {
+                            continue;
+                        }
+                        auto* sta_pin = network->dbToSta(pin);
+                        const auto* op = network->libertyPort(sta_pin);
+                        const auto* np = rc->cell->findLibertyPort(
+                            pin->getMTerm()->getConstName());
+                        if (!op || !np || op->isClock() ||
+                            sta->isClock(sta_pin, sta->cmdMode())) {
+                            continue;
+                        }
+                        const float dc = np->capacitance(sta::MinMax::max()) -
+                                         op->capacitance(sta::MinMax::max());
+                        if (dc <= 0.0f) {
+                            continue;
+                        }
+                        up_cap_deltas.emplace_back(pin->getNet(), dc);
+                        if (const auto pit = net_to_state.find(pin->getNet());
+                            pit != net_to_state.end() && pit->second &&
+                            pit->second->driver) {
+                            const auto pmod = analysis.driverModel(*pit->second);
+                            if (pmod.cell && pmod.output) {
+                                const auto pr0 = analysis.predictedTimingRf(
+                                    pmod, pit->second->capacitance,
+                                    pit->second->input_slew,
+                                    pit->second->input_slew);
+                                const auto pr1 = analysis.predictedTimingRf(
+                                    pmod, pit->second->capacitance + dc,
+                                    pit->second->input_slew,
+                                    pit->second->input_slew);
+                                double pdd = 0.0, pds = 0.0;
+                                if (pr0.has_r && pr1.has_r) {
+                                    pdd = std::max(
+                                        pdd, double(pr1.delay_r - pr0.delay_r));
+                                    pds = std::max(
+                                        pds, double(pr1.slew_r - pr0.slew_r));
+                                }
+                                if (pr0.has_f && pr1.has_f) {
+                                    pdd = std::max(
+                                        pdd, double(pr1.delay_f - pr0.delay_f));
+                                    pds = std::max(
+                                        pds, double(pr1.slew_f - pr0.slew_f));
+                                }
+                                const double p_pen =
+                                    pdd + 0.30 * std::max(0.0, pds);
+                                if (!root_orig.cell->hasSequentials()) {
+                                    dd_root_prev = std::max(dd_root_prev, p_pen);
+                                } else {
+                                    const float d_rs =
+                                        fastPinMaxSlack(sta, sta_pin);
+                                    if (std::isfinite(d_rs)) {
+                                        cand_sf_before_real = std::min(
+                                            cand_sf_before_real, double(d_rs));
+                                        const double d_new =
+                                            double(d_rs) - p_pen;
+                                        after_real =
+                                            std::min(after_real, d_new);
+                                        if (d_rs < 0.0f || d_new < 0.0) {
+                                            root_up_tns +=
+                                                std::min(0.0, d_new) -
+                                                std::min(0.0, double(d_rs));
+                                        }
+                                        if (d_rs < 15e-12f && p_pen > 2.0e-12) {
+                                            root_in_blocked = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                for (const auto& pld : pit->second->loads) {
+                                    if (pld.term == pin) {
+                                        continue;
+                                    }
+                                    const float s_rs = fastPinMaxSlack(
+                                        sta, network->dbToSta(pld.term));
+                                    if (std::isfinite(s_rs)) {
+                                        cand_sf_before_real = std::min(
+                                            cand_sf_before_real, double(s_rs));
+                                        const double s_new =
+                                            double(s_rs) - p_pen;
+                                        after_real =
+                                            std::min(after_real, s_new);
+                                        if (s_rs < 0.0f || s_new < 0.0) {
+                                            root_up_tns +=
+                                                std::min(0.0, s_new) -
+                                                std::min(0.0, double(s_rs));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
+                if (root_in_blocked) {
+                    continue;
+                }
+
+                double root_dd = -double(kInf);
+                double root_ds = -double(kInf);
+                if (root_rf0.has_r && root_rf1.has_r) {
+                    root_dd = std::max(
+                        root_dd, double(root_rf1.delay_r - root_rf0.delay_r));
+                    root_ds = std::max(
+                        root_ds, double(root_rf1.slew_r - root_rf0.slew_r));
+                }
+                if (root_rf0.has_f && root_rf1.has_f) {
+                    root_dd = std::max(
+                        root_dd, double(root_rf1.delay_f - root_rf0.delay_f));
+                    root_ds = std::max(
+                        root_ds, double(root_rf1.slew_f - root_rf0.slew_f));
+                }
+                if (!std::isfinite(root_dd)) {
+                    continue;
+                }
+                const double root_pen =
+                    root_dd + dd_root_prev + 0.32 * std::max(0.0, root_ds);
+
+                double after_act = kInf;
+                double tns_gain = root_up_tns;
+                for (const auto& sk : sinks) {
+                    // Find the deepest re-rooted ancestor buffer on sk's path:
+                    int reroot_anc = -1;
+                    for (auto it = sk.ancestor_deep_bufs.rbegin();
+                         it != sk.ancestor_deep_bufs.rend(); ++it) {
+                        if (chosen_mask[static_cast<size_t>(*it)]) {
+                            reroot_anc = *it;
+                            break;
+                        }
+                    }
+                    double delta = 0.0;
+                    if (reroot_anc < 0) {
+                        double unload_sum = 0.0;
+                        for (size_t ni = 1; ni < sk.path_nets.size(); ++ni) {
+                            if (const auto uit =
+                                    unload_gain_by_net.find(sk.path_nets[ni]);
+                                uit != unload_gain_by_net.end()) {
+                                unload_sum += uit->second;
+                            }
+                        }
+                        delta = unload_sum - root_pen;
+                    } else {
+                        const auto& db =
+                            deep_bufs[static_cast<size_t>(reroot_anc)];
+                        const double saved_up = double(db.in_arrival - at_root);
+                        const double new_w =
+                            r_per_dbu * manhattanDist(rx, ry, db.bx, db.by) *
+                            0.65 * double(new_rcap);
+                        const double db_s1 = double(rs1) + 2.0 * new_w;
+                        const double db_slew_pen =
+                            0.30 * std::max(0.0, db_s1 - double(db.in_slew));
+                        double down_unload = 0.0;
+                        bool seen_db_out = false;
+                        for (odb::dbNet* pn : sk.path_nets) {
+                            if (pn == db.out_net) {
+                                seen_db_out = true;
+                            }
+                            if (seen_db_out) {
+                                if (const auto uit =
+                                        unload_gain_by_net.find(pn);
+                                    uit != unload_gain_by_net.end()) {
+                                    down_unload += uit->second;
+                                }
+                            }
+                        }
+                        delta = saved_up + down_unload - new_w - db_slew_pen -
+                                root_pen;
+                    }
+                    const double new_as = double(sk.active_slack) + delta;
+                    const double new_rs = double(sk.real_slack) + delta;
+                    after_act = std::min(after_act, new_as);
+                    after_real = std::min(after_real, new_rs);
+                    if (sk.real_slack < 0.0f || new_rs < 0.0) {
+                        tns_gain += std::min(0.0, new_rs) -
+                                    std::min(0.0, double(sk.real_slack));
+                    }
+                }
+                if (!std::isfinite(after_act) || !std::isfinite(after_real)) {
+                    continue;
+                }
+                if (std::isfinite(wns_guard_floor) &&
+                    after_real < double(wns_guard_floor)) {
+                    continue;
+                }
+                const double wns_gain = after_act - before_active_min;
+                if (wns_gain < 10e-12 || tns_gain < -5e-12) {
+                    continue;
+                }
+
+                std::ostringstream skey;
+                skey << "starflatten:" << root_state.net->getId() << ":m"
+                     << chosen_dbs.size() << ":"
+                     << deep_bufs[chosen_dbs[0]].inst->getId() << ":"
+                     << (rc != &root_orig ? rc->master->getName() : "keep");
+                if (!seen_sf_keys.insert(skey.str()).second) {
+                    continue;
+                }
+
+                TreeRebufferMove mv;
+                mv.plan.root_net = root_state.net;
+                mv.plan.reconnected_leaf_iterms = reroot_iterms;
+                if (rc != &root_orig) {
+                    mv.plan.new_tree.driver_replacement =
+                        CellReplacement{root_inst, rc->master};
+                }
+                mv.action_key = skey.str();
+                mv.active_slack_gain = wns_gain;
+                mv.real_after_min_slack = after_real;
+                mv.added_area =
+                    (rc != &root_orig) ? (rc->area - root_orig.area) : 0.0;
+                mv.added_leakage =
+                    (rc != &root_orig)
+                        ? (DesignAnalysis::cellLeakage(rc->cell) -
+                           DesignAnalysis::cellLeakage(root_orig.cell))
+                        : 0.0;
+                mv.new_buffer_count = 0u;
+                mv.net_buffer_delta = 0;
+                mv.locked_insts.push_back(root_inst);
+                mv.locked_nets.push_back(root_state.net);
+                for (size_t dbi : chosen_dbs) {
+                    const auto& db = deep_bufs[dbi];
+                    mv.locked_insts.push_back(db.inst);
+                    if (db.cur_in_net) {
+                        mv.locked_nets.push_back(db.cur_in_net);
+                    }
+                }
+                for (auto* rb : rem_bufs) {
+                    mv.locked_insts.push_back(rb);
+                }
+                mv.upstream_cap_deltas = std::move(up_cap_deltas);
+
+                const double eff_sf_score =
+                    wns_gain +
+                    0.05 * std::clamp(tns_gain, -25e-12, 300e-12) -
+                    0.6e-12 * std::max(0.0, mv.added_area / dbu2);
+                sf_scored.push_back({std::move(mv), eff_sf_score});
             }
-            for (auto* rb : rem_bufs) {
-                mv.locked_insts.push_back(rb);
-            }
-            out.push_back(std::move(mv));
+        }
+
+        std::sort(sf_scored.begin(), sf_scored.end(),
+                  [](const ScoredSf& a, const ScoredSf& b) {
+                      return a.eff_score > b.eff_score;
+                  });
+        for (auto& s : sf_scored) {
+            out.push_back(std::move(s.mv));
         }
     }
     if (star_flatten_only) {

@@ -143,7 +143,8 @@ std::vector<UnbufferMove> probeUnbufferMoves(
     sta::dbSta* sta, const detail::NetState& buf_out_state,
     const std::unordered_map<odb::dbNet*, const detail::NetState*>& net_to_state,
     const std::function<float(odb::dbObject*, float)>& active_load_slack,
-    const RepairCommonOptions& common, float wns_guard_floor);
+    const RepairCommonOptions& common, float wns_guard_floor,
+    bool post_gr_focus = false);
 
 struct TreeRebufferPlan {
     odb::dbNet* root_net = nullptr;
@@ -179,7 +180,9 @@ std::vector<TreeRebufferMove> probeTreeRebufferMoves(
     const std::unordered_map<odb::dbInst*, const detail::NetState*>& driven_by_inst,
     const std::function<float(odb::dbObject*, float)>& active_load_slack,
     const RepairCommonOptions& common, float wns_guard_floor,
-    bool star_flatten_only = false);
+    bool star_flatten_only = false,
+    bool zero_displacement_only = false,
+    bool post_gr_focus = false);
 
 // Distributed 2-stage tapered inverter-pair repeaters (INV_1 at 1/3 -> INV_2 at 2/3)
 // represented directly as a 2-node postorder BufferTreePlan!

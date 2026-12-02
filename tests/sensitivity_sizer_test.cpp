@@ -1543,4 +1543,98 @@ endmodule
     db_network_->checkAxioms();
 }
 
+// Verify Operator 2:
+//   (1) Unbuffer + Driver Co-Upsize on a short-step redundant buffer next to a
+//       critical sibling (where unbuffering without co-upsizing would hurt the
+//       sibling, and 1/d_ub previously inflated wire RC).
+//   (2) Multi-tap 4-stage serial daisy-chain StarFlatten + root DFF co-upsize.
+TEST_F(SensitivitySizerTest, ConeOptUnbufferCoUpsizeAndStarFlatten) {
+    const std::string verilog = R"(
+module top(
+    input clk,
+    input a1, input a2, input d_in,
+    output y_sib, output y_out0, output y_out1,
+    output z1, output z2, output z3, output z4
+);
+  wire n_in, n_red;
+  NAND2_X1 u_nand (.A1(a1), .A2(a2), .ZN(n_in));
+  BUF_X2 u_sib (.A(n_in), .Z(y_sib));
+  BUF_X1 u_red_buf (.A(n_in), .Z(n_red));
+  BUF_X2 u_l0 (.A(n_red), .Z(y_out0));
+  BUF_X2 u_l1 (.A(n_red), .Z(y_out1));
+
+  wire c0, c1, c2, c3, c4;
+  DFF_X1 u_ff (.D(d_in), .CK(clk), .Q(c0));
+  BUF_X4 b1 (.A(c0), .Z(c1));
+  BUF_X8 s1 (.A(c1), .Z(z1));
+  BUF_X4 b2 (.A(c1), .Z(c2));
+  BUF_X8 s2 (.A(c2), .Z(z2));
+  BUF_X4 b3 (.A(c2), .Z(c3));
+  BUF_X8 s3 (.A(c3), .Z(z3));
+  BUF_X4 b4 (.A(c3), .Z(c4));
+  BUF_X8 s4 (.A(c4), .Z(z4));
+endmodule
+)";
+    readInlineVerilog("cone_opt_unbuf_starflatten", verilog);
+    block_->findInst("u_nand")->setLocation(10000, 10000);
+    block_->findInst("u_red_buf")->setLocation(11600, 10000);
+    block_->findInst("u_sib")->setLocation(13000, 10000);
+    block_->findInst("u_l0")->setLocation(15000, 10000);
+    block_->findInst("u_l1")->setLocation(15000, 12800);
+
+    block_->findInst("u_ff")->setLocation(10000, 20000);
+    block_->findInst("b1")->setLocation(14000, 20000);
+    block_->findInst("s1")->setLocation(15000, 22800);
+    block_->findInst("b2")->setLocation(18000, 20000);
+    block_->findInst("s2")->setLocation(19000, 22800);
+    block_->findInst("b3")->setLocation(22000, 20000);
+    block_->findInst("s3")->setLocation(23000, 22800);
+    block_->findInst("b4")->setLocation(26000, 20000);
+    block_->findInst("s4")->setLocation(27000, 22800);
+    ecc::legalizeRepairPlacement(block_, &dp_);
+    for (const char* fixed_ld :
+         {"u_sib", "u_l0", "u_l1", "s1", "s2", "s3", "s4"}) {
+        block_->findInst(fixed_ld)->setPlacementStatus(
+            odb::dbPlacementStatus::FIRM);
+    }
+
+    dialPortSlack("y_sib", -0.075e-9f);
+    dialPortSlack("y_out0", -0.090e-9f);
+    dialPortSlack("y_out1", -0.090e-9f);
+    dialPortSlack("z1", 0.05e-9f);
+    dialPortSlack("z2", -0.03e-9f);
+    dialPortSlack("z3", -0.09e-9f);
+    dialPortSlack("z4", -0.15e-9f);
+    refreshTiming();
+
+    ecc::ConeOptRuntime cone_rt;
+    cone_rt.constraints = runtime_.constraints;
+    cone_rt.prepare = [&]() { ecc::legalizeRepairPlacement(block_, &dp_); };
+    cone_rt.place_new_instance = [](odb::dbInst* inst) {
+        if (inst) {
+            inst->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+        }
+    };
+
+    ecc::ConeOptOptions options;
+    options.common.tolerances.check_hold = false;
+    options.common.tolerances.check_drv = false;
+    options.final_legalize = true;
+
+    const auto res = ecc::ConeOptRepairer::run(
+        block_, sta_.get(), [&]() { refreshTiming(); }, &resizer_, options,
+        cone_rt);
+    ASSERT_TRUE(res.ok) << res.message;
+    EXPECT_GT(res.after.setup_wns, res.before.setup_wns + 0.04e-9f);
+    EXPECT_GT(res.after.setup_tns, res.before.setup_tns);
+    EXPECT_GT(res.tree_rebuffers, 0u);
+    EXPECT_GT(res.unbuffered_nets + res.area_recovery_deleted_bufs, 0u);
+    EXPECT_EQ(block_->findInst("u_red_buf"), nullptr);
+    EXPECT_NE(std::string(block_->findInst("u_nand")->getMaster()->getName()),
+              "NAND2_X1");
+    EXPECT_NO_THROW(dp_.checkPlacement(false));
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+    db_network_->checkAxioms();
+}
+
 } // namespace

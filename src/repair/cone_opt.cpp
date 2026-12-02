@@ -1906,27 +1906,55 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     };
 
                     // ---------------------------------------------------------
-                    // Row 0: ZeroArea Daisy-Chain Star-Flatten
+                    // Row 0: Daisy-Chain Star-Flatten (with optional root LVT co-upsize)
                     // ---------------------------------------------------------
                     if (cfg.row == ConeWaveKind::StarFlatten) {
                         if (options.common.actions.buffer &&
                             (fmask & opBit(ConeOpClass::TreeRebuffer)) == 0u) {
+                            const bool is_post_gr_op2 =
+                                (cfg.phase == ConePhaseKind::WnsFocusPass ||
+                                 cfg.phase ==
+                                     ConePhaseKind::PostLegalizePolish);
+                            const float eff_sf_floor =
+                                is_post_gr_op2
+                                    ? std::max(cfg.wns_guard_floor,
+                                               raw_wns - options.common
+                                                             .tolerances
+                                                             .wns_absolute)
+                                    : cfg.wns_guard_floor;
                             auto tr_moves = setup_ops::probeTreeRebufferMoves(
                                 analysis, cells, sta, state, net_to_state,
                                 driven_by_inst, active_load_fn, options.common,
-                                cfg.wns_guard_floor,
-                                /*star_flatten_only=*/true);
+                                eff_sf_floor,
+                                /*star_flatten_only=*/true,
+                                cfg.zero_displacement_only, is_post_gr_op2);
                             for (auto& tm : tr_moves) {
-                                if (isFailed(ConeOpClass::TreeRebuffer,
-                                             tm.action_key)) {
+                                if (result.after.area + tm.added_area >
+                                        area_limit ||
+                                    (tm.added_area > 0.0 &&
+                                     !allow_area_expansion) ||
+                                    isFailed(ConeOpClass::TreeRebuffer,
+                                             tm.action_key) ||
+                                    wouldCreateUpstreamDrv(
+                                        tm.upstream_cap_deltas)) {
                                     continue;
                                 }
                                 double clamped = 0.0, w_roi = 0.0;
                                 if (!makeScore(ConeOpClass::TreeRebuffer,
-                                               tm.active_slack_gain, 0.0, 0.0,
+                                               tm.active_slack_gain,
+                                               tm.added_area, tm.added_leakage,
                                                0, clamped, w_roi)) {
                                     continue;
                                 }
+                                const bool zdisp =
+                                    !tm.plan.new_tree.driver_replacement
+                                         .has_value() ||
+                                    (tm.plan.new_tree.driver_replacement
+                                             ->master->getWidth() ==
+                                         tm.plan.new_tree.driver_replacement
+                                             ->instance->getMaster()
+                                             ->getWidth() &&
+                                     tm.added_area <= 0.0);
                                 UnifiedMoveProposal prop;
                                 prop.op_class = ConeOpClass::TreeRebuffer;
                                 prop.driver_net = dnode.net;
@@ -1939,7 +1967,9 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                 prop.clamped_gain = clamped;
                                 prop.raw_gain = tm.active_slack_gain;
                                 prop.weighted_roi = w_roi;
-                                prop.zero_displacement = true;
+                                prop.added_area = tm.added_area;
+                                prop.added_leakage = tm.added_leakage;
+                                prop.zero_displacement = zdisp;
                                 prop.rewires_pins_or_topo = true;
                                 prop.action_key = std::move(tm.action_key);
                                 prop.tree_rebuffer_plan = std::move(tm.plan);
@@ -1947,7 +1977,12 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                     std::move(tm.locked_insts);
                                 prop.extra_locked_nets =
                                     std::move(tm.locked_nets);
+                                prop.upstream_cap_deltas =
+                                    std::move(tm.upstream_cap_deltas);
                                 considerStrictRoi(std::move(prop));
+                                if (is_post_gr_op2) {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2218,14 +2253,27 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         // (2) Unbuffer & SuperNet TreeRebuffer (buffer removal):
                         if (!cfg.zero_displacement_only &&
                             options.common.actions.buffer) {
+                            const bool is_post_gr_op2 =
+                                (cfg.phase == ConePhaseKind::WnsFocusPass ||
+                                 cfg.phase ==
+                                     ConePhaseKind::PostLegalizePolish);
+                            const float eff_ub_wns_floor =
+                                is_post_gr_op2
+                                    ? std::max(cfg.wns_guard_floor,
+                                               raw_wns - options.common
+                                                             .tolerances
+                                                             .wns_absolute)
+                                    : cfg.wns_guard_floor;
                             if ((fmask & opBit(ConeOpClass::Unbuffer)) == 0u) {
                                 auto unbuf_moves = setup_ops::probeUnbufferMoves(
                                     analysis, cells, sta, state, net_to_state,
                                     active_load_fn, options.common,
-                                    cfg.wns_guard_floor);
+                                    eff_ub_wns_floor, is_post_gr_op2);
                                 for (auto& um : unbuf_moves) {
                                     if (result.after.area + um.added_area >
                                             area_limit ||
+                                        (is_post_gr_op2 && um.added_area > 0.0 &&
+                                         !allow_area_expansion) ||
                                         isFailed(ConeOpClass::Unbuffer,
                                                  um.action_key) ||
                                         wouldCreateUpstreamDrv(
@@ -2268,6 +2316,9 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                     prop.upstream_cap_deltas =
                                         std::move(um.upstream_cap_deltas);
                                     considerStrictRoi(std::move(prop));
+                                    if (is_post_gr_op2) {
+                                        break;
+                                    }
                                 }
                             }
 
@@ -2276,13 +2327,18 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                 auto tr_moves = setup_ops::probeTreeRebufferMoves(
                                     analysis, cells, sta, state, net_to_state,
                                     driven_by_inst, active_load_fn,
-                                    options.common, cfg.wns_guard_floor);
+                                    options.common, cfg.wns_guard_floor,
+                                    /*star_flatten_only=*/
+                                    (cfg.max_buffer_probes == 0u),
+                                    cfg.zero_displacement_only, is_post_gr_op2);
                                 for (auto& tm : tr_moves) {
                                     if ((tm.net_buffer_delta > 0 &&
                                          static_cast<unsigned>(
                                              tm.net_buffer_delta) > rem_bufs) ||
                                         result.after.area + tm.added_area >
                                             area_limit ||
+                                        (tm.added_area > 0.0 &&
+                                         !allow_area_expansion) ||
                                         isFailed(ConeOpClass::TreeRebuffer,
                                                  tm.action_key) ||
                                         wouldCreateUpstreamDrv(
@@ -2298,6 +2354,17 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                                    w_roi)) {
                                         continue;
                                     }
+                                    const bool tr_zdisp =
+                                        tm.new_buffer_count == 0 &&
+                                        (!tm.plan.new_tree.driver_replacement
+                                              .has_value() ||
+                                         (tm.plan.new_tree.driver_replacement
+                                                  ->master->getWidth() ==
+                                              tm.plan.new_tree
+                                                  .driver_replacement->instance
+                                                  ->getMaster()
+                                                  ->getWidth() &&
+                                          tm.added_area <= 0.0));
                                     UnifiedMoveProposal prop;
                                     prop.op_class = ConeOpClass::TreeRebuffer;
                                     prop.driver_net = dnode.net;
@@ -2312,8 +2379,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                     prop.weighted_roi = w_roi;
                                     prop.added_area = tm.added_area;
                                     prop.added_leakage = tm.added_leakage;
-                                    prop.zero_displacement =
-                                        (tm.new_buffer_count == 0);
+                                    prop.zero_displacement = tr_zdisp;
                                     prop.rewires_pins_or_topo = true;
                                     prop.buffer_count =
                                         tm.net_buffer_delta > 0
@@ -3333,6 +3399,15 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                 tr_drv_new_m = p.tree_rebuffer_plan->new_tree
                                                    .driver_replacement->master;
                             }
+                            std::vector<uint32_t> vacated_parent_nets;
+                            for (auto* lf :
+                                 p.tree_rebuffer_plan->reconnected_leaf_iterms) {
+                                if (lf && lf->getNet() &&
+                                    !lf->getNet()->isSpecial()) {
+                                    vacated_parent_nets.push_back(
+                                        lf->getNet()->getId());
+                                }
+                            }
                             std::vector<odb::dbInst*> extra_removed;
                             const auto edit_res = setup_ops::applyTreeRebuffer(
                                 sta, *p.tree_rebuffer_plan, naming,
@@ -3349,10 +3424,28 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             }
                             resizeInAbacus(tr_drv_inst, tr_drv_old_m,
                                            tr_drv_new_m);
+                            if (tr_drv_inst) {
+                                markInstDirty(tr_drv_inst);
+                            }
+                            for (uint32_t vnid : vacated_parent_nets) {
+                                if (auto* vn =
+                                        odb::dbNet::getValidNet(block, vnid)) {
+                                    markNetDirty(vn);
+                                }
+                            }
                             for (const auto& ins : edit_res.insertions) {
                                 if (ins.buffer) {
                                     placeNewInAbacus(ins.buffer);
                                     markInstDirty(ins.buffer);
+                                }
+                                if (ins.input_net) {
+                                    markNetDirty(ins.input_net);
+                                }
+                                if (ins.output_net) {
+                                    markNetDirty(ins.output_net);
+                                }
+                                for (auto* an : ins.affected_nets) {
+                                    markNetDirty(an);
                                 }
                             }
                             markNetDirty(p.tree_rebuffer_plan->root_net);
@@ -5436,8 +5529,8 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 }
             }
 
-            // Step 2A.5: Zero-area StarFlatten on real congestion GR to
-            // collapse deep serial buffer daisy-chains exposed after Pass-1!
+            // Step 2A.5: StarFlatten (with optional root co-upsize) on real
+            // congestion GR to collapse deep serial buffer daisy-chains!
             if (raw_wns < 0.0f && options.common.actions.buffer &&
                 trialsAvailable()) {
                 WaveConfig fcfg;
@@ -5446,10 +5539,10 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 fcfg.effective_target = wns_target;
                 fcfg.bucket_width = 0.25f * d_std;
                 fcfg.roi_cutoff = 0.005 * double(d_std);
-                fcfg.min_gain = std::max(options.min_improvement, 12e-12f);
-                fcfg.zero_displacement_only = true;
-                fcfg.allow_side_tns_tradeoff = true;
-                fcfg.batch_limit = 4u;
+                fcfg.min_gain = std::max(options.min_improvement, 10e-12f);
+                fcfg.zero_displacement_only = false;
+                fcfg.allow_side_tns_tradeoff = false;
+                fcfg.batch_limit = 2u;
                 fcfg.max_driver_probes = 1024u;
                 for (unsigned p = 0; p < 4u && raw_wns < wns_target &&
                                      trialsAvailable();
@@ -5460,7 +5553,8 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         std::min(0.80f * d_std, 0.35f * fcfg.band_width);
                     fcfg.max_wave_gain =
                         std::max(1.0f * d_std, fcfg.band_width);
-                    fcfg.wns_guard_floor = raw_wns - 0.12f * d_std;
+                    fcfg.wns_guard_floor =
+                        raw_wns - options.common.tolerances.wns_absolute;
                     bool fbuilt = false;
                     if (!runConeOptWave(fcfg, active_cone, empty_skip, fbuilt)) {
                         break;
@@ -5667,6 +5761,45 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         if (!hill_won) {
                             break;
                         }
+                    }
+                }
+            }
+
+            // Step 2B: Post-rebuffer critical-cone Unbuffer + StarFlatten
+            // cleanup (collapses any over-buffered fo=1..2 critical leaf
+            // buffers like BUFX2P5 inserted by VgRebuffer during sub_bands,
+            // with max_buffer_probes=0 so zero new buffers are inserted!):
+            if (raw_wns < 0.0f && options.common.actions.buffer) {
+                startPhaseBudget(6u,
+                                 /*ignore_global=*/!options.max_trials
+                                                       .has_value());
+                clearAllFailedHistory();
+                for (unsigned up = 0;
+                     up < 3u && raw_wns < 0.0f && trialsAvailable(); ++up) {
+                    WaveConfig ucfg;
+                    ucfg.phase = ConePhaseKind::WnsFocusPass;
+                    ucfg.row = ConeWaveKind::TopoBreakthrough;
+                    ucfg.effective_target = wns_target;
+                    ucfg.band_width = std::max(0.85f * d_std, 45e-12f);
+                    ucfg.max_delta = std::min(0.65f * d_std, ucfg.band_width);
+                    ucfg.max_wave_gain =
+                        std::max(0.70f * d_std, ucfg.band_width);
+                    ucfg.bucket_width = std::max(2e-12f, 0.12f * d_std);
+                    ucfg.roi_cutoff = 0.001 * double(d_std);
+                    ucfg.min_gain = std::max(options.min_improvement, 4e-12f);
+                    ucfg.wns_guard_floor =
+                        raw_wns - options.common.tolerances.wns_absolute;
+                    ucfg.allow_side_tns_tradeoff = false;
+                    ucfg.allow_endpoint_ff = false;
+                    ucfg.allow_gate_move = false;
+                    ucfg.slack_ordering = true;
+                    ucfg.batch_limit = 2u;
+                    ucfg.max_driver_probes = 256u;
+                    ucfg.max_buffer_probes = 0u;
+                    bool ubuilt = false;
+                    if (!runConeOptWave(ucfg, active_cone, empty_skip,
+                                        ubuilt)) {
+                        break;
                     }
                 }
             }
