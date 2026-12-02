@@ -62,9 +62,19 @@ class IncrementalAbacus {
     // all alive cells placed, zero overflow failures).
     bool verifyLegal();
 
-    // Diagnostics & density-awareness queries for AreaRecovery.
+    // Diagnostics & density-awareness queries for AreaRecovery / Clone / Move.
     double subrowUtilization(odb::dbInst* inst);
     double averageSubrowUtilization() const;
+    // Exact site-level local utilization in [0, 1] around (x_dbu, y_dbu) within
+    // +/- half_w_dbu and +/- half_h_rows (returns 1.0 if blocked by macros).
+    double localDensityAt(int x_dbu, int y_dbu, int half_w_dbu,
+                          int half_h_rows = 2) const;
+    // Snap (target_x_dbu, target_y_dbu) to the nearest low-density whitespace
+    // pocket within search_radius_dbu that can accommodate cell_w_dbu.
+    bool findLowDensityTarget(int target_x_dbu, int target_y_dbu,
+                              int cell_w_dbu, int search_radius_dbu,
+                              double max_util, int& out_x_dbu,
+                              int& out_y_dbu) const;
     unsigned totalMovedCells() const { return total_moved_cells_; }
     double maxDisplacementDbu() const { return max_disp_dbu_; }
 

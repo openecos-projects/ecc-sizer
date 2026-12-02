@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "actions/incremental_abacus.h"
 #include "actions/netlist.h"
 #include "algorithms/cell_candidates.h"
 #include "design_analysis.h"
@@ -214,7 +215,8 @@ std::vector<SplitLoadMove> probeSplitLoadMoves(
     detail::DesignAnalysis& analysis, sta::dbSta* sta,
     const detail::NetState& state,
     const std::function<float(odb::dbObject*, float)>& active_load_slack,
-    const RepairCommonOptions& common, float wns_guard_floor);
+    const RepairCommonOptions& common, float wns_guard_floor,
+    const IncrementalAbacus* abacus = nullptr);
 
 // Exact-Arc Bottom-Up Van Ginneken DP Rebuffering (unifying multi-buffer tree
 // insertion & OpenROAD Rebuffer::rebufferPin on both unbuffered critical nets
@@ -273,7 +275,8 @@ std::vector<CloneGateMove> probeCloneGateMoves(
     const std::unordered_map<odb::dbNet*, const detail::NetState*>& net_to_state,
     const std::unordered_map<odb::dbInst*, const detail::NetState*>& driven_by_inst,
     const std::function<float(odb::dbObject*, float)>& active_load_slack,
-    const RepairCommonOptions& common, float wns_guard_floor);
+    const RepairCommonOptions& common, float wns_guard_floor,
+    const IncrementalAbacus* abacus = nullptr, bool post_gr_focus = true);
 
 // Multi-stage (3..7 levels) Logical-Effort tapered chain co-sizing breaking
 // deep X0P5 -> X0P5 -> ... -> X0P5 Nash-equilibrium lockups atomically.
@@ -328,6 +331,17 @@ class LogicTruthCache {
     std::array<std::vector<CellTruthEntry>, 5> by_inputs_; // index = 1..4 inputs
 };
 
+// Lightweight local peephole logic restructuring (truth-table verified).
+//
+// TODO(logic-restructure / ABC integration):
+//   Current implementation intentionally restricts itself to safe fanout-1
+//   micro-peepholes (InvPairBypass, GateInvFusion, same-master 2-level
+//   AssociativePinPush). Full arrival-driven logic restructuring — including
+//   K-cut AIG rewriting/refactoring, arrival-aware wide/high-stack gate
+//   decomposition (e.g. NAND4/NOR4/AOI222/OAOI211 late-pin extraction),
+//   multi-fanout critical-branch duplication + remapping, and physically aware
+//   technology remapping — should be implemented via real ABC integration
+//   rather than ad-hoc hand-coded cell-pair rules.
 enum class RestructureKind : uint8_t {
     InvPairBypass = 0,
     AssociativePinPush = 1,

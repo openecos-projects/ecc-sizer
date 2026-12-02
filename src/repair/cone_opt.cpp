@@ -1505,10 +1505,25 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         const int signoff_gr_iters =
             movable_insts <= 15000u ? 25 : (movable_insts <= 25000u ? 15 : 12);
         const std::optional<unsigned> eff_max_inserted_buffers =
-            large_design
-                ? std::optional<unsigned>(std::min(
-                      options.max_inserted_buffers.value_or(56u), 56u))
-                : options.max_inserted_buffers;
+            options.max_inserted_buffers.has_value()
+                ? options.max_inserted_buffers
+                : (large_design
+                       ? std::optional<unsigned>(
+                             std::clamp(movable_insts / 500u, 88u, 112u))
+                       : std::nullopt);
+        // Keep Pass-1 conservative (<=56 on >25k designs, matching baseline)
+        // so Pass-2 retains dedicated structural headroom for post-GR critical
+        // CloneGate / SplitLoad / VgRebuffer breakthroughs.
+        const std::optional<unsigned> pass1_max_inserted_buffers =
+            options.max_inserted_buffers.has_value()
+                ? options.max_inserted_buffers
+                : (large_design ? std::optional<unsigned>(56u) : std::nullopt);
+        const auto usedBufferBudget = [&]() -> unsigned {
+            return options.max_inserted_buffers.has_value()
+                       ? result.inserted_buffers
+                       : static_cast<unsigned>(
+                             std::max(0, result.net_buffer_delta));
+        };
 
         PathSearchState path_state{result.before, result.after,
                                    result.inserted_buffers, path_stats};
@@ -1781,8 +1796,15 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
 
                 unsigned drivers_probed = 0;
                 unsigned buffer_nets_probed = 0;
-                const unsigned rem_bufs = remainingBufferBudget(
-                    eff_max_inserted_buffers, result.inserted_buffers);
+                const auto& active_buf_cap =
+                    (cfg.phase == ConePhaseKind::WnsFocusPass ||
+                     cfg.phase == ConePhaseKind::PostLegalizePolish)
+                        ? eff_max_inserted_buffers
+                        : pass1_max_inserted_buffers;
+                const unsigned rem_bufs =
+                    remainingBufferBudget(active_buf_cap, usedBufferBudget());
+                const IncrementalAbacus* abacus_ptr =
+                    inc_abacus.active() ? &inc_abacus : nullptr;
                 const bool can_buffer_globally =
                     !cfg.zero_displacement_only &&
                     options.common.actions.buffer && rem_bufs > 0;
@@ -2571,12 +2593,17 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                 }
                             }
 
-                            if (!resizer && rem_bufs >= 1 &&
-                                allow_area_expansion &&
+                            // Zero-extra-stage SplitLoad: in live GR mode,
+                            // ONLY run on BTerm-bearing nets skipped by
+                            // VgRebuffer (never shadow or blacklist Exact-Arc
+                            // Van Ginneken DP on internal nets!).
+                            if ((!resizer || !state.net->getBTerms().empty()) &&
+                                rem_bufs >= 1 && allow_area_expansion &&
                                 (fmask & opBit(ConeOpClass::GrBuffer)) == 0u) {
                                 auto split_moves = setup_ops::probeSplitLoadMoves(
                                     analysis, sta, state, active_load_fn,
-                                    options.common, cfg.wns_guard_floor);
+                                    options.common, cfg.wns_guard_floor,
+                                    abacus_ptr);
                                 for (auto& sl : split_moves) {
                                     if (result.after.area + sl.added_area >
                                             area_limit ||
@@ -2663,12 +2690,26 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                 }
                             }
 
-                            if (rem_bufs >= 1 && allow_area_expansion &&
+                            // In Pass-1 WideBand/TnsBand (before authoritative
+                            // mid-flow GR and before Pass-1 sizing has settled),
+                            // restrict CloneGate strictly to high-fanout (>=7)
+                            // nets so multi-input clones never add pre-GR pin
+                            // congestion; in Pass-2 (WnsFocusPass / Polish),
+                            // unleash full fo=2..6 post-GR C-dominated cloning!
+                            const bool is_post_gr_focus =
+                                cfg.phase == ConePhaseKind::WnsFocusPass ||
+                                cfg.phase ==
+                                    ConePhaseKind::PostLegalizePolish;
+                            const bool allow_clone_here =
+                                state.loads.size() >= 7 || is_post_gr_focus;
+                            if (allow_clone_here && rem_bufs >= 1 &&
+                                allow_area_expansion &&
                                 (fmask & opBit(ConeOpClass::CloneGate)) == 0u) {
                                 auto clone_moves = setup_ops::probeCloneGateMoves(
                                     analysis, cells, sta, state, net_to_state,
                                     driven_by_inst, active_load_fn,
-                                    options.common, cfg.wns_guard_floor);
+                                    options.common, cfg.wns_guard_floor,
+                                    abacus_ptr, is_post_gr_focus);
                                 for (auto& cmv : clone_moves) {
                                     if (result.after.area + cmv.added_area >
                                             area_limit ||
@@ -2842,8 +2883,13 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 double planned_area = 0.0;
                 unsigned planned_bufs = 0;
                 unsigned planned_inst_edits = 0;
-                const unsigned rem_bufs = remainingBufferBudget(
-                    eff_max_inserted_buffers, result.inserted_buffers);
+                const auto& active_buf_cap =
+                    (cfg.phase == ConePhaseKind::WnsFocusPass ||
+                     cfg.phase == ConePhaseKind::PostLegalizePolish)
+                        ? eff_max_inserted_buffers
+                        : pass1_max_inserted_buffers;
+                const unsigned rem_bufs =
+                    remainingBufferBudget(active_buf_cap, usedBufferBudget());
                 const bool is_topo_row =
                     (cfg.row == ConeWaveKind::TopoBreakthrough ||
                      cfg.row == ConeWaveKind::StarFlatten);
@@ -2882,8 +2928,12 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         isPureStructuralTopo(p.op_class) != batch_structural) {
                         continue;
                     }
-                    if (p.buffer_count > 0 &&
-                        planned_bufs + p.buffer_count > rem_bufs) {
+                    const unsigned pos_buf_delta =
+                        p.net_buffer_delta > 0
+                            ? static_cast<unsigned>(p.net_buffer_delta)
+                            : 0u;
+                    if (pos_buf_delta > 0 &&
+                        planned_bufs + pos_buf_delta > rem_bufs) {
                         continue;
                     }
                     const unsigned inst_w =
@@ -2999,7 +3049,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     sel.push_back(i);
                     planned_inst_edits += inst_w;
                     planned_area += p.added_area;
-                    planned_bufs += p.buffer_count;
+                    planned_bufs += pos_buf_delta;
                     for (auto* inst : prop_insts) {
                         if (inst) {
                             locked_insts.insert(inst);

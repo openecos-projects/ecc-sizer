@@ -1458,6 +1458,89 @@ endmodule
     EXPECT_NO_THROW(dp_.checkPlacement(false));
     EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
     db_network_->checkAxioms();
+
+    int tx = 0, ty = 0;
+    auto* any_inst = *block_->getInsts().begin();
+    any_inst->getLocation(tx, ty);
+    const double d = ab.localDensityAt(tx, ty, 2000, 2);
+    EXPECT_GE(d, 0.0);
+    EXPECT_LE(d, 1.0);
+    int out_x = 0, out_y = 0;
+    EXPECT_TRUE(ab.findLowDensityTarget(tx, ty, 600, 4000, 0.85, out_x, out_y));
+}
+
+// Verify C-dominated CloneGate (fo=4 saturated AOI22_X4 with 4 inputs) and
+// primary-output BTerm SplitLoad (where VgRebuffer skips BTerm nets) both
+// improve setup WNS cleanly while preserving placement legality & Eco axioms.
+TEST_F(SensitivitySizerTest, ConeOptCloneGateAndBTermSplitLoad) {
+    const std::string verilog = R"(
+module top(
+    input clk,
+    input a1, input a2, input b1, input b2, input d_in,
+    output port_tap,
+    output y0, output y1, output y2, output y3,
+    output z0, output z1, output z2
+);
+  wire n_aoi, n_bterm;
+  AOI22_X4 u_aoi (.A1(a1), .A2(a2), .B1(b1), .B2(b2), .ZN(n_aoi));
+  BUF_X16 l0 (.A(n_aoi), .Z(y0));
+  BUF_X16 l1 (.A(n_aoi), .Z(y1));
+  BUF_X16 l2 (.A(n_aoi), .Z(y2));
+  BUF_X16 l3 (.A(n_aoi), .Z(y3));
+
+  // Primary-output BTerm net driven by a locked DFF_X1 alongside 3 internal loads:
+  DFF_X1 u_ff (.D(d_in), .CK(clk), .Q(port_tap));
+  BUF_X16 m0 (.A(port_tap), .Z(z0));
+  BUF_X16 m1 (.A(port_tap), .Z(z1));
+  BUF_X16 m2 (.A(port_tap), .Z(z2));
+endmodule
+)";
+    readInlineVerilog("cone_opt_clone_bterm_split", verilog);
+    // Spread loads spatially inside core, legalize onto rows, then lock FIRM:
+    block_->findInst("l2")->setLocation(22000, 22000);
+    block_->findInst("l3")->setLocation(26000, 22000);
+    block_->findInst("m1")->setLocation(22000, 14000);
+    block_->findInst("m2")->setLocation(26000, 14000);
+    ecc::legalizeRepairPlacement(block_, &dp_);
+    for (const char* fixed_ld : {"l0", "l1", "l2", "l3", "u_ff", "m0", "m1", "m2"}) {
+        block_->findInst(fixed_ld)->setPlacementStatus(
+            odb::dbPlacementStatus::FIRM);
+    }
+
+    dialPortSlack("y0", -0.08e-9f);
+    dialPortSlack("y1", -0.08e-9f);
+    dialPortSlack("y2", -0.02e-9f);
+    dialPortSlack("y3", -0.02e-9f);
+    dialPortSlack("port_tap", 0.30e-9f);
+    dialPortSlack("z0", -0.08e-9f);
+    dialPortSlack("z1", 0.25e-9f);
+    dialPortSlack("z2", 0.25e-9f);
+    refreshTiming();
+
+    ecc::ConeOptRuntime cone_rt;
+    cone_rt.constraints = runtime_.constraints;
+    cone_rt.prepare = [&]() { ecc::legalizeRepairPlacement(block_, &dp_); };
+    cone_rt.place_new_instance = [](odb::dbInst* inst) {
+        if (inst) {
+            inst->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+        }
+    };
+
+    ecc::ConeOptOptions options;
+    options.common.tolerances.check_hold = false;
+    options.common.tolerances.check_drv = false;
+    options.final_legalize = true;
+
+    const auto res = ecc::ConeOptRepairer::run(
+        block_, sta_.get(), [&]() { refreshTiming(); }, &resizer_, options,
+        cone_rt);
+    ASSERT_TRUE(res.ok) << res.message;
+    EXPECT_GT(res.after.setup_wns, res.before.setup_wns + 0.02e-9f);
+    EXPECT_GT(res.after.setup_tns, res.before.setup_tns);
+    EXPECT_GT(res.cloned_gates + res.inserted_buffers, 0u);
+    EXPECT_NO_THROW(dp_.checkPlacement(false));
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+    db_network_->checkAxioms();
 }
 
 } // namespace

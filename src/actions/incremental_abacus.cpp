@@ -1313,4 +1313,167 @@ double IncrementalAbacus::averageSubrowUtilization() const {
     return cap > 0 ? double(used) / double(cap) : 0.0;
 }
 
+double IncrementalAbacus::localDensityAt(int x_dbu, int y_dbu, int half_w_dbu,
+                                         int half_h_rows) const {
+    if (!active_ || site_w_ <= 0 || site_h_ <= 0 || num_rows_ <= 0) {
+        return 0.0;
+    }
+    const int cx = static_cast<int>(
+        std::llround(double(x_dbu - base_x_) / double(site_w_)));
+    const int cy = std::clamp(
+        static_cast<int>(
+            std::llround(double(y_dbu - base_y_) / double(site_h_))),
+        0, num_rows_ - 1);
+    const int hw = std::max(1, half_w_dbu / site_w_);
+    const int wx0 = cx - hw;
+    const int wx1 = cx + hw;
+    const int r_lo = std::max(0, cy - std::max(0, half_h_rows));
+    const int r_hi = std::min(num_rows_ - 1, cy + std::max(0, half_h_rows));
+
+    long long occ = 0;
+    long long avail = 0;
+    for (int r = r_lo; r <= r_hi; ++r) {
+        for (int sr_id : row_to_subrows_[r]) {
+            const auto& sr = subrows_[sr_id];
+            const int ov0 = std::max(wx0, sr.sx_min);
+            const int ov1 = std::min(wx1, sr.sx_max);
+            if (ov1 <= ov0) {
+                continue;
+            }
+            avail += (ov1 - ov0);
+            const auto it = std::lower_bound(
+                sr.clusters.begin(), sr.clusters.end(), ov0,
+                [](const Cluster& cl, int x) { return cl.sx + cl.sw <= x; });
+            for (auto jt = it; jt != sr.clusters.end() && jt->sx < ov1; ++jt) {
+                const int c0 = std::max(ov0, jt->sx);
+                const int c1 = std::min(ov1, jt->sx + jt->sw);
+                if (c1 > c0) {
+                    occ += (c1 - c0);
+                }
+            }
+        }
+    }
+    if (avail <= 0) {
+        return 1.0;
+    }
+    return std::clamp(double(occ) / double(avail), 0.0, 1.0);
+}
+
+bool IncrementalAbacus::findLowDensityTarget(int target_x_dbu, int target_y_dbu,
+                                             int cell_w_dbu,
+                                             int search_radius_dbu,
+                                             double max_util, int& out_x_dbu,
+                                             int& out_y_dbu) const {
+    out_x_dbu = target_x_dbu;
+    out_y_dbu = target_y_dbu;
+    if (!active_ || site_w_ <= 0 || site_h_ <= 0 || num_rows_ <= 0) {
+        return true;
+    }
+    const int sw = std::max(1, (cell_w_dbu + site_w_ - 1) / site_w_);
+    const int tsx = static_cast<int>(
+        std::llround(double(target_x_dbu - base_x_) / double(site_w_)));
+    const int trow = std::clamp(
+        static_cast<int>(
+            std::llround(double(target_y_dbu - base_y_) / double(site_h_))),
+        0, num_rows_ - 1);
+    const int rad_s = std::max(sw, search_radius_dbu / site_w_);
+    const int rad_r = std::clamp(search_radius_dbu / site_h_, 1, 8);
+    const int wx0 = tsx - rad_s;
+    const int wx1 = tsx + rad_s;
+    const int dens_hw = std::max(3 * site_h_, 4 * cell_w_dbu);
+
+    const int r_lo = std::max(0, trow - rad_r);
+    const int r_hi = std::min(num_rows_ - 1, trow + rad_r);
+
+    double best_score = 1e30;
+    bool found = false;
+
+    auto considerGap = [&](int gx0, int gx1, int row_y_dbu, double sr_util) {
+        if (gx1 - gx0 < sw) {
+            return;
+        }
+        const int sx = std::clamp(tsx, gx0, gx1 - sw);
+        const int cand_x = base_x_ + sx * site_w_;
+        const double dist = std::abs(double(cand_x - target_x_dbu)) +
+                            std::abs(double(row_y_dbu - target_y_dbu));
+        const double loc_u = localDensityAt(cand_x, row_y_dbu, dens_hw, 2);
+        const double eff_u = 0.65 * loc_u + 0.35 * sr_util;
+        const double dens_pen =
+            eff_u > max_util
+                ? (eff_u - max_util) * 6.0 * double(search_radius_dbu)
+                : eff_u * 0.25 * double(site_h_);
+        const double score = dist + dens_pen;
+        if (score < best_score) {
+            best_score = score;
+            out_x_dbu = cand_x;
+            out_y_dbu = row_y_dbu;
+            found = true;
+        }
+    };
+
+    for (int r = r_lo; r <= r_hi; ++r) {
+        for (int sr_id : row_to_subrows_[r]) {
+            const auto& sr = subrows_[sr_id];
+            const int sr_cap = sr.sx_max - sr.sx_min;
+            if (sr_cap - sr.used_sites < sw) {
+                continue;
+            }
+            const int b0 = std::max(sr.sx_min, wx0);
+            const int b1 = std::min(sr.sx_max, wx1);
+            if (b1 - b0 < sw) {
+                continue;
+            }
+            const double sr_u =
+                sr_cap > 0 ? double(sr.used_sites) / double(sr_cap) : 1.0;
+            int prev_end = b0;
+            const auto it = std::lower_bound(
+                sr.clusters.begin(), sr.clusters.end(), b0,
+                [](const Cluster& cl, int x) { return cl.sx + cl.sw <= x; });
+            for (auto jt = it; jt != sr.clusters.end() && jt->sx < b1; ++jt) {
+                if (jt->sx > prev_end) {
+                    considerGap(prev_end, jt->sx, sr.y_dbu, sr_u);
+                }
+                prev_end = std::max(prev_end, jt->sx + jt->sw);
+            }
+            if (b1 > prev_end) {
+                considerGap(prev_end, b1, sr.y_dbu, sr_u);
+            }
+        }
+    }
+
+    if (!found) {
+        // Fallback: pick any feasible subrow in window with lowest local density
+        for (int r = r_lo; r <= r_hi; ++r) {
+            for (int sr_id : row_to_subrows_[r]) {
+                const auto& sr = subrows_[sr_id];
+                const int sr_cap = sr.sx_max - sr.sx_min;
+                if (sr_cap - sr.used_sites < sw) {
+                    continue;
+                }
+                const int sx = std::clamp(tsx, sr.sx_min, sr.sx_max - sw);
+                const int cand_x = base_x_ + sx * site_w_;
+                const double dist = std::abs(double(cand_x - target_x_dbu)) +
+                                    std::abs(double(sr.y_dbu - target_y_dbu));
+                if (dist > double(search_radius_dbu) * 1.5) {
+                    continue;
+                }
+                const double loc_u =
+                    localDensityAt(cand_x, sr.y_dbu, dens_hw, 2);
+                const double score =
+                    dist + (loc_u > max_util
+                                ? (loc_u - max_util) * 8.0 *
+                                      double(search_radius_dbu)
+                                : 0.0);
+                if (score < best_score) {
+                    best_score = score;
+                    out_x_dbu = cand_x;
+                    out_y_dbu = sr.y_dbu;
+                    found = true;
+                }
+            }
+        }
+    }
+    return found;
+}
+
 } // namespace ecc
