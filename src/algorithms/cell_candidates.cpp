@@ -5,10 +5,12 @@
 #include "db_sta/dbNetwork.hh"
 #include "sta/Liberty.hh"
 #include "sta/EquivCells.hh"
+#include "sta/Graph.hh"
 namespace ecc::detail {
 CellCandidates::CellCandidates(DesignAnalysis& analysis, sta::dbSta* sta,
                                const RepairCommonOptions& options)
-    : analysis_(analysis), network_(sta->getDbNetwork()), opts_(options) {
+    : analysis_(analysis), sta_(sta), network_(sta->getDbNetwork()),
+      opts_(options) {
 }
 const std::vector<CellModel>&
 CellCandidates::lookupEquivalents(odb::dbMaster* master,
@@ -68,7 +70,30 @@ bool CellCandidates::passesLoadCheck(const NetState& state,
             max_cap = kInf;
         }
     }
-    if (state.capacitance > max_cap * (1 - opts_.margin)) {
+    // Allow pure VT/equal-cap upgrades when the net is currently legal
+    // (<= max_cap) even if it sits in the [1-margin, 1.0] band, as long as
+    // candidate max_cap is at least as strong as the current driver's max_cap!
+    float orig_max_cap = 0.0f;
+    if (state.driver) {
+        if (auto* orig_port = network_->libertyPort(network_->dbToSta(state.driver))) {
+            bool o_ex = false;
+            orig_port->capacitanceLimit(sta::MinMax::max(), orig_max_cap, o_ex);
+            if (!o_ex && orig_port->libertyCell() &&
+                orig_port->libertyCell()->libertyLibrary()) {
+                orig_port->libertyCell()->libertyLibrary()->defaultMaxCapacitance(
+                    orig_max_cap, o_ex);
+            }
+            if (!o_ex) {
+                orig_max_cap = 0.0f;
+            }
+        }
+    }
+    const float cap_ok_limit =
+        (orig_max_cap > 0.0f && max_cap >= orig_max_cap * 0.999f &&
+         state.capacitance <= max_cap)
+            ? max_cap
+            : max_cap * (1 - opts_.margin);
+    if (state.capacitance > cap_ok_limit) {
         return false;
     }
     float limit = state.slew_limit, local_limit;
@@ -82,8 +107,38 @@ bool CellCandidates::passesLoadCheck(const NetState& state,
     }
     CellModel eval = candidate;
     eval.output = out_port;
+    float in_slew = state.input_slew;
+    if (candidate.cell && candidate.cell->hasSequentials() && sta_ &&
+        sta_->graph() && state.driver) {
+        if (auto* inst = state.driver->getInst()) {
+            float clk_s = 0.0f;
+            bool found_clk = false;
+            for (auto* pin : inst->getITerms()) {
+                if (pin->getIoType() != odb::dbIoType::INPUT) {
+                    continue;
+                }
+                auto* sp = network_->dbToSta(pin);
+                const auto* lp = network_->libertyPort(sp);
+                if (!lp || !lp->isClock()) {
+                    continue;
+                }
+                if (auto* v = sta_->graph()->pinLoadVertex(sp)) {
+                    const float s = float(sta_->slew(
+                        v, sta::RiseFallBoth::riseFall(), sta_->scenes(),
+                        sta::MinMax::max()));
+                    if (std::isfinite(s) && s > 0.0f) {
+                        clk_s = std::max(clk_s, s);
+                        found_clk = true;
+                    }
+                }
+            }
+            if (found_clk) {
+                in_slew = clk_s;
+            }
+        }
+    }
     const float slew =
-        analysis_.predictedSlew(eval, state.capacitance, state.input_slew);
+        analysis_.predictedSlew(eval, state.capacitance, in_slew);
     return std::isfinite(slew) && slew <= limit * (1 - opts_.margin);
 }
 
@@ -227,17 +282,36 @@ CellCandidates::equivalentCells(odb::dbInst* inst, bool allow_downsize) {
 LoadDownsizePlanner::LoadDownsizePlanner(DesignAnalysis& analysis, sta::dbSta* sta,
                                          const std::vector<NetState>& states,
                                          const RepairCommonOptions& options)
-    : analysis_(analysis), cells_(analysis, sta, options), sta_(sta),
-      options_(options) {
+    : analysis_(analysis), owned_cells_(std::in_place, analysis, sta, options),
+      cells_(&*owned_cells_), sta_(sta), options_(options),
+      outputs_(&owned_outputs_) {
     if (options.actions.load_downsize) {
+        owned_outputs_.reserve(states.size());
         for (const auto& state : states) {
-            outputs_.emplace(state.driver->getInst(), &state);
+            owned_outputs_.emplace(state.driver->getInst(), &state);
         }
     }
 }
 
+LoadDownsizePlanner::LoadDownsizePlanner(
+    DesignAnalysis& analysis, sta::dbSta* sta,
+    const std::unordered_map<odb::dbInst*, const NetState*>& outputs,
+    CellCandidates* shared_cells, const RepairCommonOptions& options)
+    : analysis_(analysis), sta_(sta), options_(options), outputs_(&outputs) {
+    if (shared_cells) {
+        cells_ = shared_cells;
+    } else {
+        owned_cells_.emplace(analysis, sta, options);
+        cells_ = &*owned_cells_;
+    }
+}
+
 std::vector<LoadDownsizeCandidate> LoadDownsizePlanner::candidates(
-    const NetState& source, const std::unordered_set<odb::dbObject*>& protected_loads) {
+    const NetState& source,
+    const std::unordered_set<odb::dbObject*>& protected_loads,
+    std::optional<float> min_load_slack) {
+    const float slack_floor =
+        min_load_slack.value_or(options_.load_downsize_slack_margin);
     std::vector<LoadDownsizeCandidate> result;
     if (!options_.actions.load_downsize) {
         return result;
@@ -262,8 +336,8 @@ std::vector<LoadDownsizeCandidate> LoadDownsizePlanner::candidates(
             !seen.insert(inst).second) {
             continue;
         }
-        const auto found = outputs_.find(inst);
-        if (found == outputs_.end()) {
+        const auto found = outputs_->find(inst);
+        if (found == outputs_->end()) {
             continue; // Includes protected/fixed-function/undriven output
         }
         // nets.
@@ -284,14 +358,14 @@ std::vector<LoadDownsizeCandidate> LoadDownsizePlanner::candidates(
         if (protected_net) {
             continue;
         }
-        const auto replacements = cells_.resize(output, true);
+        const auto replacements = cells_->resize(output, true);
         if (replacements.empty()) {
             continue;
         }
         const float slack = float(sta_->slack(network->dbToSta(output.driver),
                                               sta::RiseFallBoth::riseFall(),
                                               sta_->scenes(), sta::MinMax::max()));
-        if (std::isnan(slack) || slack < options_.load_downsize_slack_margin) {
+        if (std::isnan(slack) || slack < slack_floor) {
             continue;
         }
         const auto original = analysis_.driverModel(output);
@@ -329,8 +403,19 @@ std::vector<LoadDownsizeCandidate> LoadDownsizePlanner::candidates(
             const float new_delay = analysis_.predictedDelay(
                 *replacement, output.capacitance, output.input_slew);
             const float penalty = std::max(0.0f, new_delay - old_delay);
-            if (!std::isfinite(new_delay) ||
-                slack < penalty + options_.load_downsize_slack_margin) {
+            if (!std::isfinite(new_delay) || slack < penalty + slack_floor) {
+                continue;
+            }
+            // Guard against creating a new DRV violation on the downsized side load:
+            const float new_slew = analysis_.predictedSlew(
+                *replacement, output.capacitance, output.input_slew);
+            if (std::isfinite(output.slew_limit) && output.slew_limit > 0.0f &&
+                std::isfinite(new_slew) && new_slew > output.slew_limit * 0.95f) {
+                continue;
+            }
+            if (replacement->max_cap > 0.0f &&
+                std::isfinite(replacement->max_cap) &&
+                output.capacitance > replacement->max_cap * 0.95f) {
                 continue;
             }
             const float after = analysis_.predictedDelay(

@@ -538,7 +538,7 @@ std::vector<VgSolution> collectVgSolutions(odb::dbBlock* block,
             for (const auto* cand :
                  cell_candidates->jointResize(state, /*allow_downsize=*/false,
                                               /*check_load=*/false)) {
-                if (analysis->hasAutoVt() &&
+                if (analysis->hasVtGroups() &&
                     analysis->vtRank(cand->cell) < orig_vt_rank) {
                     continue;
                 }

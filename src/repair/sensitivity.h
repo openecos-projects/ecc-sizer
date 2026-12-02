@@ -16,6 +16,8 @@ struct SensitivitySetupOptions {
     bool run_fwd_fix_slew = true;
     unsigned fwd_slew_max_passes = 4;
     unsigned fwd_slew_batch_size = 64;
+    // Enable Phase B timing tiers (false runs only Phase A FwdFixSlew).
+    bool run_timing_tiers = true;
     // Phase B Tier 1: Dedicated zero-area same-drive faster-VT wave FIRST
     // (zero area growth, zero DreamPlace displacement, identical drive/input cap),
     // with its OWN trial budget so Tier 1 can never starve Tier-2 Drive upsizing.
@@ -154,5 +156,37 @@ class SensitivityPowerRepairer {
                                       const SensitivityPowerOptions& options = {},
                                       const RepairRuntime& runtime = {});
 };
+
+namespace detail {
+class CellCandidates;
+class LoadDownsizePlanner;
+
+enum class SizingOpKind : uint8_t {
+    ZeroAreaVt = 0,
+    SideLoadDownsize = 1,
+    DriverResize = 2
+};
+
+struct DriverSizingMove {
+    SizingOpKind kind = SizingOpKind::DriverResize;
+    odb::dbInst* inst = nullptr;
+    odb::dbMaster* master = nullptr;
+    double active_slack_gain = 0.0;
+    double added_area = 0.0;
+    double added_leakage = 0.0;
+    bool zero_displacement = false;
+    bool is_vt = false;
+    std::vector<std::pair<odb::dbNet*, float>> upstream_cap_deltas;
+};
+
+std::vector<DriverSizingMove> probeDriverSizingMoves(
+    DesignAnalysis& analysis, CellCandidates& cells,
+    LoadDownsizePlanner* load_planner, sta::dbSta* sta, const NetState& state,
+    const std::unordered_map<odb::dbNet*, const NetState*>& net_to_state,
+    const std::unordered_map<odb::dbInst*, const NetState*>& driven_by_inst,
+    const RepairCommonOptions& common, float side_load_slack_margin,
+    unsigned max_drive_step, bool zero_displacement_only,
+    bool require_load_check);
+} // namespace detail
 
 } // namespace ecc

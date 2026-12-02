@@ -224,10 +224,334 @@ DesignAnalysis::DesignAnalysis(odb::dbBlock* block, sta::dbSta* sta,
     }
 }
 
-std::vector<NetState> DesignAnalysis::analyze(DesignMetrics& metrics, bool all_nets) {
+void DesignAnalysis::clearIncrementalCache() {
     analysis_initialized_ = false;
-    analysis_nets_.clear();
-    analysis_instances_.clear();
+    vertex_slew_cache_valid_ = false;
+    analysis_net_slots_.clear();
+    analysis_inst_slots_.clear();
+    net_nonzero_severity_.clear();
+    cached_net_to_state_.clear();
+    cached_driven_by_inst_.clear();
+    cached_vertex_slew_.clear();
+    inst_slew_viol_sum_ = 0;
+    inst_cap_viol_sum_ = 0;
+    inst_fanout_viol_sum_ = 0;
+    inst_area_sum_ = 0.0;
+    net_skipped_sum_ = 0;
+    net_fanout_sum_ = 0;
+    net_cap_sum_ = 0;
+    net_slew_sum_ = 0;
+    analysis_ports_ = {};
+}
+
+void DesignAnalysis::invalidateIncrementalCache() {
+    clearIncrementalCache();
+}
+
+void DesignAnalysis::eraseNetSlot(unsigned id) {
+    if (id >= analysis_net_slots_.size()) {
+        return;
+    }
+    auto& slot = analysis_net_slots_[id];
+    if (!slot.present) {
+        return;
+    }
+    net_skipped_sum_ -= slot.contrib.skipped_nets;
+    net_fanout_sum_ -= slot.contrib.fanout_nets;
+    net_cap_sum_ -= slot.contrib.capacitance_nets;
+    net_slew_sum_ -= slot.contrib.slew_nets;
+    if (slot.contrib.severity > 0.0) {
+        net_nonzero_severity_.erase(id);
+    }
+    if (slot.net) {
+        cached_net_to_state_.erase(slot.net);
+    }
+    if (slot.driver_inst && slot.state) {
+        const NetState* old_ptr = &*slot.state;
+        const auto dit = cached_driven_by_inst_.find(slot.driver_inst);
+        if (dit != cached_driven_by_inst_.end() && dit->second == old_ptr) {
+            cached_driven_by_inst_.erase(dit);
+        }
+    }
+    slot.state.reset();
+    slot.contrib = {};
+    slot.net = nullptr;
+    slot.driver_inst = nullptr;
+    slot.present = false;
+}
+
+void DesignAnalysis::updateNetSlot(odb::dbNet* net) {
+    if (!net) {
+        return;
+    }
+    const unsigned id = net->getId();
+    if (id >= analysis_net_slots_.size()) {
+        analysis_net_slots_.resize(id + 1u);
+    }
+    auto& slot = analysis_net_slots_[id];
+    odb::dbInst* prev_driver = slot.driver_inst;
+    const NetState* prev_ptr = (slot.present && slot.state) ? &*slot.state : nullptr;
+    if (slot.present) {
+        net_skipped_sum_ -= slot.contrib.skipped_nets;
+        net_fanout_sum_ -= slot.contrib.fanout_nets;
+        net_cap_sum_ -= slot.contrib.capacitance_nets;
+        net_slew_sum_ -= slot.contrib.slew_nets;
+        if (slot.contrib.severity > 0.0) {
+            net_nonzero_severity_.erase(id);
+        }
+        if (slot.net && slot.net != net) {
+            cached_net_to_state_.erase(slot.net);
+        }
+    }
+    DesignMetrics contribution;
+    auto state = analyzeNet(net, contribution);
+    slot.state = std::move(state);
+    slot.contrib = contribution;
+    slot.net = net;
+    slot.driver_inst =
+        (slot.state && slot.state->driver) ? slot.state->driver->getInst() : nullptr;
+    slot.present = true;
+
+    net_skipped_sum_ += contribution.skipped_nets;
+    net_fanout_sum_ += contribution.fanout_nets;
+    net_cap_sum_ += contribution.capacitance_nets;
+    net_slew_sum_ += contribution.slew_nets;
+    if (contribution.severity > 0.0) {
+        net_nonzero_severity_[id] = contribution.severity;
+    }
+
+    if (prev_driver && prev_ptr &&
+        (!slot.state || slot.driver_inst != prev_driver)) {
+        const auto dit = cached_driven_by_inst_.find(prev_driver);
+        if (dit != cached_driven_by_inst_.end() && dit->second == prev_ptr) {
+            cached_driven_by_inst_.erase(dit);
+        }
+    }
+    if (slot.state) {
+        const NetState* ptr = &*slot.state;
+        cached_net_to_state_[net] = ptr;
+        if (slot.driver_inst) {
+            auto [dit, inserted] =
+                cached_driven_by_inst_.emplace(slot.driver_inst, ptr);
+            if (!inserted && dit->second != ptr) {
+                // Keep smallest net ID for multi-output cells (matching ID-order scan).
+                if (!dit->second || !dit->second->net ||
+                    id < dit->second->net->getId()) {
+                    dit->second = ptr;
+                }
+            }
+        }
+    } else {
+        cached_net_to_state_.erase(net);
+    }
+}
+
+void DesignAnalysis::eraseInstSlot(unsigned id) {
+    if (id >= analysis_inst_slots_.size()) {
+        return;
+    }
+    auto& slot = analysis_inst_slots_[id];
+    if (!slot.present) {
+        return;
+    }
+    inst_slew_viol_sum_ -= slot.contrib.total_slew_violations;
+    inst_cap_viol_sum_ -= slot.contrib.total_cap_violations;
+    inst_fanout_viol_sum_ -= slot.contrib.total_fanout_violations;
+    inst_area_sum_ -= slot.contrib.area;
+    slot.contrib = {};
+    slot.present = false;
+}
+
+void DesignAnalysis::updateInstSlot(odb::dbInst* inst) {
+    if (!inst) {
+        return;
+    }
+    const unsigned id = inst->getId();
+    if (id >= analysis_inst_slots_.size()) {
+        analysis_inst_slots_.resize(id + 1u);
+    }
+    auto& slot = analysis_inst_slots_[id];
+    if (slot.present) {
+        inst_slew_viol_sum_ -= slot.contrib.total_slew_violations;
+        inst_cap_viol_sum_ -= slot.contrib.total_cap_violations;
+        inst_fanout_viol_sum_ -= slot.contrib.total_fanout_violations;
+        inst_area_sum_ -= slot.contrib.area;
+    }
+    DesignMetrics contrib = pinCounts(network_->dbToSta(inst));
+    contrib.area = area(inst->getMaster());
+    slot.contrib = contrib;
+    slot.present = true;
+    inst_slew_viol_sum_ += contrib.total_slew_violations;
+    inst_cap_viol_sum_ += contrib.total_cap_violations;
+    inst_fanout_viol_sum_ += contrib.total_fanout_violations;
+    inst_area_sum_ += contrib.area;
+}
+
+std::pair<float, float> DesignAnalysis::vertexMaxSlews(sta::Vertex* v) const {
+    if (!v) {
+        return {0.0f, 0.0f};
+    }
+    const auto& scenes = sta_->scenes();
+    if (scenes.size() == 1u) {
+        auto* graph = sta_->graph();
+        const auto ap = scenes.front()->dcalcAnalysisPtIndex(sta::MinMax::max());
+        return {float(graph->slew(v, sta::RiseFall::rise(), ap)),
+                float(graph->slew(v, sta::RiseFall::fall(), ap))};
+    }
+    return {float(sta_->slew(v, sta::RiseFallBoth::rise(), scenes,
+                             sta::MinMax::max())),
+            float(sta_->slew(v, sta::RiseFallBoth::fall(), scenes,
+                             sta::MinMax::max()))};
+}
+
+void DesignAnalysis::refreshVertexSlewCache() {
+    auto* graph = sta_->ensureGraph();
+    if (!graph) {
+        vertex_slew_cache_valid_ = false;
+        return;
+    }
+    const size_t vcount = static_cast<size_t>(graph->vertexCount());
+    cached_vertex_slew_.assign(vcount, {kInf, kInf});
+    sta::VertexIterator v_iter(graph);
+    while (v_iter.hasNext()) {
+        sta::Vertex* v = v_iter.next();
+        if (!v) {
+            continue;
+        }
+        const size_t vid = static_cast<size_t>(graph->id(v));
+        if (vid >= cached_vertex_slew_.size()) {
+            cached_vertex_slew_.resize(vid + 1u, {kInf, kInf});
+        }
+        cached_vertex_slew_[vid] = vertexMaxSlews(v);
+    }
+    vertex_slew_cache_valid_ = true;
+}
+
+void DesignAnalysis::expandSlewConeChanges(
+    const std::unordered_set<odb::dbNet*>& seed_nets,
+    AnalysisChanges& changes) {
+    if (seed_nets.empty()) {
+        return;
+    }
+    auto* graph = sta_->ensureGraph();
+    const size_t vcount = graph ? static_cast<size_t>(graph->vertexCount()) : 0u;
+    if (!graph || vcount == 0u) {
+        return;
+    }
+    const auto record_vertex = [&](sta::Vertex* v) {
+        if (!v || !v->pin()) {
+            return;
+        }
+        auto* obj = network_->staToDb(v->pin());
+        if (!obj) {
+            return;
+        }
+        if (obj->getObjectType() == odb::dbITermObj) {
+            auto* it = static_cast<odb::dbITerm*>(obj);
+            if (auto* inst = it->getInst()) {
+                changes.instances.insert(inst);
+            }
+            if (auto* n = it->getNet(); n && !n->isSpecial()) {
+                changes.nets.insert(n);
+            }
+        } else if (obj->getObjectType() == odb::dbBTermObj) {
+            changes.ports = true;
+            auto* bt = static_cast<odb::dbBTerm*>(obj);
+            if (auto* n = bt->getNet(); n && !n->isSpecial()) {
+                changes.nets.insert(n);
+            }
+        }
+    };
+
+    if (!vertex_slew_cache_valid_ || cached_vertex_slew_.size() < vcount) {
+        for (sta::Vertex* v : timingCone(sta_, seed_nets)) {
+            record_vertex(v);
+        }
+        refreshVertexSlewCache();
+        return;
+    }
+
+    if (cone_visit_gen_.size() < vcount) {
+        cone_visit_gen_.resize(vcount, 0u);
+    }
+    if (++cone_gen_ == 0u) {
+        std::fill(cone_visit_gen_.begin(), cone_visit_gen_.end(), 0u);
+        cone_gen_ = 1u;
+    }
+    const uint32_t gen = cone_gen_;
+
+    std::vector<std::pair<sta::Vertex*, bool>> queue;
+    queue.reserve(std::max<size_t>(seed_nets.size() * 8u, 64u));
+    const auto enqueue = [&](sta::Vertex* v, bool force_prop) {
+        if (!v) {
+            return;
+        }
+        const size_t vid = static_cast<size_t>(graph->id(v));
+        if (vid >= cone_visit_gen_.size()) {
+            cone_visit_gen_.resize(vid + 1u, 0u);
+        }
+        if (cone_visit_gen_[vid] != gen) {
+            cone_visit_gen_[vid] = gen;
+            queue.emplace_back(v, force_prop);
+        }
+    };
+    const auto enqueue_pin = [&](const sta::Pin* pin) {
+        sta::Vertex *load = nullptr, *driver = nullptr;
+        graph->pinVertices(pin, load, driver);
+        enqueue(load, true);
+        enqueue(driver, true);
+    };
+    for (auto* net : seed_nets) {
+        if (!net) {
+            continue;
+        }
+        for (auto* pin : net->getITerms()) {
+            enqueue_pin(network_->dbToSta(pin));
+        }
+        for (auto* pin : net->getBTerms()) {
+            enqueue_pin(network_->dbToSta(pin));
+        }
+    }
+
+    constexpr float kSlewEps = 1e-15f;
+    for (size_t i = 0; i < queue.size(); ++i) {
+        auto [v, force_prop] = queue[i];
+        record_vertex(v);
+        const size_t vid = static_cast<size_t>(graph->id(v));
+        const auto cur = vertexMaxSlews(v);
+        bool changed = force_prop;
+        if (vid >= cached_vertex_slew_.size()) {
+            cached_vertex_slew_.resize(vid + 1u, {kInf, kInf});
+            changed = true;
+        }
+        const auto prev = cached_vertex_slew_[vid];
+        if (!changed) {
+            const bool r_diff =
+                (std::isfinite(cur.first) != std::isfinite(prev.first)) ||
+                (std::isfinite(cur.first) &&
+                 std::abs(cur.first - prev.first) > kSlewEps);
+            const bool f_diff =
+                (std::isfinite(cur.second) != std::isfinite(prev.second)) ||
+                (std::isfinite(cur.second) &&
+                 std::abs(cur.second - prev.second) > kSlewEps);
+            changed = r_diff || f_diff;
+        }
+        cached_vertex_slew_[vid] = cur;
+        if (!changed) {
+            continue;
+        }
+        sta::VertexOutEdgeIterator edges(v, graph);
+        while (edges.hasNext()) {
+            auto* edge = edges.next();
+            if (!edge->role()->isTimingCheck()) {
+                enqueue(edge->to(graph), false);
+            }
+        }
+    }
+}
+
+std::vector<NetState> DesignAnalysis::analyze(DesignMetrics& metrics, bool all_nets) {
+    clearIncrementalCache();
     sta_->findRequireds();
     sta_->checkSlewsPreamble();
     sta_->checkCapacitancesPreamble(sta_->scenes());
@@ -254,72 +578,81 @@ std::vector<NetState> DesignAnalysis::analyze(DesignMetrics& metrics, bool all_n
     return states;
 }
 
-std::vector<NetState> DesignAnalysis::analyzeIncremental(DesignMetrics& metrics,
-                                                         AnalysisChanges changes) {
+void DesignAnalysis::analyzeIncrementalInPlace(DesignMetrics& metrics,
+                                               AnalysisChanges changes) {
     sta_->findRequireds();
     sta_->checkSlewsPreamble();
     sta_->checkCapacitancesPreamble(sta_->scenes());
     sta_->checkFanoutPreamble();
     ++analysis_statistics_.inspections;
     if (!analysis_initialized_) {
+        clearIncrementalCache();
         ++analysis_statistics_.full_scans;
+        const size_t n_nets = block_->getNets().size();
+        const size_t n_insts = block_->getInsts().size();
+        cached_net_to_state_.reserve(n_nets * 2u + 16u);
+        cached_driven_by_inst_.reserve(n_insts * 2u + 16u);
         for (auto* net : block_->getNets()) {
-            changes.nets.insert(net);
+            updateNetSlot(net);
+            ++analysis_statistics_.net_checks;
         }
         for (auto* inst : block_->getInsts()) {
-            changes.instances.insert(inst);
+            updateInstSlot(inst);
+            ++analysis_statistics_.instance_checks;
         }
-        changes.ports = true;
-        analysis_initialized_ = true;
-    }
-    for (auto id : changes.removed_nets) {
-        analysis_nets_.erase(id);
-    }
-    for (auto id : changes.removed_instances) {
-        analysis_instances_.erase(id);
-    }
-    for (auto* net : changes.nets) {
-        DesignMetrics contribution;
-        auto state = analyzeNet(net, contribution);
-        analysis_nets_[net->getId()] = {std::move(state), contribution};
-        ++analysis_statistics_.net_checks;
-    }
-    for (auto* inst : changes.instances) {
-        analysis_instances_[inst->getId()] = pinCounts(network_->dbToSta(inst));
-        analysis_instances_[inst->getId()].area = area(inst->getMaster());
-        ++analysis_statistics_.instance_checks;
-    }
-    if (changes.ports) {
         analysis_ports_ = pinCounts(network_->topInstance());
+        refreshVertexSlewCache();
+        analysis_initialized_ = true;
+    } else {
+        for (auto id : changes.removed_nets) {
+            eraseNetSlot(id);
+        }
+        for (auto id : changes.removed_instances) {
+            eraseInstSlot(id);
+        }
+        for (auto* net : changes.nets) {
+            updateNetSlot(net);
+            ++analysis_statistics_.net_checks;
+        }
+        for (auto* inst : changes.instances) {
+            updateInstSlot(inst);
+            ++analysis_statistics_.instance_checks;
+        }
+        if (changes.ports) {
+            analysis_ports_ = pinCounts(network_->topInstance());
+        }
     }
     metrics = {};
     metrics.setup_wns = std::min(0.0f, float(sta_->worstSlack(sta::MinMax::max())));
     metrics.hold_wns = std::min(0.0f, float(sta_->worstSlack(sta::MinMax::min())));
     metrics.setup_tns = float(sta_->totalNegativeSlack(sta::MinMax::max()));
     metrics.hold_tns = float(sta_->totalNegativeSlack(sta::MinMax::min()));
-    const auto add_pins = [&](const DesignMetrics& value) {
-        metrics.total_slew_violations += value.total_slew_violations;
-        metrics.total_cap_violations += value.total_cap_violations;
-        metrics.total_fanout_violations += value.total_fanout_violations;
-        metrics.area += value.area;
-    };
-    add_pins(analysis_ports_);
-    for (const auto& [id, value] : analysis_instances_) {
-        add_pins(value);
+    metrics.total_slew_violations =
+        analysis_ports_.total_slew_violations + inst_slew_viol_sum_;
+    metrics.total_cap_violations =
+        analysis_ports_.total_cap_violations + inst_cap_viol_sum_;
+    metrics.total_fanout_violations =
+        analysis_ports_.total_fanout_violations + inst_fanout_viol_sum_;
+    metrics.area = analysis_ports_.area + inst_area_sum_;
+    metrics.skipped_nets = net_skipped_sum_;
+    metrics.fanout_nets = net_fanout_sum_;
+    metrics.capacitance_nets = net_cap_sum_;
+    metrics.slew_nets = net_slew_sum_;
+    // Accumulate nonzero severities in ascending DB-ID order to preserve exact
+    // floating-point summation at strict electrical acceptance boundaries.
+    for (const auto& [id, sev] : net_nonzero_severity_) {
+        metrics.severity += sev;
     }
+}
+
+std::vector<NetState> DesignAnalysis::analyzeIncremental(DesignMetrics& metrics,
+                                                         AnalysisChanges changes) {
+    analyzeIncrementalInPlace(metrics, std::move(changes));
     std::vector<NetState> states;
-    states.reserve(analysis_nets_.size());
-    // Reduce in DB-ID order, like the full scan, to preserve floating point
-    // severity accumulation at strict electrical acceptance boundaries.
-    for (const auto& [id, value] : analysis_nets_) {
-        const auto& m = value.second;
-        metrics.skipped_nets += m.skipped_nets;
-        metrics.fanout_nets += m.fanout_nets;
-        metrics.capacitance_nets += m.capacitance_nets;
-        metrics.slew_nets += m.slew_nets;
-        metrics.severity += m.severity;
-        if (value.first) {
-            states.push_back(*value.first);
+    states.reserve(cached_net_to_state_.size());
+    for (const auto& slot : analysis_net_slots_) {
+        if (slot.present && slot.state) {
+            states.push_back(*slot.state);
         }
     }
     return states;
@@ -441,6 +774,69 @@ std::pair<float, float> DesignAnalysis::predictedTiming(const CellModel& buffer,
         predictions_.emplace(key, Prediction{value, prediction_epoch_});
     }
     return value;
+}
+
+DesignAnalysis::RfTiming DesignAnalysis::predictedTimingRf(
+    const CellModel& buffer, float cap, float in_slew_r,
+    float in_slew_f) const {
+    RfTiming out;
+    if (!buffer.cell || !buffer.output) {
+        return out;
+    }
+    const auto* pvt = sta_->cmdMode()->sdc()->operatingConditions(sta::MinMax::max());
+    float dr = 0.0f, sr = 0.0f, df = 0.0f, sf = 0.0f;
+    bool inv_r = false, inv_f = false;
+    for (auto* set : buffer.cell->timingArcSets()) {
+        if ((buffer.input && set->from() != buffer.input) || !set->from() ||
+            set->to() != buffer.output) {
+            continue;
+        }
+        for (auto* arc : set->arcs()) {
+            auto* model = arc->gateModel(sta_->cmdScene(), sta::MinMax::max());
+            if (!model) {
+                continue;
+            }
+            const auto* from_rf = arc->fromEdge()->asRiseFall();
+            const auto* to_rf = arc->toEdge()->asRiseFall();
+            if (!from_rf || !to_rf) {
+                continue;
+            }
+            const float islew =
+                (from_rf == sta::RiseFall::rise()) ? in_slew_r : in_slew_f;
+            float delay = 0.0f, slew = 0.0f;
+            model->gateDelay(pvt, islew, cap, delay, slew);
+            if (to_rf == sta::RiseFall::rise()) {
+                out.has_r = true;
+                if (!std::isfinite(delay) || !std::isfinite(slew)) {
+                    inv_r = true;
+                } else {
+                    dr = std::max(dr, delay);
+                    sr = std::max(sr, slew);
+                }
+            } else {
+                out.has_f = true;
+                if (!std::isfinite(delay) || !std::isfinite(slew)) {
+                    inv_f = true;
+                } else {
+                    df = std::max(df, delay);
+                    sf = std::max(sf, slew);
+                }
+            }
+        }
+    }
+    if (out.has_r && !inv_r) {
+        out.delay_r = dr;
+        out.slew_r = sr;
+    } else {
+        out.has_r = false;
+    }
+    if (out.has_f && !inv_f) {
+        out.delay_f = df;
+        out.slew_f = sf;
+    } else {
+        out.has_f = false;
+    }
+    return out;
 }
 
 const CellModel* DesignAnalysis::select(float cap, float slew_limit,
@@ -735,10 +1131,9 @@ std::optional<NetState> DesignAnalysis::analyzeNet(odb::dbNet* net,
             }
             auto* vertex = sta_->graph()->pinLoadVertex(network_->dbToSta(input));
             if (vertex) {
+                const auto [sr, sf] = vertexMaxSlews(vertex);
                 state.input_slew =
-                    std::max(state.input_slew,
-                             float(sta_->slew(vertex, sta::RiseFallBoth::riseFall(),
-                                              sta_->scenes(), sta::MinMax::max())));
+                    std::max(state.input_slew, std::max(sr, sf));
             }
             sta::Slew input_slew;
             const sta::Scene* input_scene = nullptr;
@@ -756,6 +1151,12 @@ std::optional<NetState> DesignAnalysis::analyzeNet(odb::dbNet* net,
 
 DesignMetrics DesignAnalysis::pinCounts(const sta::Instance* inst) {
     DesignMetrics result;
+    const auto& scenes = sta_->scenes();
+    const bool single_scene = (scenes.size() == 1u);
+    sta::SceneSeq one_scene;
+    if (!single_scene) {
+        one_scene.resize(1u);
+    }
     std::unique_ptr<sta::InstancePinIterator> pins(network_->pinIterator(inst));
     while (pins->hasNext()) {
         const auto* pin = pins->next();
@@ -764,7 +1165,7 @@ DesignMetrics DesignAnalysis::pinCounts(const sta::Instance* inst) {
         sta::Slew slew;
         float value, limit, slack;
         // Global slew counts include clocks, unlike candidate NetState.
-        sta_->checkSlew(pin, sta_->scenes(), sta::MinMax::max(), true, slew, limit,
+        sta_->checkSlew(pin, scenes, sta::MinMax::max(), true, slew, limit,
                         slack, rf, scene);
         result.total_slew_violations += scene && slack < 0;
         if (!network_->isDriver(pin)) {
@@ -773,10 +1174,17 @@ DesignMetrics DesignAnalysis::pinCounts(const sta::Instance* inst) {
         // Check each scene before selecting a violation, matching STA's
         // fuzzy comparison even if another scene is just above zero.
         bool cap_violation = false;
-        for (const auto* check_scene : sta_->scenes()) {
-            sta_->checkCapacitance(pin, {const_cast<sta::Scene*>(check_scene)},
-                                   sta::MinMax::max(), value, limit, slack, rf, scene);
-            cap_violation |= scene && sta::fuzzyLess(slack, 0.0f);
+        if (single_scene) {
+            sta_->checkCapacitance(pin, scenes, sta::MinMax::max(), value,
+                                   limit, slack, rf, scene);
+            cap_violation = scene && sta::fuzzyLess(slack, 0.0f);
+        } else {
+            for (const auto* check_scene : scenes) {
+                one_scene[0] = const_cast<sta::Scene*>(check_scene);
+                sta_->checkCapacitance(pin, one_scene, sta::MinMax::max(),
+                                       value, limit, slack, rf, scene);
+                cap_violation |= scene && sta::fuzzyLess(slack, 0.0f);
+            }
         }
         result.total_cap_violations += cap_violation;
         for (const auto* mode : sta_->modes()) {
@@ -794,10 +1202,20 @@ std::vector<sta::Vertex*> timingCone(sta::dbSta* sta,
                                      const std::unordered_set<odb::dbNet*>& nets) {
     auto* graph = sta->ensureGraph();
     auto* network = sta->getDbNetwork();
-    std::unordered_set<sta::Vertex*> visited;
+    std::vector<uint8_t> visited(
+        graph ? static_cast<size_t>(graph->vertexCount()) : 0u, 0u);
     std::vector<sta::Vertex*> queue;
+    queue.reserve(std::max<size_t>(nets.size() * 8u, 64u));
     const auto add = [&](sta::Vertex* vertex) {
-        if (vertex && visited.insert(vertex).second) {
+        if (!vertex) {
+            return;
+        }
+        const size_t vid = static_cast<size_t>(graph->id(vertex));
+        if (vid >= visited.size()) {
+            visited.resize(vid + 1u, 0u);
+        }
+        if (!visited[vid]) {
+            visited[vid] = 1u;
             queue.push_back(vertex);
         }
     };

@@ -5,6 +5,7 @@
 #include "repair/config.h"
 #include "repair/runtime.h"
 #include "odb/db.h"
+#include <deque>
 #include <map>
 #include <optional>
 #include <memory>
@@ -114,6 +115,28 @@ class DesignAnalysis {
     // invalidation. Global timing is always queried from the live STA engine.
     std::vector<NetState> analyzeIncremental(DesignMetrics& metrics,
                                              AnalysisChanges changes);
+    // In-place incremental update without materializing a full-chip NetState copy.
+    void analyzeIncrementalInPlace(DesignMetrics& metrics, AnalysisChanges changes);
+    // Drop cached incremental state without performing an extra full-chip scan.
+    void invalidateIncrementalCache();
+    // Populate AnalysisChanges from seed_nets using exact slew-change-gated
+    // forward propagation (stops immediately once rise/fall slews converge).
+    void expandSlewConeChanges(const std::unordered_set<odb::dbNet*>& seed_nets,
+                               AnalysisChanges& changes);
+    const std::unordered_map<odb::dbNet*, const NetState*>& cachedNetToState() const {
+        return cached_net_to_state_;
+    }
+    const std::unordered_map<odb::dbInst*, const NetState*>&
+    cachedDrivenByInst() const {
+        return cached_driven_by_inst_;
+    }
+    template <typename Fn> void forEachCachedNetState(Fn&& fn) const {
+        for (const auto& slot : analysis_net_slots_) {
+            if (slot.present && slot.state) {
+                fn(*slot.state);
+            }
+        }
+    }
     struct AnalysisStatistics {
         size_t inspections = 0, full_scans = 0, net_checks = 0, instance_checks = 0;
     };
@@ -171,11 +194,25 @@ class DesignAnalysis {
     std::pair<float, float> predictedTiming(const CellModel& buffer, float cap,
                                             float in_slew) const;
 
+    // Exact rise/fall-separated timing evaluation matching OpenROAD
+    // per-transition Liberty timing arcs.
+    struct RfTiming {
+        float delay_r = kInf;
+        float slew_r = kInf;
+        float delay_f = kInf;
+        float slew_f = kInf;
+        bool has_r = false;
+        bool has_f = false;
+    };
+    RfTiming predictedTimingRf(const CellModel& buffer, float cap,
+                               float in_slew_r, float in_slew_f) const;
+
     const CellModel* select(float cap, float slew_limit, float in_slew) const;
 
     static double cellLeakage(const sta::LibertyCell* cell);
 
     const VtGroups& vtGroups() const { return vt_groups_; }
+    bool hasVtGroups() const { return vt_groups_.count > 1; }
     bool hasAutoVt() const { return opts_.vt_suffixes.empty() && vt_groups_.count > 1; }
     int vtRank(const sta::LibertyCell* cell) const;
     int vtRank(odb::dbMaster* master) const;
@@ -194,14 +231,46 @@ class DesignAnalysis {
     bool protectedInputs(odb::dbInst* inst, bool allow_clock_input = false) const;
 
   private:
+    struct NetSlot {
+        std::optional<NetState> state;
+        DesignMetrics contrib;
+        odb::dbNet* net = nullptr;
+        odb::dbInst* driver_inst = nullptr;
+        bool present = false;
+    };
+    struct InstSlot {
+        DesignMetrics contrib;
+        bool present = false;
+    };
+    void clearIncrementalCache();
+    void updateNetSlot(odb::dbNet* net);
+    void eraseNetSlot(unsigned id);
+    void updateInstSlot(odb::dbInst* inst);
+    void eraseInstSlot(unsigned id);
+    void refreshVertexSlewCache();
+    std::pair<float, float> vertexMaxSlews(sta::Vertex* v) const;
     std::string vtStem(const std::string& name) const;
     std::optional<NetState> analyzeNet(odb::dbNet* net, DesignMetrics& metrics);
     DesignMetrics pinCounts(const sta::Instance* inst);
     bool analysis_initialized_ = false;
+    bool vertex_slew_cache_valid_ = false;
     AnalysisStatistics analysis_statistics_;
-    std::map<unsigned, std::pair<std::optional<NetState>, DesignMetrics>>
-        analysis_nets_;
-    std::map<unsigned, DesignMetrics> analysis_instances_;
+    std::deque<NetSlot> analysis_net_slots_;
+    std::vector<InstSlot> analysis_inst_slots_;
+    std::map<unsigned, double> net_nonzero_severity_;
+    std::unordered_map<odb::dbNet*, const NetState*> cached_net_to_state_;
+    std::unordered_map<odb::dbInst*, const NetState*> cached_driven_by_inst_;
+    std::vector<std::pair<float, float>> cached_vertex_slew_;
+    std::vector<uint32_t> cone_visit_gen_;
+    uint32_t cone_gen_ = 0;
+    unsigned inst_slew_viol_sum_ = 0;
+    unsigned inst_cap_viol_sum_ = 0;
+    unsigned inst_fanout_viol_sum_ = 0;
+    double inst_area_sum_ = 0.0;
+    unsigned net_skipped_sum_ = 0;
+    unsigned net_fanout_sum_ = 0;
+    unsigned net_cap_sum_ = 0;
+    unsigned net_slew_sum_ = 0;
     DesignMetrics analysis_ports_;
     // Library models are immutable during a repair phase. Exact input bits,
     // model ports, scene and operating condition identify a pure table query;

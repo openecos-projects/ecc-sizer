@@ -25,6 +25,7 @@ class CellCandidates {
     bool passesLoadCheck(const NetState& state, const CellModel& candidate,
                          sta::LibertyPort* out_port) const;
     DesignAnalysis& analysis_;
+    sta::dbSta* sta_;
     sta::dbNetwork* network_;
     const RepairCommonOptions& opts_;
     std::unordered_map<sta::LibertyCell*, std::vector<CellModel>> equivalents_;
@@ -45,15 +46,24 @@ class LoadDownsizePlanner {
     LoadDownsizePlanner(DesignAnalysis& analysis, sta::dbSta* sta,
                         const std::vector<NetState>& states,
                         const RepairCommonOptions& options);
+    // Zero-copy overload borrowing incrementally maintained driver->state map
+    // and shared CellCandidates equivalents cache.
+    LoadDownsizePlanner(
+        DesignAnalysis& analysis, sta::dbSta* sta,
+        const std::unordered_map<odb::dbInst*, const NetState*>& outputs,
+        CellCandidates* shared_cells, const RepairCommonOptions& options);
     std::vector<LoadDownsizeCandidate>
     candidates(const NetState& source,
-               const std::unordered_set<odb::dbObject*>& protected_loads = {});
+               const std::unordered_set<odb::dbObject*>& protected_loads = {},
+               std::optional<float> min_load_slack = std::nullopt);
 
   private:
     DesignAnalysis& analysis_;
-    CellCandidates cells_;
+    std::optional<CellCandidates> owned_cells_;
+    CellCandidates* cells_ = nullptr;
     sta::dbSta* sta_;
     const RepairCommonOptions& options_;
-    std::unordered_map<odb::dbInst*, const NetState*> outputs_;
+    std::unordered_map<odb::dbInst*, const NetState*> owned_outputs_;
+    const std::unordered_map<odb::dbInst*, const NetState*>* outputs_ = nullptr;
 };
 } // namespace ecc::detail

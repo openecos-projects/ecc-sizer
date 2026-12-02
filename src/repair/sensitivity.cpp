@@ -16,6 +16,11 @@
 #include "sta/PathEnd.hh"
 #include "sta/PathExpanded.hh"
 #include "sta/PowerClass.hh"
+#include "sta/Mode.hh"
+#include "sta/Scene.hh"
+#include "sta/Sdc.hh"
+#include "sta/TimingArc.hh"
+#include "sta/TimingModel.hh"
 #include "sta/TimingRole.hh"
 
 #include <algorithm>
@@ -226,11 +231,22 @@ float evaluateTwoStageDelayGain(
     const bool sequential = original.cell->hasSequentials();
 
     // Group signal input capacitance deltas by upstream net so tied inputs on
-    // the same net are summed once.
+    // the same net are summed once. Also capture actual Elmore wire delay to
+    // inst's input pins so R_wire * delta_C_in and upstream sibling WNS/TNS
+    // impact are modeled accurately per rise/fall transition!
     struct UpstreamImpact {
         float delta_cap = 0.0f;
+        float max_elmore = 0.0f;
         float delta_delay = 0.0f;
         float delta_slew = 0.0f;
+        float dd_r = 0.0f;
+        float dd_f = 0.0f;
+        float ds_r = 0.0f;
+        float ds_f = 0.0f;
+        float driver_slack = detail::kInf;
+        float sib_min_slack = detail::kInf;
+        unsigned fanout = 0;
+        unsigned neg_siblings = 0;
         bool valid = true;
     };
     std::unordered_map<odb::dbNet*, UpstreamImpact> upstream_by_net;
@@ -255,7 +271,25 @@ float evaluateTwoStageDelayGain(
         }
         const float delta_c = new_port->capacitance(sta::MinMax::max()) -
                               old_port->capacitance(sta::MinMax::max());
-        upstream_by_net[in_net].delta_cap += delta_c;
+        auto& imp = upstream_by_net[in_net];
+        imp.delta_cap += delta_c;
+        if (delta_c > 0.0f) {
+            if (const auto fnd = net_to_state.find(in_net);
+                fnd != net_to_state.end() && fnd->second && fnd->second->driver) {
+                auto* drv_sta = network->dbToSta(fnd->second->driver);
+                auto* pin_sta = network->dbToSta(pin);
+                for (const auto* rf :
+                     {sta::RiseFall::rise(), sta::RiseFall::fall()}) {
+                    float wd = 0.0f;
+                    bool exists = false;
+                    sta->findElmore(drv_sta, pin_sta, rf, sta::MinMax::max(),
+                                    wd, exists);
+                    if (exists && std::isfinite(wd) && wd > imp.max_elmore) {
+                        imp.max_elmore = wd;
+                    }
+                }
+            }
+        }
     }
 
     for (auto& [in_net, impact] : upstream_by_net) {
@@ -271,26 +305,97 @@ float evaluateTwoStageDelayGain(
         if (!prev_model.cell || !prev_model.output) {
             continue;
         }
-        const auto [prev_d0, prev_s0] = analysis.predictedTiming(
-            prev_model, prev_state.capacitance, prev_state.input_slew);
+        const float prev_in_slew =
+            prev_model.cell->hasSequentials()
+                ? clockInputSlew(sta, prev_state.driver->getInst(),
+                                 prev_state.input_slew)
+                : prev_state.input_slew;
         const float new_prev_cap =
             std::max(0.0f, prev_state.capacitance + impact.delta_cap);
-        const auto [prev_d1, prev_s1] =
-            analysis.predictedTiming(prev_model, new_prev_cap, prev_state.input_slew);
-        if (!std::isfinite(prev_d0) || !std::isfinite(prev_d1) ||
-            !std::isfinite(prev_s0) || !std::isfinite(prev_s1)) {
+        const auto prf0 = analysis.predictedTimingRf(
+            prev_model, prev_state.capacitance, prev_in_slew, prev_in_slew);
+        const auto prf1 = analysis.predictedTimingRf(
+            prev_model, new_prev_cap, prev_in_slew, prev_in_slew);
+        if (!prf0.has_r && !prf0.has_f) {
             impact.valid = false;
             return -detail::kInf;
         }
-        impact.delta_delay = prev_d1 - prev_d0;
-        impact.delta_slew = prev_s1 - prev_s0;
+        // Include incremental Elmore wire delay (R_path * delta_C_in) and wire
+        // RC slew degradation (20-80% Elmore factor 1.39).
+        const float wire_dd =
+            (impact.delta_cap > 0.0f && impact.max_elmore > 0.0f &&
+             prev_state.capacitance > 0.0f)
+                ? (impact.max_elmore *
+                   (impact.delta_cap / prev_state.capacitance))
+                : 0.0f;
+        const float wire_ds = wire_dd > 0.0f ? 1.39f * wire_dd : 0.0f;
+        impact.dd_r = (prf0.has_r && prf1.has_r ? (prf1.delay_r - prf0.delay_r) : 0.0f) + wire_dd;
+        impact.dd_f = (prf0.has_f && prf1.has_f ? (prf1.delay_f - prf0.delay_f) : 0.0f) + wire_dd;
+        impact.ds_r = (prf0.has_r && prf1.has_r ? (prf1.slew_r - prf0.slew_r) : 0.0f) + wire_ds;
+        impact.ds_f = (prf0.has_f && prf1.has_f ? (prf1.slew_f - prf0.slew_f) : 0.0f) + wire_ds;
+        impact.delta_delay = std::max(impact.dd_r, impact.dd_f);
+        impact.delta_slew = std::max(impact.ds_r, impact.ds_f);
+        impact.fanout = static_cast<unsigned>(prev_state.loads.size());
+        impact.driver_slack = float(sta->slack(
+            network->dbToSta(prev_state.driver), sta::RiseFallBoth::riseFall(),
+            sta->scenes(), sta::MinMax::max()));
+        if (impact.delta_cap > 0.0f && prev_state.loads.size() >= 2u) {
+            if (prev_state.loads.size() <= 64u) {
+                for (const auto& sl : prev_state.loads) {
+                    if (sl.term->getObjectType() == odb::dbITermObj &&
+                        static_cast<odb::dbITerm*>(sl.term)->getInst() == inst) {
+                        continue;
+                    }
+                    const float ss = float(sta->slack(
+                        network->dbToSta(sl.term),
+                        sta::RiseFallBoth::riseFall(), sta->scenes(),
+                        sta::MinMax::max()));
+                    if (std::isfinite(ss) && ss < sta::INF) {
+                        impact.sib_min_slack = std::min(impact.sib_min_slack, ss);
+                        if (ss < 0.0f) {
+                            ++impact.neg_siblings;
+                        }
+                    }
+                }
+            } else {
+                impact.sib_min_slack = impact.driver_slack;
+                if (std::isfinite(impact.driver_slack) &&
+                    impact.driver_slack < 0.0f) {
+                    impact.neg_siblings = impact.fanout - 1u;
+                }
+            }
+        }
     }
 
     if (sequential) {
         const float clk_slew = clockInputSlew(sta, inst, state.input_slew);
-        const float d0 = analysis.predictedDelay(orig_eval, state.capacitance, clk_slew);
-        const float d1 = analysis.predictedDelay(cand_eval, state.capacitance, clk_slew);
-        if (!std::isfinite(d0) || !std::isfinite(d1)) {
+        const auto srf0 =
+            analysis.predictedTimingRf(orig_eval, state.capacitance, clk_slew, clk_slew);
+        const auto srf1 =
+            analysis.predictedTimingRf(cand_eval, state.capacitance, clk_slew, clk_slew);
+        if ((!srf0.has_r && !srf0.has_f) || (!srf1.has_r && !srf1.has_f)) {
+            return -detail::kInf;
+        }
+        auto* drv_sta = network->dbToSta(state.driver);
+        const float q_slk_r = float(sta->slack(
+            drv_sta, sta::RiseFallBoth::rise(), sta->scenes(), sta::MinMax::max()));
+        const float q_slk_f = float(sta->slack(
+            drv_sta, sta::RiseFallBoth::fall(), sta->scenes(), sta::MinMax::max()));
+        const float q_slack = std::min(q_slk_r, q_slk_f);
+        float self_gain = detail::kInf;
+        if (srf0.has_r && srf1.has_r && std::isfinite(q_slk_r) &&
+            q_slk_r < sta::INF) {
+            const float c_r =
+                std::isfinite(q_slack) ? std::max(0.0f, q_slk_r - q_slack) : 0.0f;
+            self_gain = std::min(self_gain, c_r + (srf0.delay_r - srf1.delay_r));
+        }
+        if (srf0.has_f && srf1.has_f && std::isfinite(q_slk_f) &&
+            q_slk_f < sta::INF) {
+            const float c_f =
+                std::isfinite(q_slack) ? std::max(0.0f, q_slk_f - q_slack) : 0.0f;
+            self_gain = std::min(self_gain, c_f + (srf0.delay_f - srf1.delay_f));
+        }
+        if (!std::isfinite(self_gain)) {
             return -detail::kInf;
         }
         float d_penalty = 0.0f;
@@ -306,26 +411,82 @@ float evaluateTwoStageDelayGain(
             if (it == upstream_by_net.end() || it->second.delta_delay <= 0.0f) {
                 continue;
             }
-            const float d_slack = float(sta->slack(
+            float d_slack = float(sta->slack(
                 network->dbToSta(pin), sta::RiseFallBoth::riseFall(), sta->scenes(),
                 sta::MinMax::max()));
+            if (std::isfinite(it->second.driver_slack) &&
+                it->second.driver_slack < d_slack) {
+                d_slack = it->second.driver_slack;
+            }
             if (!std::isfinite(d_slack) || d_slack >= sta::INF) {
                 continue;
             }
-            const float pen =
-                d_slack < 0.0f ? it->second.delta_delay
-                               : std::max(0.0f, it->second.delta_delay - d_slack);
+            const float dd = it->second.delta_delay;
+            if (std::isfinite(q_slack) && d_slack < q_slack - 2e-12f &&
+                dd > 0.5e-12f) {
+                return -detail::kInf;
+            }
+            float pen = 0.0f;
+            if (d_slack >= 0.0f) {
+                pen = std::max(0.0f, dd - d_slack);
+            } else if (std::isfinite(q_slack) && q_slack < d_slack) {
+                const float wns_cross =
+                    std::max(0.0f, (q_slack + 10e-12f) - (d_slack - dd));
+                pen = wns_cross + 0.15f * dd;
+            } else {
+                pen = dd;
+            }
             d_penalty = std::max(d_penalty, pen);
         }
-        return (d0 - d1) - d_penalty;
+        return self_gain - d_penalty;
     }
 
-    // Combinational cell: evaluate exact per-input-pin 2-stage slack shift.
-    const float out_slack = float(sta->slack(
-        network->dbToSta(state.driver), sta::RiseFallBoth::riseFall(), sta->scenes(),
-        sta::MinMax::max()));
+    // Combinational cell: evaluate exact per-(input_pin, from_rf, to_rf) arc
+    // 2-stage slack shift AND guard against hammering a more-critical sibling!
+    auto* drv_sta = network->dbToSta(state.driver);
+    const float out_slk_r = float(sta->slack(
+        drv_sta, sta::RiseFallBoth::rise(), sta->scenes(), sta::MinMax::max()));
+    const float out_slk_f = float(sta->slack(
+        drv_sta, sta::RiseFallBoth::fall(), sta->scenes(), sta::MinMax::max()));
+    const float out_slack = std::min(out_slk_r, out_slk_f);
     const bool have_out_slack = std::isfinite(out_slack) && out_slack < sta::INF;
 
+    // Guard upstream sibling WNS/TNS before evaluating self-gain:
+    float sibling_tns_pen = 0.0f;
+    float worst_fork_dd = 0.0f;
+    if (have_out_slack) {
+        for (const auto& [in_net, impact] : upstream_by_net) {
+            (void)in_net;
+            const float sib_dd_eff =
+                impact.delta_delay + 0.35f * std::max(0.0f, impact.delta_slew);
+            if (sib_dd_eff <= 0.5e-12f || impact.fanout < 2u ||
+                !std::isfinite(impact.sib_min_slack) ||
+                impact.sib_min_slack >= sta::INF) {
+                continue;
+            }
+            // Never slow down a strictly more-critical sibling branch:
+            if (impact.sib_min_slack < out_slack - 2e-12f) {
+                return -detail::kInf;
+            }
+            // On an equally-critical parallel fork (sib_min_slack within
+            // sib_dd_eff of out_slack), block heavy upstream loading (> 3 ps)
+            // that hurts the sibling without speeding it up!
+            if (impact.sib_min_slack <= out_slack + sib_dd_eff) {
+                if (sib_dd_eff > 3.0e-12f) {
+                    return -detail::kInf;
+                }
+                worst_fork_dd = std::max(worst_fork_dd, sib_dd_eff);
+            }
+            if (impact.neg_siblings >= 2u) {
+                sibling_tns_pen +=
+                    0.22f * std::log2(float(impact.neg_siblings)) * sib_dd_eff;
+            }
+        }
+    }
+
+    const auto* pvt =
+        sta->cmdMode()->sdc()->operatingConditions(sta::MinMax::max());
+    const auto* scene = sta->cmdScene();
     float worst_net_gain = detail::kInf;
     bool evaluated_pin = false;
     for (auto* pin : inst->getITerms()) {
@@ -345,49 +506,115 @@ float evaluateTwoStageDelayGain(
         if (!old_port || !new_port) {
             continue;
         }
-        float pin_slew = state.input_slew;
+        float pin_slew_r = state.input_slew;
+        float pin_slew_f = state.input_slew;
         if (graph) {
             if (auto* v = graph->pinLoadVertex(sta_pin)) {
-                const float s = float(sta->slew(v, sta::RiseFallBoth::riseFall(),
-                                                sta->scenes(), sta::MinMax::max()));
-                if (std::isfinite(s) && s > 0.0f) {
-                    pin_slew = s;
+                const float sr = float(sta->slew(
+                    v, sta::RiseFallBoth::rise(), sta->scenes(), sta::MinMax::max()));
+                const float sf = float(sta->slew(
+                    v, sta::RiseFallBoth::fall(), sta->scenes(), sta::MinMax::max()));
+                if (std::isfinite(sr) && sr > 0.0f) pin_slew_r = sr;
+                if (std::isfinite(sf) && sf > 0.0f) pin_slew_f = sf;
+            }
+        }
+        float dd_prev_r = 0.0f, dd_prev_f = 0.0f;
+        float ds_prev_r = 0.0f, ds_prev_f = 0.0f;
+        if (const auto it = upstream_by_net.find(in_net); it != upstream_by_net.end()) {
+            dd_prev_r = it->second.dd_r;
+            dd_prev_f = it->second.dd_f;
+            ds_prev_r = it->second.ds_r;
+            ds_prev_f = it->second.ds_f;
+        }
+        const float in_slk_r = float(sta->slack(
+            sta_pin, sta::RiseFallBoth::rise(), sta->scenes(), sta::MinMax::max()));
+        const float in_slk_f = float(sta->slack(
+            sta_pin, sta::RiseFallBoth::fall(), sta->scenes(), sta::MinMax::max()));
+
+        // Collect worst orig & cand delay per (from_rf, to_rf) pair:
+        float d0_mat[2][2] = {{-1.0f, -1.0f}, {-1.0f, -1.0f}};
+        float d1_mat[2][2] = {{-1.0f, -1.0f}, {-1.0f, -1.0f}};
+        for (auto* set : orig_eval.cell->timingArcSets()) {
+            if (set->from() != old_port || set->to() != orig_eval.output) {
+                continue;
+            }
+            for (auto* arc : set->arcs()) {
+                auto* gm = arc->gateModel(scene, sta::MinMax::max());
+                const auto* frf = arc->fromEdge()->asRiseFall();
+                const auto* trf = arc->toEdge()->asRiseFall();
+                if (!gm || !frf || !trf) continue;
+                const int fi = frf->index(), ti = trf->index();
+                const float islw = (fi == sta::RiseFall::riseIndex())
+                                       ? pin_slew_r
+                                       : pin_slew_f;
+                float d = 0.0f, s = 0.0f;
+                gm->gateDelay(pvt, islw, state.capacitance, d, s);
+                if (std::isfinite(d)) {
+                    d0_mat[fi][ti] = std::max(d0_mat[fi][ti], d);
                 }
             }
         }
-        float dd_prev = 0.0f;
-        float ds_prev = 0.0f;
-        if (const auto it = upstream_by_net.find(in_net); it != upstream_by_net.end()) {
-            dd_prev = it->second.delta_delay;
-            ds_prev = it->second.delta_slew;
-        }
-        CellModel pin_orig = orig_eval;
-        CellModel pin_cand = cand_eval;
-        pin_orig.input = old_port;
-        pin_cand.input = new_port;
-        const float d0 = analysis.predictedDelay(pin_orig, state.capacitance, pin_slew);
-        const float d1 = analysis.predictedDelay(
-            pin_cand, state.capacitance, std::max(0.0f, pin_slew + ds_prev));
-        if (!std::isfinite(d0) || !std::isfinite(d1)) {
-            continue; // No timing arc from this input to state.driver.
-        }
-        const float dd_cur = d1 - d0; // negative is faster
-        float slack_cushion = 0.0f;
-        if (have_out_slack) {
-            const float in_slack = float(sta->slack(
-                sta_pin, sta::RiseFallBoth::riseFall(), sta->scenes(),
-                sta::MinMax::max()));
-            if (std::isfinite(in_slack) && in_slack < sta::INF) {
-                slack_cushion = std::max(0.0f, in_slack - out_slack);
+        for (auto* set : cand_eval.cell->timingArcSets()) {
+            if (set->from() != new_port || set->to() != cand_eval.output) {
+                continue;
+            }
+            for (auto* arc : set->arcs()) {
+                auto* gm = arc->gateModel(scene, sta::MinMax::max());
+                const auto* frf = arc->fromEdge()->asRiseFall();
+                const auto* trf = arc->toEdge()->asRiseFall();
+                if (!gm || !frf || !trf) continue;
+                const int fi = frf->index(), ti = trf->index();
+                const float islw = std::max(
+                    0.0f, (fi == sta::RiseFall::riseIndex())
+                              ? (pin_slew_r + ds_prev_r)
+                              : (pin_slew_f + ds_prev_f));
+                float d = 0.0f, s = 0.0f;
+                gm->gateDelay(pvt, islw, state.capacitance, d, s);
+                if (std::isfinite(d)) {
+                    d1_mat[fi][ti] = std::max(d1_mat[fi][ti], d);
+                }
             }
         }
-        const float pin_gain = slack_cushion - dd_prev - dd_cur;
-        worst_net_gain = std::min(worst_net_gain, pin_gain);
-        evaluated_pin = true;
+
+        for (int fi = 0; fi < 2; ++fi) {
+            for (int ti = 0; ti < 2; ++ti) {
+                if (d0_mat[fi][ti] < 0.0f || d1_mat[fi][ti] < 0.0f) {
+                    continue;
+                }
+                const float dd_prev =
+                    (fi == sta::RiseFall::riseIndex()) ? dd_prev_r : dd_prev_f;
+                const float dd_cur = d1_mat[fi][ti] - d0_mat[fi][ti];
+                float slack_cushion = 0.0f;
+                if (have_out_slack) {
+                    const float in_s = (fi == sta::RiseFall::riseIndex())
+                                           ? in_slk_r
+                                           : in_slk_f;
+                    const float out_s = (ti == sta::RiseFall::riseIndex())
+                                            ? out_slk_r
+                                            : out_slk_f;
+                    float arc_slk = out_slack;
+                    if (std::isfinite(in_s) && in_s < sta::INF &&
+                        std::isfinite(out_s) && out_s < sta::INF) {
+                        arc_slk = std::max(in_s, out_s);
+                    } else if (std::isfinite(out_s) && out_s < sta::INF) {
+                        arc_slk = out_s;
+                    } else if (std::isfinite(in_s) && in_s < sta::INF) {
+                        arc_slk = in_s;
+                    }
+                    slack_cushion = std::max(0.0f, arc_slk - out_slack);
+                }
+                const float arc_gain = slack_cushion - dd_prev - dd_cur;
+                worst_net_gain = std::min(worst_net_gain, arc_gain);
+                evaluated_pin = true;
+            }
+        }
     }
 
     if (evaluated_pin) {
-        return worst_net_gain;
+        if (worst_fork_dd > 0.0f && worst_net_gain < 6.0f * worst_fork_dd) {
+            return -detail::kInf;
+        }
+        return worst_net_gain - sibling_tns_pen;
     }
 
     // Fallback when no per-pin arc matched.
@@ -1939,13 +2166,13 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             return true;
         };
 
-        const bool allow_any_trials = !options.max_trials || *options.max_trials > 0;
-        if (allow_any_trials && options.max_passes > 0 && options.run_zero_area_vt &&
-            options.vt_max_passes > 0 && options.vt_max_trials > 0 &&
+        const bool allow_drive_trials =
+            options.run_timing_tiers && (!options.max_trials || *options.max_trials > 0);
+        if (options.run_timing_tiers && options.max_passes > 0 &&
+            options.run_zero_area_vt && options.vt_max_passes > 0 &&
+            options.vt_max_trials > 0 &&
             (hasVtOrdering(analysis) || !options.common.vt_suffixes.empty())) {
-            const unsigned vt_budget =
-                options.max_trials ? std::min(options.vt_max_trials, *options.max_trials)
-                                   : options.vt_max_trials;
+            const unsigned vt_budget = options.vt_max_trials;
             if (!runTier(options.vt_max_passes, options.vt_batch_size, vt_budget,
                          options.vt_max_rejections_per_pass, /*tier_max_halvings=*/6,
                          SensitivityTierMode::ZeroAreaVt, tier1_accepted,
@@ -1959,7 +2186,7 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         // Tier 2A: WNS-path Drive Focus — directly upsizes critical FFs and
         // X0P5/X1 gates across the worst violating endpoints ranked by raw
         // 2-stage delay gain (not diluted by VT-only area weights).
-        if (allow_any_trials && options.max_passes > 0 &&
+        if (allow_drive_trials && options.max_passes > 0 &&
             result.after.setup_wns < 0.0f) {
             const unsigned wns_passes = std::min(options.max_passes, 10u);
             const unsigned wns_batch =
@@ -1981,7 +2208,7 @@ SensitivitySetupRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         }
         // Tier 2B: Targeted sensitivity-guided Drive / joint (Drive+VT) upsizing
         // + side-load downsize across remaining critical cones.
-        if (allow_any_trials && options.max_passes > 0 &&
+        if (allow_drive_trials && options.max_passes > 0 &&
             result.after.setup_wns < 0.0f) {
             std::optional<unsigned> t2b_budget = options.max_trials;
             if (t2b_budget) {
@@ -2291,5 +2518,416 @@ SensitivityPowerRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                   double(result.after.design.setup_wns) * 1e9, result.elapsed_ms);
     return result;
 }
+
+namespace detail {
+
+std::vector<DriverSizingMove> probeDriverSizingMoves(
+    DesignAnalysis& analysis, CellCandidates& cells,
+    LoadDownsizePlanner* load_planner, sta::dbSta* sta, const NetState& state,
+    const std::unordered_map<odb::dbNet*, const NetState*>& net_to_state,
+    const std::unordered_map<odb::dbInst*, const NetState*>& driven_by_inst,
+    const RepairCommonOptions& common, float side_load_slack_margin,
+    unsigned max_drive_step, bool zero_displacement_only,
+    bool require_load_check) {
+    std::vector<DriverSizingMove> out;
+    if (!state.driver) {
+        return out;
+    }
+    auto* network = sta->getDbNetwork();
+    auto* driver_inst = state.driver->getInst();
+    auto* orig_master = driver_inst->getMaster();
+    const CellModel original = analysis.driverModel(state);
+    if (!original.cell || !original.output) {
+        return out;
+    }
+    const bool sequential = original.cell->hasSequentials();
+    const bool allow_clock_input = sequential && common.allow_sequential_resize;
+    const int orig_vt_rank = analysis.vtRank(original.cell);
+    const bool has_vt_order = hasVtOrdering(analysis);
+    const auto orig_drive = analysis.driveKey(orig_master);
+    const double orig_leak = DesignAnalysis::cellLeakage(original.cell);
+
+    // Identify the actual critical input pin & real pin slew on driver_inst so
+    // output-slew delta & downstream slew bonus use the true active arc!
+    const char* crit_in_name = nullptr;
+    sta::LibertyPort* orig_crit_in_port = nullptr;
+    float base_in_slew =
+        sequential ? clockInputSlew(sta, driver_inst, state.input_slew)
+                   : state.input_slew;
+    if (!sequential) {
+        float worst_in_s = detail::kInf;
+        for (auto* pin : driver_inst->getITerms()) {
+            if (pin->getIoType() != odb::dbIoType::INPUT ||
+                pin->getSigType().isSupply() || !pin->getNet()) {
+                continue;
+            }
+            auto* sp = network->dbToSta(pin);
+            const float islk = float(sta->slack(
+                sp, sta::RiseFallBoth::riseFall(), sta->scenes(),
+                sta::MinMax::max()));
+            if (std::isfinite(islk) && islk < worst_in_s) {
+                worst_in_s = islk;
+                crit_in_name = pin->getMTerm()->getConstName();
+                orig_crit_in_port = network->libertyPort(sp);
+                if (sta->graph()) {
+                    if (auto* v = sta->graph()->pinLoadVertex(sp)) {
+                        const float s = float(sta->slew(
+                            v, sta::RiseFallBoth::riseFall(), sta->scenes(),
+                            sta::MinMax::max()));
+                        if (std::isfinite(s) && s > 0.0f) {
+                            base_in_slew = s;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CellModel orig_slew_model = original;
+    if (!sequential && orig_crit_in_port) {
+        orig_slew_model.input = orig_crit_in_port;
+    }
+    const float orig_out_slew =
+        analysis.predictedSlew(orig_slew_model, state.capacitance, base_in_slew);
+
+    // Identify critical combinational or sequential load response for downstream
+    // slew bonus (pinning the exact driven input port & verifying criticality).
+    const NetState* crit_load_next_state = nullptr;
+    odb::dbITerm* crit_comb_load_iterm = nullptr;
+    float crit_comb_old_slew = 0.0f;
+    odb::dbITerm* crit_seq_load_iterm = nullptr;
+    float crit_seq_old_slew = 0.0f;
+    CellModel crit_load_model{};
+    DesignAnalysis::DelayPrediction crit_load_pred;
+    float crit_load_before_d = 0.0f;
+    float worst_load_slack = kInf;
+    std::unordered_set<odb::dbObject*> critical_loads;
+    for (const auto& load : state.loads) {
+        const float l_slack = float(sta->slack(
+            network->dbToSta(load.term), sta::RiseFallBoth::riseFall(),
+            sta->scenes(), sta::MinMax::max()));
+        if (std::isfinite(l_slack) && l_slack < side_load_slack_margin) {
+            critical_loads.insert(load.term);
+        }
+        if (std::isfinite(l_slack) && l_slack < worst_load_slack &&
+            load.term->getObjectType() == odb::dbITermObj) {
+            auto* sink_iterm = static_cast<odb::dbITerm*>(load.term);
+            auto* sink_inst = sink_iterm->getInst();
+            auto* sink_cell = network->libertyCell(sink_inst);
+            if (!sink_cell || !sink_cell->hasSequentials()) {
+                const auto nit = driven_by_inst.find(sink_inst);
+                if (nit != driven_by_inst.end() && nit->second) {
+                    worst_load_slack = l_slack;
+                    crit_load_next_state = nit->second;
+                    crit_comb_load_iterm = sink_iterm;
+                    crit_seq_load_iterm = nullptr;
+                }
+            } else if (auto* lv = sta->graph()
+                                      ? sta->graph()->pinLoadVertex(
+                                            network->dbToSta(sink_iterm))
+                                      : nullptr) {
+                worst_load_slack = l_slack;
+                crit_load_next_state = nullptr;
+                crit_comb_load_iterm = nullptr;
+                crit_seq_load_iterm = sink_iterm;
+                crit_seq_old_slew = float(sta->slew(
+                    lv, sta::RiseFallBoth::riseFall(), sta->scenes(),
+                    sta::MinMax::max()));
+            }
+        }
+    }
+    if (crit_load_next_state && crit_comb_load_iterm &&
+        crit_load_next_state->driver) {
+        const float next_out_slack = float(sta->slack(
+            network->dbToSta(crit_load_next_state->driver),
+            sta::RiseFallBoth::riseFall(), sta->scenes(), sta::MinMax::max()));
+        // Only credit downstream slew bonus when our pin actually lies on
+        // (within 15ps of) the next gate's critical path!
+        const bool controls_next =
+            std::isfinite(next_out_slack) &&
+            worst_load_slack <= next_out_slack + 15e-12f;
+        crit_load_model = analysis.driverModel(*crit_load_next_state);
+        if (controls_next && crit_load_model.cell && crit_load_model.output) {
+            if (auto* lp = crit_load_model.cell->findLibertyPort(
+                    crit_comb_load_iterm->getMTerm()->getConstName())) {
+                crit_load_model.input = lp;
+            }
+            crit_comb_old_slew = crit_load_next_state->input_slew;
+            if (sta->graph()) {
+                if (auto* lv = sta->graph()->pinLoadVertex(
+                        network->dbToSta(crit_comb_load_iterm))) {
+                    const float s = float(sta->slew(
+                        lv, sta::RiseFallBoth::riseFall(), sta->scenes(),
+                        sta::MinMax::max()));
+                    if (std::isfinite(s) && s > 0.0f) {
+                        crit_comb_old_slew = s;
+                    }
+                }
+            }
+            crit_load_pred = analysis.prepareDelayPrediction(
+                crit_load_model, crit_load_next_state->capacitance);
+            crit_load_before_d = crit_load_pred(crit_comb_old_slew);
+        } else {
+            crit_load_next_state = nullptr;
+        }
+    }
+
+    auto downstreamSlewBonus = [&](float new_out_slew) -> double {
+        if (!std::isfinite(orig_out_slew) || !std::isfinite(new_out_slew)) {
+            return 0.0;
+        }
+        if (crit_load_next_state && std::isfinite(crit_load_before_d)) {
+            const float new_in = std::max(
+                0.0f, crit_comb_old_slew + new_out_slew - orig_out_slew);
+            const float after_d = crit_load_pred(new_in);
+            if (!std::isfinite(after_d)) {
+                return 0.0;
+            }
+            return double(crit_load_before_d - after_d);
+        }
+        if (crit_seq_load_iterm && std::isfinite(crit_seq_old_slew)) {
+            auto* port =
+                network->libertyPort(network->dbToSta(crit_seq_load_iterm));
+            if (!port || !sta->graph()) {
+                return 0.0;
+            }
+            const float new_in =
+                std::max(0.0f, crit_seq_old_slew + new_out_slew - orig_out_slew);
+            const auto* pvt =
+                sta->cmdMode()->sdc()->operatingConditions(sta::MinMax::max());
+            float old_chk = -kInf, new_chk = -kInf;
+            for (auto* set : port->libertyCell()->timingArcSets()) {
+                if (set->to() != port || !set->from() ||
+                    (set->role() != sta::TimingRole::setup() &&
+                     set->role() != sta::TimingRole::recovery())) {
+                    continue;
+                }
+                auto* clk_it = crit_seq_load_iterm->getInst()->findITerm(
+                    set->from()->name().c_str());
+                if (!clk_it) {
+                    continue;
+                }
+                auto* clk_v =
+                    sta->graph()->pinLoadVertex(network->dbToSta(clk_it));
+                if (!clk_v) {
+                    continue;
+                }
+                const float clk_slew = float(sta->slew(
+                    clk_v, sta::RiseFallBoth::riseFall(), sta->scenes(),
+                    sta::MinMax::max()));
+                for (auto* arc : set->arcs()) {
+                    auto* model =
+                        arc->checkModel(sta->cmdScene(), sta::MinMax::max());
+                    if (!model) {
+                        continue;
+                    }
+                    old_chk = std::max(
+                        old_chk, float(model->checkDelay(
+                                     pvt, clk_slew, crit_seq_old_slew, 0,
+                                     sta::MinMax::max(), sta->pocvMode())));
+                    new_chk = std::max(
+                        new_chk, float(model->checkDelay(
+                                     pvt, clk_slew, new_in, 0,
+                                     sta::MinMax::max(), sta->pocvMode())));
+                }
+            }
+            if (std::isfinite(old_chk) && std::isfinite(new_chk)) {
+                return double(old_chk - new_chk);
+            }
+        }
+        return 0.0;
+    };
+
+    // 1. ZeroAreaVt & DriverResize on driver_inst.
+    if (common.actions.resize && !driver_inst->isFixed() &&
+        !driver_inst->isDoNotTouch() && !analysis.resizeExcluded(driver_inst) &&
+        (!sequential || common.allow_sequential_resize) &&
+        !original.cell->isClockGate() && !original.cell->isIsolationCell() &&
+        !original.cell->isLevelShifter() &&
+        !hasProtectedPins(sta, driver_inst, allow_clock_input)) {
+        auto replacements = cells.jointResize(state, /*allow_downsize=*/false,
+                                              /*check_load=*/require_load_check);
+        const char* out_port_name = state.driver->getMTerm()->getConstName();
+        for (const auto* cand : replacements) {
+            if (isDelayMaster(cand->master)) {
+                continue;
+            }
+            const int cand_vt_rank = analysis.vtRank(cand->cell);
+            if (has_vt_order && cand_vt_rank < orig_vt_rank) {
+                continue;
+            }
+            const double added_area = cand->area - original.area;
+            const bool same_dims =
+                cand->master->getWidth() == orig_master->getWidth() &&
+                cand->master->getHeight() == orig_master->getHeight() &&
+                cand->master->getSite() == orig_master->getSite() &&
+                added_area <= 0.0;
+            if (zero_displacement_only && !same_dims) {
+                continue;
+            }
+            const auto cand_drive = analysis.driveKey(cand->master);
+            const bool same_drive =
+                (orig_drive && cand_drive)
+                    ? (*orig_drive == *cand_drive)
+                    : analysis.isVtSwap(orig_master, cand->master);
+            const bool vt_changed = isVtChange(analysis, orig_master, cand->master);
+            const bool pure_vt =
+                same_dims && same_drive &&
+                (has_vt_order ? (cand_vt_rank > orig_vt_rank) : vt_changed);
+            if (!pure_vt && max_drive_step > 0) {
+                const unsigned step = driveStepDistance(
+                    analysis, orig_master, cand->master, replacements);
+                if (step > max_drive_step) {
+                    continue;
+                }
+            }
+            const float two_stage_gain = evaluateTwoStageDelayGain(
+                analysis, sta, state, original, *cand, net_to_state);
+            if (!std::isfinite(two_stage_gain)) {
+                continue;
+            }
+            CellModel cand_eval = *cand;
+            cand_eval.input =
+                (!sequential && crit_in_name)
+                    ? cand->cell->findLibertyPort(crit_in_name)
+                    : nullptr;
+            if (auto* op = cand->cell->findLibertyPort(out_port_name)) {
+                cand_eval.output = op;
+            }
+            const float cand_out_slew =
+                cand_eval.output
+                    ? analysis.predictedSlew(cand_eval, state.capacitance,
+                                             base_in_slew)
+                    : orig_out_slew;
+            const double total_gain =
+                double(two_stage_gain) + downstreamSlewBonus(cand_out_slew);
+            if (total_gain <= 0.0) {
+                continue;
+            }
+
+            std::unordered_map<odb::dbNet*, float> up_caps;
+            for (auto* pin : driver_inst->getITerms()) {
+                if (pin->getIoType() != odb::dbIoType::INPUT ||
+                    pin->getSigType().isSupply() || !pin->getNet()) {
+                    continue;
+                }
+                auto* old_p = network->libertyPort(network->dbToSta(pin));
+                auto* new_p =
+                    cand->cell->findLibertyPort(pin->getMTerm()->getConstName());
+                if (!old_p || !new_p || (sequential && old_p->isClock())) {
+                    continue;
+                }
+                const float dc = new_p->capacitance(sta::MinMax::max()) -
+                                 old_p->capacitance(sta::MinMax::max());
+                if (dc > 0.0f) {
+                    up_caps[pin->getNet()] += dc;
+                }
+            }
+
+            DriverSizingMove move;
+            move.kind = pure_vt ? SizingOpKind::ZeroAreaVt
+                                : SizingOpKind::DriverResize;
+            move.inst = driver_inst;
+            move.master = cand->master;
+            move.active_slack_gain = total_gain;
+            move.added_area = added_area;
+            move.added_leakage = DesignAnalysis::cellLeakage(cand->cell) - orig_leak;
+            move.zero_displacement = same_dims;
+            move.is_vt = vt_changed;
+            for (const auto& [in_net, dc] : up_caps) {
+                move.upstream_cap_deltas.emplace_back(in_net, dc);
+            }
+            out.push_back(std::move(move));
+        }
+    }
+
+    // 2. SideLoadDownsize on slack-rich non-critical fanout loads of state.
+    //    When side_load_slack_margin >= 0 (prepass / wide-band / TNS / polish),
+    //    strictly protect every load with slack < side_load_slack_margin so
+    //    downsizing NEVER leaks TNS on negative-slack side paths!
+    //    Only when caller explicitly passes side_load_slack_margin < 0 (worst
+    //    slack bucket in WNS-focus pass) allow negative-slack headroom trading
+    //    (>= 200 ps above WNS) and require >= 4 ps critical-arc driver gain.
+    if (load_planner && common.actions.load_downsize) {
+        const bool allow_neg_headroom = (side_load_slack_margin < 0.0f);
+        float eff_floor = std::max(side_load_slack_margin, 30e-12f);
+        if (allow_neg_headroom && std::isfinite(worst_load_slack) &&
+            worst_load_slack < 0.0f) {
+            eff_floor = worst_load_slack + 200e-12f;
+        }
+        std::unordered_set<odb::dbObject*> eff_protected = critical_loads;
+        if (allow_neg_headroom) {
+            eff_protected.clear();
+        }
+        for (const auto& load : state.loads) {
+            const float l_slack = float(sta->slack(
+                network->dbToSta(load.term), sta::RiseFallBoth::riseFall(),
+                sta->scenes(), sta::MinMax::max()));
+            if (!std::isfinite(l_slack) || l_slack < eff_floor) {
+                eff_protected.insert(load.term);
+            }
+        }
+        const auto orig_rf_base = analysis.predictedTimingRf(
+            orig_slew_model, state.capacitance, base_in_slew, base_in_slew);
+        for (const auto& lc :
+             load_planner->candidates(state, eff_protected, eff_floor)) {
+            if (!lc.inst || !lc.master || !std::isfinite(lc.driver_gain) ||
+                lc.driver_gain <= 0.0f) {
+                continue;
+            }
+            auto* old_m = lc.inst->getMaster();
+            const bool zero_disp =
+                lc.master->getWidth() <= old_m->getWidth() &&
+                lc.master->getHeight() == old_m->getHeight() &&
+                lc.master->getSite() == old_m->getSite() &&
+                lc.added_area <= 0.0;
+            if (zero_displacement_only && !zero_disp) {
+                continue;
+            }
+            const float new_cap =
+                std::max(0.0f, state.capacitance - lc.cap_reduction);
+            const auto new_rf = analysis.predictedTimingRf(
+                orig_slew_model, new_cap, base_in_slew, base_in_slew);
+            // Measure conservative critical-arc driver gain across both R/F:
+            double crit_arc_gain = double(lc.driver_gain);
+            if (orig_rf_base.has_r && new_rf.has_r && orig_rf_base.has_f &&
+                new_rf.has_f) {
+                crit_arc_gain =
+                    std::min(double(orig_rf_base.delay_r - new_rf.delay_r),
+                             double(orig_rf_base.delay_f - new_rf.delay_f));
+            } else if (orig_rf_base.has_r && new_rf.has_r) {
+                crit_arc_gain = double(orig_rf_base.delay_r - new_rf.delay_r);
+            } else if (orig_rf_base.has_f && new_rf.has_f) {
+                crit_arc_gain = double(orig_rf_base.delay_f - new_rf.delay_f);
+            }
+            const float new_slew =
+                analysis.predictedSlew(orig_slew_model, new_cap, base_in_slew);
+            const double total_gain =
+                crit_arc_gain + downstreamSlewBonus(new_slew);
+            if (total_gain <= 0.5e-12) {
+                continue;
+            }
+            if (allow_neg_headroom && lc.slack < 0.0f && total_gain < 4e-12) {
+                continue;
+            }
+            auto* old_c = network->libertyCell(lc.inst);
+            auto* new_c = network->libertyCell(network->dbToSta(lc.master));
+            DriverSizingMove move;
+            move.kind = SizingOpKind::SideLoadDownsize;
+            move.inst = lc.inst;
+            move.master = lc.master;
+            move.active_slack_gain = total_gain;
+            move.added_area = lc.added_area;
+            move.added_leakage =
+                DesignAnalysis::cellLeakage(new_c) - DesignAnalysis::cellLeakage(old_c);
+            move.zero_displacement = zero_disp;
+            move.is_vt = analysis.isVtSwap(old_m, lc.master);
+            out.push_back(std::move(move));
+        }
+    }
+
+    return out;
+}
+
+} // namespace detail
 
 } // namespace ecc

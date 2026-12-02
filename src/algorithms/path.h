@@ -295,8 +295,28 @@ class PathPolicy {
         float fanout_limit = 0;
         float slew_limit = 0;
     };
+    struct SingleNetBufferMove {
+        BufferTreePlan plan;
+        std::string action_key;
+        double active_slack_gain = 0.0;
+        double real_after_min_slack = 0.0;
+        double added_area = 0.0;
+        double added_leakage = 0.0;
+        unsigned buffer_count = 0;
+        double elec_excess = 0.0;
+        bool has_driver_resize = false;
+        std::vector<std::pair<odb::dbNet*, float>> upstream_cap_deltas;
+    };
     const std::vector<SetupBufferEntry>&
     setupBuffers(const detail::DesignAnalysis& analysis, sta::dbSta* sta);
+    std::vector<SingleNetBufferMove> probeDriverBuffers(
+        detail::DesignAnalysis& analysis, sta::dbSta* sta,
+        const detail::NetState& source,
+        const std::unordered_map<odb::dbInst*, const detail::NetState*>& driven,
+        const std::unordered_map<odb::dbNet*, const detail::NetState*>& net_to_state,
+        rsz::Resizer* resizer,
+        const std::function<float(odb::dbObject*, float)>& active_load_slack,
+        float crit_slack_ceiling, bool allow_joint_dap);
     struct GrCache;
     GrCache& grCache();
     bool reuseRejections() const;
