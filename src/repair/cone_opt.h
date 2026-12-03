@@ -58,8 +58,9 @@ struct ConeOptSettings {
     double wns_over_target_d_std = 0.75;
     double dap_area_weight = 0.65;
     float side_load_slack_margin = 0.0f;
-    float min_improvement = 1e-13f;
-    float wns_noise_tolerance = 2.5e-12f;
+    float min_improvement = 0.0f;
+    // Auto-derived from TechDesignScale when < 0.
+    float wns_noise_tolerance = -1.0f;
 
     void validate() const;
 };

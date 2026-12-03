@@ -58,6 +58,112 @@ struct AnalysisChanges {
     bool ports = false;
 };
 
+// Process- and design-derived physical anchors calibrated automatically from
+// Liberty timing/electrical models, LEF/row geometry, and SDC clock periods.
+// All downstream timing, capacitance, resistance, wire-step, and fanout
+// thresholds are expressed as dimensionless multiples of these anchors.
+struct TechDesignScale {
+    // Timing anchors (seconds), self-consistently calibrated from FO4 repeaters.
+    float d_fo4 = 0.0f;    // Median converged non-delay repeater FO4 delay (s)
+    float slew_typ = 0.0f; // Median converged FO4 output slew (s)
+
+    // Electrical anchors (SI: Farads, Ohms).
+    float c_typ = 0.0f;       // Median standard-cell non-clock input cap (F)
+    float c_buf_typ = 0.0f;   // Median repeater input pin cap (F)
+    float r_typ = 0.0f;       // Median repeater / cell output drive res (Ohm)
+    float max_cap_typ = 0.0f; // Median repeater max capacitance limit (F)
+
+    // Geometry, area, and leakage anchors.
+    int dbu_per_micron = 1000;
+    int row_h_dbu = 1000;
+    double a_typ_dbu2 = 1.0; // Median movable core cell area (DBU^2)
+    double l_typ_w = 1e-9;   // Median movable core cell leakage (W)
+
+    // Design constraint anchor (seconds); 0 when unconstrained.
+    float clk_period = 0.0f;
+
+    float noiseFloor() const {
+        const float fo4_eps = 0.018f * d_fo4;
+        const float clk_eps =
+            (clk_period > 0.0f) ? (1.0e-4f * clk_period) : 0.0f;
+        return std::max(fo4_eps, clk_eps);
+    }
+
+    // Bakoglu optimal repeater spacing L_opt = sqrt(2 * R_buf * C_buf / (r_w * c_w))
+    // expressed in DBU. Returns 0 when wire RC or electrical anchors are missing.
+    double bakogluOptSpacingDbu(double wire_r_per_m,
+                                double wire_c_per_m) const {
+        if (!(wire_r_per_m > 0.0) || !(wire_c_per_m > 0.0) ||
+            !(r_typ > 0.0f) || !(c_buf_typ > 0.0f)) {
+            return 0.0;
+        }
+        const double l_opt_m =
+            std::sqrt(2.0 * double(r_typ) * double(c_buf_typ) /
+                      (wire_r_per_m * wire_c_per_m));
+        if (!std::isfinite(l_opt_m) || l_opt_m <= 0.0) {
+            return 0.0;
+        }
+        return l_opt_m * 1.0e6 * double(std::max(1, dbu_per_micron));
+    }
+
+    // Near-driver wire subdivision step: frac_lopt * L_opt bounded by
+    // dimensionless multiples [8, 120] of standard-cell row height.
+    int wireStepDbu(double wire_r_per_m, double wire_c_per_m,
+                    double frac_lopt = 0.18) const {
+        const int rh = std::max(1, row_h_dbu);
+        const int lo = 8 * rh;
+        const int hi = 120 * rh;
+        const double l_opt = bakogluOptSpacingDbu(wire_r_per_m, wire_c_per_m);
+        if (l_opt > 0.0) {
+            return static_cast<int>(
+                std::clamp(frac_lopt * l_opt, double(lo), double(hi)));
+        }
+        return 30 * rh;
+    }
+
+    int snapRadiusDbu(double rows = 8.0) const {
+        return std::max(
+            1, static_cast<int>(std::lround(rows * double(std::max(1, row_h_dbu)))));
+    }
+
+    int localDensityRadiusDbu(double rows = 14.0) const {
+        return std::max(
+            1, static_cast<int>(std::lround(rows * double(std::max(1, row_h_dbu)))));
+    }
+
+    // Derive single-stage repeater fanout cap from electrical capacitance
+    // headroom and design max_fanout (no hardcoded fanout constant).
+    unsigned repeaterFanoutCap(unsigned design_max_fanout) const {
+        unsigned elec_cap = 0u;
+        if (max_cap_typ > 0.0f && std::isfinite(max_cap_typ) && c_typ > 0.0f) {
+            const double ratio = 0.12 * double(max_cap_typ) / double(c_typ);
+            if (std::isfinite(ratio) && ratio >= 4.0) {
+                elec_cap = static_cast<unsigned>(std::floor(ratio + 1e-6));
+            }
+        }
+        unsigned cap = (design_max_fanout > 2u) ? (design_max_fanout - 2u)
+                                                : design_max_fanout;
+        if (elec_cap >= 4u) {
+            cap = (cap > 0u) ? std::min(cap, elec_cap) : elec_cap;
+        }
+        return std::max(4u, cap);
+    }
+
+    float slackBand(float fo4_mult, float wns_frac = 0.0f,
+                    float worst_slack = 0.0f) const {
+        const float base = fo4_mult * d_fo4;
+        const float dyn = (worst_slack < 0.0f && wns_frac > 0.0f)
+                              ? (wns_frac * std::abs(worst_slack))
+                              : 0.0f;
+        return std::max(base, dyn);
+    }
+
+    float tnsFloor(float fo4_mult, float tns_frac = 0.0f,
+                   float baseline_tns = 0.0f) const {
+        return std::max(fo4_mult * d_fo4, tns_frac * std::abs(baseline_tns));
+    }
+};
+
 std::vector<sta::Vertex*> timingCone(sta::dbSta* sta,
                                      const std::unordered_set<odb::dbNet*>& nets);
 } // namespace ecc
@@ -230,6 +336,8 @@ class DesignAnalysis {
 
     bool protectedInputs(odb::dbInst* inst, bool allow_clock_input = false) const;
 
+    const TechDesignScale& techScale() const { return tech_scale_; }
+
   private:
     struct NetSlot {
         std::optional<NetState> state;
@@ -310,6 +418,7 @@ class DesignAnalysis {
     std::unordered_map<odb::dbMaster*, DriveKey> drive_keys_;
     std::unordered_map<odb::dbMaster*, size_t> family_id_;
     std::vector<std::vector<size_t>> families_;
+    TechDesignScale tech_scale_;
 };
 inline float tnsTolerance(float baseline, const RepairTolerances& tolerances) {
     return std::max(tolerances.tns_absolute,

@@ -29,8 +29,6 @@ namespace ecc {
 
 namespace {
 
-constexpr float kSlackNoiseSec = 1.0e-12f;
-
 float totalInputCap(const sta::LibertyCell* cell) {
     if (!cell) {
         return 0.0f;
@@ -1024,6 +1022,22 @@ LocalTuneStats LocalConeEvaluator::TrialScope::tuneNeighborhood(
         return true;
     };
 
+    const TechDesignScale scale =
+        eval_.analysis_ ? eval_.analysis_->techScale() : TechDesignScale{};
+    const float d_fo4 = (scale.d_fo4 > 0.0f) ? scale.d_fo4 : 1.0e-11f;
+    const float slack_noise =
+        (scale.d_fo4 > 0.0f) ? scale.noiseFloor() : (0.018f * d_fo4);
+    const float drv_timing_tol = std::max(3.0f * slack_noise, 0.052f * d_fo4);
+    const float eff_sib_margin =
+        (opts.sibling_downsize_margin >= 0.0f)
+            ? opts.sibling_downsize_margin
+            : (1.75f * d_fo4);
+    const float eff_min_gain =
+        (opts.min_slack_gain >= 0.0f)
+            ? opts.min_slack_gain
+            : std::max(0.009f * d_fo4, 0.5f * slack_noise);
+    const double norm_area = std::max(1.0, scale.a_typ_dbu2);
+
     // Pass 1: Clear local DRV & proactive slew/cap cushion on focus drivers.
     for (auto* inst : insts) {
         const auto inst_nets = incidentSignalNets(eval_.sta_, network, inst);
@@ -1084,12 +1098,13 @@ LocalTuneStats LocalConeEvaluator::TrialScope::tuneNeighborhood(
                     (m.drv_vios == base_fm.drv_vios &&
                      new_ratio < cur_ratio - 0.03f);
                 const bool timing_safe =
-                    m.cone_worst >= base_fm.cone_worst - 3.0e-12f;
+                    m.cone_worst >= base_fm.cone_worst - drv_timing_tol;
                 if (drv_better && timing_safe) {
                     const double score =
                         double(int(base_fm.drv_vios) - int(m.drv_vios)) * 100.0 +
                         double(cur_ratio - new_ratio) * 10.0 +
-                        double(m.cone_worst - base_fm.cone_worst) * 1e11;
+                        double(m.cone_worst - base_fm.cone_worst) /
+                            double(d_fo4) * 3.5;
                     if (score > best_score) {
                         best_score = score;
                         best_master = cand;
@@ -1123,7 +1138,7 @@ LocalTuneStats LocalConeEvaluator::TrialScope::tuneNeighborhood(
                          : base_fm.cone_worst;
             const bool is_slack_rich_sibling =
                 need_req && opts.allow_downsize && std::isfinite(inst_slack) &&
-                inst_slack > base_fm.cone_worst + opts.sibling_downsize_margin &&
+                inst_slack > base_fm.cone_worst + eff_sib_margin &&
                 inst_slack > 0.0f;
 
             const auto cands =
@@ -1187,18 +1202,18 @@ LocalTuneStats LocalConeEvaluator::TrialScope::tuneNeighborhood(
                         !is_slack_rich_sibling ||
                         !std::isfinite(sibling_after) ||
                         sibling_after >
-                            base_fm.cone_worst +
-                                0.5f * opts.sibling_downsize_margin;
+                            base_fm.cone_worst + 0.5f * eff_sib_margin;
                     const bool improved =
-                        (d_wns > opts.min_slack_gain && d_tns >= -1.0e-12f) ||
-                        (d_wns >= -opts.min_slack_gain &&
-                         d_tns > 2.0f * opts.min_slack_gain);
+                        (d_wns > eff_min_gain && d_tns >= -slack_noise) ||
+                        (d_wns >= -eff_min_gain &&
+                         d_tns > 2.0f * eff_min_gain);
 
                     if (drv_ok && sibling_safe && improved) {
                         const double d_area = detail::area(cand) - cur_area;
-                        const double score = double(d_wns) * 1e12 * 10.0 +
-                                             double(d_tns) * 1e12 * 2.0 -
-                                             std::max(0.0, d_area) * 1e-12;
+                        const double score =
+                            double(d_wns) / double(d_fo4) * 350.0 +
+                            double(d_tns) / double(d_fo4) * 70.0 -
+                            std::max(0.0, d_area) / norm_area * 0.01;
                         if (score > best_score) {
                             best_score = score;
                             best_master = cand;

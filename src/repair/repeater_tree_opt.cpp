@@ -526,13 +526,13 @@ float estimateClusterCap(const std::vector<ExtractedRepeaterTree::Leaf>& cluster
 }
 
 BufferLocation snapTarget(const IncrementalAbacus* abacus, int tx, int ty,
-                          odb::dbMaster* master, int dbu_per_um) {
+                          odb::dbMaster* master, int snap_radius_dbu) {
     if (!abacus || !abacus->active() || !master) {
         return {tx, ty};
     }
     int out_x = tx;
     int out_y = ty;
-    const int radius = 12 * std::max(1, dbu_per_um);
+    const int radius = std::max(1, snap_radius_dbu);
     if (abacus->findLowDensityTarget(tx, ty,
                                      static_cast<int>(master->getWidth()),
                                      radius, /*max_util=*/0.84, out_x, out_y)) {
@@ -569,7 +569,7 @@ struct CandidateTopology {
 // strict area + input-cap reduction whenever BUF stages convert to INV stages.
 std::optional<CandidateTopology> buildInPlacePolaritySwap(
     const ExtractedRepeaterTree& tree, const RepeaterLibrary& rlib,
-    sta::dbSta* sta, unsigned rep_fo_cap) {
+    sta::dbSta* sta, unsigned rep_fo_cap, const TechDesignScale& scale) {
     if (tree.internal_repeaters.size() < 2u || tree.max_depth < 2u ||
         rlib.invs.empty() || !sta) {
         return std::nullopt;
@@ -577,6 +577,9 @@ std::optional<CandidateTopology> buildInPlacePolaritySwap(
     auto* network = sta->getDbNetwork();
     auto* scene = sta->cmdScene();
     const size_t n = tree.internal_repeaters.size();
+    const float r_fallback = (scale.r_typ > 0.0f) ? scale.r_typ : 1.0f;
+    const float d_fo4 = (scale.d_fo4 > 0.0f) ? scale.d_fo4 : 1.0e-11f;
+    const double c_floor = std::max(1e-18, 0.25 * double(scale.c_typ));
 
     struct NodeInfo {
         odb::dbInst* inst = nullptr;
@@ -591,12 +594,15 @@ std::optional<CandidateTopology> buildInPlacePolaritySwap(
         int parent = -1;
         std::vector<int> children;
         float out_cap = 0.0f;
-        float parent_res = 150.0f;
+        float parent_res = 0.0f;
         const DualPolarityRepeater* buf_cand = nullptr;
         const DualPolarityRepeater* inv_cand = nullptr;
     };
 
     std::vector<NodeInfo> nodes(n);
+    for (auto& nd : nodes) {
+        nd.parent_res = r_fallback;
+    }
     std::unordered_map<odb::dbNet*, int> out_net_to_idx;
     std::unordered_set<odb::dbInst*> rep_set(tree.internal_repeaters.begin(),
                                              tree.internal_repeaters.end());
@@ -645,7 +651,7 @@ std::optional<CandidateTopology> buildInPlacePolaritySwap(
         out_net_to_idx.emplace(nodes[i].out_net, static_cast<int>(i));
     }
 
-    float root_res = 200.0f;
+    float root_res = r_fallback;
     if (tree.root_driver_iterm) {
         if (const auto* lp = network->libertyPort(
                 network->dbToSta(tree.root_driver_iterm))) {
@@ -692,7 +698,7 @@ std::optional<CandidateTopology> buildInPlacePolaritySwap(
                 nodes[i].direct_leaves_cap += itermPinCap(network, it);
                 const float lslk = pinSetupSlack(sta, network->dbToSta(it));
                 if (std::isfinite(lslk) &&
-                    lslk <= tree.worst_leaf_slack + 35.0e-12f) {
+                    lslk <= tree.worst_leaf_slack + 0.60f * d_fo4) {
                     nodes[i].direct_leaves_all_noncrit = false;
                 }
             }
@@ -722,7 +728,7 @@ std::optional<CandidateTopology> buildInPlacePolaritySwap(
             return kHuge;
         }
         const double eff_out_cap =
-            with_retap ? std::max(1.0e-15, double(u.out_cap) -
+            with_retap ? std::max(c_floor, double(u.out_cap) -
                                                double(u.direct_leaves_cap))
                        : double(u.out_cap);
         const double stage_d =
@@ -735,10 +741,11 @@ std::optional<CandidateTopology> buildInPlacePolaritySwap(
         const double retap_pen =
             with_retap
                 ? (double(u.parent_res) * double(u.direct_leaves_cap) +
-                   3.0e-12 * double(u.direct_leaves.size()))
+                   0.052 * double(d_fo4) * double(u.direct_leaves.size()))
                 : 0.0;
         // Tiny tie-breaker favoring INV (smaller area/power at equal delay).
-        return stage_d + load_pen + retap_pen + (pick_inv ? 0.0 : 0.4e-12);
+        return stage_d + load_pen + retap_pen +
+               (pick_inv ? 0.0 : 0.007 * double(d_fo4));
     };
 
     auto solveSubtree = [&](auto& self, int u) -> void {
@@ -858,8 +865,8 @@ std::optional<CandidateTopology> buildInPlacePolaritySwap(
 // inverted leaves exist and everything fits within fanout_cap).
 std::optional<CandidateTopology> buildDissolveDirect(
     const ExtractedRepeaterTree& tree, const RepeaterLibrary& rlib,
-    unsigned root_fo_cap, unsigned rep_fo_cap, double c_per_m, int dbu_per_um,
-    const IncrementalAbacus* abacus) {
+    unsigned root_fo_cap, unsigned rep_fo_cap, double c_per_m,
+    const TechDesignScale& scale, const IncrementalAbacus* abacus) {
     if (tree.internal_repeaters.empty()) {
         return std::nullopt;
     }
@@ -894,14 +901,15 @@ std::optional<CandidateTopology> buildDissolveDirect(
     const int tx = static_cast<int>(std::llround(0.35 * tree.root_x + 0.65 * cx));
     const int ty = static_cast<int>(std::llround(0.35 * tree.root_y + 0.65 * cy));
     const float est_cap =
-        estimateClusterCap(inv_leaves, tx, ty, c_per_m, dbu_per_um);
+        estimateClusterCap(inv_leaves, tx, ty, c_per_m, scale.dbu_per_micron);
     const auto* inv = rlib.pickForCap(/*want_inv=*/true, est_cap, 0.50f);
     if (!inv) {
         return std::nullopt;
     }
     BufferTreeNode node;
     node.master = inv->master;
-    node.location = snapTarget(abacus, tx, ty, inv->master, dbu_per_um);
+    node.location =
+        snapTarget(abacus, tx, ty, inv->master, scale.snapRadiusDbu(8.0));
     for (const auto& l : inv_leaves) {
         node.loads.push_back(l.iterm);
     }
@@ -914,7 +922,7 @@ std::optional<CandidateTopology> buildDissolveDirect(
 std::optional<CandidateTopology> buildParallelSingleStage(
     const ExtractedRepeaterTree& tree, const RepeaterLibrary& rlib,
     unsigned root_fo_cap, unsigned rep_fo_cap, float crit_band, double c_per_m,
-    int dbu_per_um, const IncrementalAbacus* abacus) {
+    const TechDesignScale& scale, const IncrementalAbacus* abacus) {
     if (tree.leaves.size() < 4u) {
         return std::nullopt;
     }
@@ -1014,15 +1022,15 @@ std::optional<CandidateTopology> buildParallelSingleStage(
                 const int ty = static_cast<int>(
                     std::llround(0.35 * tree.root_y + 0.65 * cy));
                 const float est_cap =
-                    estimateClusterCap(cl, tx, ty, c_per_m, dbu_per_um);
+                    estimateClusterCap(cl, tx, ty, c_per_m, scale.dbu_per_micron);
                 const auto* rep = rlib.pickForCap(is_inv, est_cap, 0.55f);
                 if (!rep) {
                     return false;
                 }
                 BufferTreeNode node;
                 node.master = rep->master;
-                node.location =
-                    snapTarget(abacus, tx, ty, rep->master, dbu_per_um);
+                node.location = snapTarget(abacus, tx, ty, rep->master,
+                                           scale.snapRadiusDbu(8.0));
                 for (const auto& l : cl) {
                     node.loads.push_back(l.iterm);
                 }
@@ -1046,7 +1054,8 @@ std::optional<CandidateTopology> buildParallelSingleStage(
 std::optional<CandidateTopology> buildBalancedTree(
     const ExtractedRepeaterTree& tree, const RepeaterLibrary& rlib,
     bool inv_trunk, unsigned root_fo_cap, unsigned rep_fo_cap, float crit_band,
-    double c_per_m, int dbu_per_um, const IncrementalAbacus* abacus) {
+    double c_per_m, const TechDesignScale& scale,
+    const IncrementalAbacus* abacus) {
     if (tree.leaves.size() < 4u || root_fo_cap < 1u || rep_fo_cap < 2u) {
         return std::nullopt;
     }
@@ -1126,16 +1135,18 @@ std::optional<CandidateTopology> buildBalancedTree(
         std::max<unsigned>(
             2u, static_cast<unsigned>(
                     (tree.leaves.size() + rep_fo_cap - 1u) / rep_fo_cap)));
+    const float fallback_cap =
+        (scale.c_buf_typ > 0.0f) ? scale.c_buf_typ : scale.c_typ;
     const float avg_child_cap =
         (!rlib.invs.empty() && inv_trunk)
             ? rlib.invs[rlib.invs.size() / 2].input_cap
             : (!rlib.bufs.empty() ? rlib.bufs[rlib.bufs.size() / 2].input_cap
-                                  : 10e-15f);
+                                  : fallback_cap);
     const float est_trunk_cap =
         float(est_trunk_fo) * avg_child_cap +
         static_cast<float>(
             double(std::abs(crit_cx - trunk_tx) + std::abs(crit_cy - trunk_ty)) /
-            (std::max(1, dbu_per_um) * 1.0e6) * c_per_m * 2.0);
+            (std::max(1, scale.dbu_per_micron) * 1.0e6) * c_per_m * 2.0);
     const auto* trunk_rep = rlib.pickForCap(inv_trunk, est_trunk_cap, 0.50f);
     if (!trunk_rep) {
         trunk_rep = rlib.pickStrong(inv_trunk);
@@ -1143,8 +1154,8 @@ std::optional<CandidateTopology> buildBalancedTree(
     if (!trunk_rep) {
         return std::nullopt;
     }
-    const BufferLocation trunk_loc =
-        snapTarget(abacus, trunk_tx, trunk_ty, trunk_rep->master, dbu_per_um);
+    const BufferLocation trunk_loc = snapTarget(
+        abacus, trunk_tx, trunk_ty, trunk_rep->master, scale.snapRadiusDbu(8.0));
 
     auto gx = [](const ExtractedRepeaterTree::Leaf& l) { return l.x; };
     auto gy = [](const ExtractedRepeaterTree::Leaf& l) { return l.y; };
@@ -1258,14 +1269,15 @@ std::optional<CandidateTopology> buildBalancedTree(
         const int ty = static_cast<int>(
             std::llround(parent_bias * parent_y + (1.0 - parent_bias) * cy));
         const float est_cap =
-            estimateClusterCap(cl, tx, ty, c_per_m, dbu_per_um);
+            estimateClusterCap(cl, tx, ty, c_per_m, scale.dbu_per_micron);
         const auto* rep = rlib.pickForCap(want_inv, est_cap, cap_util);
         if (!rep) {
             return std::nullopt;
         }
         BufferTreeNode node;
         node.master = rep->master;
-        node.location = snapTarget(abacus, tx, ty, rep->master, dbu_per_um);
+        node.location =
+            snapTarget(abacus, tx, ty, rep->master, scale.snapRadiusDbu(8.0));
         for (const auto& l : cl) {
             node.loads.push_back(l.iterm);
         }
@@ -1359,8 +1371,8 @@ std::optional<CandidateTopology> buildBalancedTree(
             if (!l2_rep) {
                 return false;
             }
-            const BufferLocation l2_loc =
-                snapTarget(abacus, l2_tx, l2_ty, l2_rep->master, dbu_per_um);
+            const BufferLocation l2_loc = snapTarget(
+                abacus, l2_tx, l2_ty, l2_rep->master, scale.snapRadiusDbu(8.0));
 
             std::vector<std::size_t> l2_children;
             l2_children.reserve(sg.size());
@@ -1418,14 +1430,16 @@ float readPinSlewLimit(sta::dbSta* sta, const sta::Pin* pin) {
 }
 
 float computeLocalStageCost(const IncrementalAbacus* abacus, int root_x,
-                            int root_y, int dbu_per_um) {
+                            int root_y, const TechDesignScale& scale) {
+    const float d_fo4 = (scale.d_fo4 > 0.0f) ? scale.d_fo4 : 1.0e-11f;
+    const double base_cost = 0.043 * double(d_fo4);
     if (!abacus || !abacus->active()) {
-        return 2.5e-12f;
+        return static_cast<float>(base_cost);
     }
-    const double util =
-        abacus->localDensityAt(root_x, root_y, 20 * std::max(1, dbu_per_um), 4);
+    const double util = abacus->localDensityAt(
+        root_x, root_y, scale.localDensityRadiusDbu(14.0), 4);
     const double t = std::clamp((util - 0.72) / 0.10, 0.0, 1.0);
-    return static_cast<float>(2.5e-12 + 4.0e-12 * t);
+    return static_cast<float>(base_cost + 0.067 * double(d_fo4) * t);
 }
 
 std::vector<DualPolarityDriverCandidate> buildDriverCandidates(
@@ -1465,7 +1479,8 @@ std::vector<DualPolarityDriverCandidate> buildDriverCandidates(
         return cnt > 0u ? (sum / float(cnt)) : 0.0f;
     };
 
-    float up_res = 160.0f;
+    const TechDesignScale& scale = analysis->techScale();
+    float up_res = (scale.r_typ > 0.0f) ? scale.r_typ : 1.0f;
     for (auto* it : r_inst->getITerms()) {
         if (it->getIoType() != odb::dbIoType::INPUT ||
             it->getSigType().isSupply() ||
@@ -1583,7 +1598,8 @@ std::vector<DualPolarityDriverCandidate> buildDriverCandidates(
 std::optional<CandidateTopology> buildDualPolarityVg(
     const ExtractedRepeaterTree& tree, const RepeaterLibrary& rlib,
     LocalConeEvaluator& eval, unsigned root_fo_cap, unsigned rep_fo_cap,
-    double r_per_m, double c_per_m, int dbu_per_um, bool allow_sequential) {
+    double r_per_m, double c_per_m, const TechDesignScale& scale,
+    bool allow_sequential) {
     if (tree.leaves.size() < 2u || tree.leaves.size() > 36u ||
         rlib.all.empty()) {
         return std::nullopt;
@@ -1598,17 +1614,20 @@ std::optional<CandidateTopology> buildDualPolarityVg(
     in.driver_inst = tree.root_inst;
     in.root_x = tree.root_x;
     in.root_y = tree.root_y;
+    in.ref_fo4_delay = scale.d_fo4;
+    in.ref_input_cap = scale.c_typ;
+    in.ref_row_height_dbu = scale.row_h_dbu;
     in.wire_res_per_meter = r_per_m;
     in.wire_cap_per_meter = c_per_m;
-    in.dbu_per_micron = dbu_per_um;
+    in.dbu_per_micron = scale.dbu_per_micron;
     in.max_buffers = std::min<unsigned>(
         10u, static_cast<unsigned>(tree.leaves.size()) + 2u);
     in.max_depth = 3u;
     in.max_fanout = std::min(rep_fo_cap, root_fo_cap);
     in.max_frontier = 40u;
-    in.max_wire_step_dbu = 50 * std::max(1, dbu_per_um);
+    in.max_wire_step_dbu = scale.wireStepDbu(r_per_m, c_per_m, 0.18);
     in.stage_cost_sec =
-        computeLocalStageCost(abacus, tree.root_x, tree.root_y, dbu_per_um);
+        computeLocalStageCost(abacus, tree.root_x, tree.root_y, scale);
     in.try_timing_driven_topologies = true;
     in.repeaters = rlib.all;
     in.driver_candidates = buildDriverCandidates(tree, eval, allow_sequential);
@@ -1628,7 +1647,7 @@ std::optional<CandidateTopology> buildDualPolarityVg(
         }
     }
     if (!std::isfinite(in.driver_res) || in.driver_res <= 0.0f) {
-        in.driver_res = 200.0f;
+        in.driver_res = (scale.r_typ > 0.0f) ? scale.r_typ : 1.0f;
     }
 
     in.loads.reserve(tree.leaves.size());
@@ -1650,9 +1669,10 @@ std::optional<CandidateTopology> buildDualPolarityVg(
         return std::nullopt;
     }
     // Snap repeater locations away from high-density pockets.
+    const int snap_r = scale.snapRadiusDbu(8.0);
     for (auto& node : vg_res.plan.nodes) {
         node.location = snapTarget(abacus, node.location.x, node.location.y,
-                                   node.master, dbu_per_um);
+                                   node.master, snap_r);
     }
     CandidateTopology cand;
     cand.kind = TopologyKind::DualPolarityVgDp;
@@ -1673,7 +1693,8 @@ std::optional<CandidateTopology> buildDualPolarityVg(
 std::vector<CandidateTopology> buildHierarchicalSuperSinkDp(
     const ExtractedRepeaterTree& tree, const RepeaterLibrary& rlib,
     LocalConeEvaluator& eval, unsigned root_fo_cap, unsigned rep_fo_cap,
-    double r_per_m, double c_per_m, int dbu_per_um, bool allow_sequential) {
+    double r_per_m, double c_per_m, const TechDesignScale& scale,
+    bool allow_sequential) {
     std::vector<CandidateTopology> results;
     if (tree.leaves.size() <= 36u || tree.leaves.size() > 1024u ||
         rlib.all.empty() || rep_fo_cap < 2u) {
@@ -1683,19 +1704,24 @@ std::vector<CandidateTopology> buildHierarchicalSuperSinkDp(
     auto* estimator = eval.estimator();
     auto* abacus = eval.abacus();
     auto* network = sta->getDbNetwork();
+    const float d_fo4 = (scale.d_fo4 > 0.0f) ? scale.d_fo4 : 1.0e-11f;
+    const int dbu_per_um = std::max(1, scale.dbu_per_micron);
+    const int snap_r = scale.snapRadiusDbu(8.0);
 
     // 1. Stratify leaves into (polarity x slack tier).
     std::array<std::array<std::vector<ExtractedRepeaterTree::Leaf>, 3>, 2>
         buckets;
     const float w = tree.worst_leaf_slack;
+    const float hot_band = 0.87f * d_fo4;
+    const float warm_band = 2.60f * d_fo4;
     unsigned total_hot = 0;
     for (const auto& l : tree.leaves) {
         const int pol = l.inverted ? 1 : 0;
         int tier = 2; // Cool
-        if (std::isfinite(l.slack) && l.slack <= w + 50.0e-12f) {
+        if (std::isfinite(l.slack) && l.slack <= w + hot_band) {
             tier = 0; // Hot
             ++total_hot;
-        } else if (std::isfinite(l.slack) && l.slack <= w + 150.0e-12f) {
+        } else if (std::isfinite(l.slack) && l.slack <= w + warm_band) {
             tier = 1; // Warm
         }
         buckets[pol][tier].push_back(l);
@@ -1817,10 +1843,10 @@ std::vector<CandidateTopology> buildHierarchicalSuperSinkDp(
 
     const auto drv_cands = buildDriverCandidates(tree, eval, allow_sequential);
     const float stage_cost =
-        computeLocalStageCost(abacus, tree.root_x, tree.root_y, dbu_per_um);
+        computeLocalStageCost(abacus, tree.root_x, tree.root_y, scale);
     float slew_lim = kInf;
     float drv_intr = 0.0f;
-    float drv_res = 200.0f;
+    float drv_res = (scale.r_typ > 0.0f) ? scale.r_typ : 1.0f;
     float drv_max_cap = kInf;
     if (tree.root_driver_iterm) {
         const sta::Pin* rp = network->dbToSta(tree.root_driver_iterm);
@@ -1864,6 +1890,9 @@ std::vector<CandidateTopology> buildHierarchicalSuperSinkDp(
         in.driver_max_cap = drv_max_cap;
         in.driver_candidates = drv_cands;
         in.slew_limit = slew_lim;
+        in.ref_fo4_delay = scale.d_fo4;
+        in.ref_input_cap = scale.c_typ;
+        in.ref_row_height_dbu = scale.row_h_dbu;
         in.stage_cost_sec = stage_cost;
         in.try_timing_driven_topologies = true;
         in.wire_res_per_meter = r_per_m;
@@ -1877,7 +1906,7 @@ std::vector<CandidateTopology> buildHierarchicalSuperSinkDp(
         in.max_depth = (super_sinks.size() > rep_fo_cap) ? 3u : 2u;
         in.max_fanout = std::min(rep_fo_cap, root_fo_cap);
         in.max_frontier = super_sinks.size() > 36u ? 28u : 36u;
-        in.max_wire_step_dbu = 60 * std::max(1, dbu_per_um);
+        in.max_wire_step_dbu = scale.wireStepDbu(r_per_m, c_per_m, 0.22);
         in.repeaters = rlib.all;
         in.loads.reserve(super_sinks.size());
 
@@ -1907,7 +1936,7 @@ std::vector<CandidateTopology> buildHierarchicalSuperSinkDp(
                 }
                 chosen_leaf_rep[i] = rep;
                 chosen_leaf_loc[i] = snapTarget(abacus, ss.cx, ss.cy,
-                                                rep->master, dbu_per_um);
+                                                rep->master, snap_r);
                 const double intr_r = std::isfinite(rep->intrinsic_rise)
                                           ? double(rep->intrinsic_rise)
                                           : double(rep->intrinsic_delay);
@@ -1979,7 +2008,7 @@ std::vector<CandidateTopology> buildHierarchicalSuperSinkDp(
             BufferTreeNode ubtn;
             ubtn.master = un.master;
             ubtn.location = snapTarget(abacus, un.location.x, un.location.y,
-                                       un.master, dbu_per_um);
+                                       un.master, snap_r);
             for (odb::dbObject* term : un.loads) {
                 const auto it = tag_to_ss.find(term);
                 if (it == tag_to_ss.end()) {
@@ -2016,8 +2045,8 @@ std::vector<CandidateTopology> buildHierarchicalSuperSinkDp(
 // non-critical leaves completely untouched (zero dbNet::destroy!).
 std::vector<CandidateTopology> buildCriticalBranchBypass(
     const ExtractedRepeaterTree& tree, const RepeaterLibrary& rlib,
-    sta::dbSta* sta, unsigned rep_fo_cap, double c_per_m, int dbu_per_um,
-    const IncrementalAbacus* abacus) {
+    sta::dbSta* sta, unsigned rep_fo_cap, double c_per_m,
+    const TechDesignScale& scale, const IncrementalAbacus* abacus) {
     std::vector<CandidateTopology> results;
     if (tree.max_depth < 3u || tree.internal_repeaters.size() < 3u ||
         tree.leaves.size() < 24u || rlib.all.empty() || rep_fo_cap < 2u ||
@@ -2025,6 +2054,9 @@ std::vector<CandidateTopology> buildCriticalBranchBypass(
         return results;
     }
     auto* network = sta->getDbNetwork();
+    const float d_fo4 = (scale.d_fo4 > 0.0f) ? scale.d_fo4 : 1.0e-11f;
+    const int dbu_per_um = std::max(1, scale.dbu_per_micron);
+    const int snap_r = scale.snapRadiusDbu(8.0);
 
     auto countNetLoads = [](odb::dbNet* net) -> unsigned {
         unsigned cnt = 0;
@@ -2126,7 +2158,7 @@ std::vector<CandidateTopology> buildCriticalBranchBypass(
         for (const auto& lf : tree.leaves) {
             if (lf.iterm && lf.depth >= tap.min_buried_depth &&
                 std::isfinite(lf.slack) &&
-                lf.slack <= tree.worst_leaf_slack + 80.0e-12f &&
+                lf.slack <= tree.worst_leaf_slack + 1.40f * d_fo4 &&
                 lf.iterm->getNet() != tap.net) {
                 buried.push_back(lf);
             }
@@ -2140,10 +2172,10 @@ std::vector<CandidateTopology> buildCriticalBranchBypass(
                   });
 
         // Adaptive hot-subset sizing: lift ALL buried leaves tightly clustered
-        // within 25ps of the worst buried leaf so the bypass can genuinely move
-        // cone/global WNS instead of leaving leaf #25 stuck at depth 7.
+        // within 0.7 * d_fo4 of the worst buried leaf so the bypass can move
+        // cone/global WNS instead of leaving deep leaves stuck.
         size_t n_tight = 0;
-        const float tight_cut = buried[0].slack + 25.0e-12f;
+        const float tight_cut = buried[0].slack + 0.43f * d_fo4;
         for (const auto& lf : buried) {
             if (lf.slack <= tight_cut) {
                 ++n_tight;
@@ -2216,7 +2248,7 @@ std::vector<CandidateTopology> buildCriticalBranchBypass(
                             BufferTreeNode node;
                             node.master = rep->master;
                             node.location = snapTarget(
-                                abacus, tx, ty, rep->master, dbu_per_um);
+                                abacus, tx, ty, rep->master, snap_r);
                             for (const auto& lf : cl) {
                                 node.loads.push_back(lf.iterm);
                             }
@@ -2283,7 +2315,7 @@ std::vector<CandidateTopology> buildCriticalBranchBypass(
                         BufferTreeNode node;
                         node.master = rep2->master;
                         node.location = snapTarget(
-                            abacus, tx, ty, rep2->master, dbu_per_um);
+                            abacus, tx, ty, rep2->master, snap_r);
                         for (const auto& lf : cl) {
                             node.loads.push_back(lf.iterm);
                         }
@@ -2307,7 +2339,7 @@ std::vector<CandidateTopology> buildCriticalBranchBypass(
                             trunk.master = rep1->master;
                             trunk.location = snapTarget(
                                 abacus, inv1_tx, inv1_ty, rep1->master,
-                                dbu_per_um);
+                                snap_r);
                             trunk.children = std::move(inv1_children);
                             for (const auto& lf : opp_pol) {
                                 trunk.loads.push_back(lf.iterm);
@@ -2677,11 +2709,13 @@ bool analyticSizeRepeaterTree(const ExtractedRepeaterTree& tree,
                 out_net_to_rep.emplace(out_p->getNet(), rep);
             }
         }
+        const TechDesignScale& scale = analysis->techScale();
+        const float crit_branch_band = 1.75f * scale.d_fo4;
         std::queue<odb::dbNet*> cq;
         for (const auto& lf : tree.leaves) {
             if (lf.iterm && lf.iterm->getNet() &&
                 (!std::isfinite(lf.slack) ||
-                 lf.slack <= tree.worst_leaf_slack + 100.0e-12f)) {
+                 lf.slack <= tree.worst_leaf_slack + crit_branch_band)) {
                 if (crit_nets.insert(lf.iterm->getNet()).second) {
                     cq.push(lf.iterm->getNet());
                 }
@@ -2703,9 +2737,15 @@ bool analyticSizeRepeaterTree(const ExtractedRepeaterTree& tree,
         }
     }
 
+    const TechDesignScale& scale = analysis->techScale();
+    const float slew_fallback =
+        (scale.slew_typ > 0.0f) ? scale.slew_typ : scale.d_fo4;
+    const float r_fallback = (scale.r_typ > 0.0f) ? scale.r_typ : 1.0f;
+    const float c_floor = std::max(1e-18f, 0.25f * scale.c_typ);
+
     auto readPinSlewAndLimit = [&](const sta::Pin* pin, float& out_slew,
                                    float& out_limit) {
-        out_slew = 35e-12f;
+        out_slew = slew_fallback;
         out_limit = kInf;
         if (!pin) {
             return;
@@ -2757,15 +2797,15 @@ bool analyticSizeRepeaterTree(const ExtractedRepeaterTree& tree,
         }
         if (auto it = extra_cap_delta.find(out_p->getNet());
             it != extra_cap_delta.end()) {
-            load_cap = std::max(1e-15f, load_cap + it->second);
+            load_cap = std::max(c_floor, load_cap + it->second);
         }
 
-        float in_slew = 35e-12f, dummy_lim = kInf;
-        float dummy_slew = 35e-12f, out_slew_lim = kInf;
+        float in_slew = slew_fallback, dummy_lim = kInf;
+        float dummy_slew = slew_fallback, out_slew_lim = kInf;
         readPinSlewAndLimit(sta_in, in_slew, dummy_lim);
         readPinSlewAndLimit(sta_out, dummy_slew, out_slew_lim);
 
-        float parent_res = 150.0f;
+        float parent_res = r_fallback;
         for (auto* pit : in_p->getNet()->getITerms()) {
             if (pit->getIoType() == odb::dbIoType::OUTPUT) {
                 if (const auto* lp =
@@ -2850,20 +2890,20 @@ bool analyticSizeRepeaterTree(const ExtractedRepeaterTree& tree,
             }
             if (auto it = extra_cap_delta.find(tree.root_net);
                 it != extra_cap_delta.end()) {
-                r_cap = std::max(1e-15f, r_cap + it->second);
+                r_cap = std::max(c_floor, r_cap + it->second);
             }
-            float r_in_slew = 35e-12f;
-            float r_out_slew = 35e-12f, r_slew_lim = kInf;
+            float r_in_slew = slew_fallback;
+            float r_out_slew = slew_fallback, r_slew_lim = kInf;
             readPinSlewAndLimit(r_out_pin, r_out_slew, r_slew_lim);
             float worst_in_slew = 0.0f;
-            float up_res = 180.0f;
+            float up_res = r_fallback;
             for (auto* it : r_inst->getITerms()) {
                 if (it->getIoType() != odb::dbIoType::INPUT ||
                     it->getSigType().isSupply() ||
                     it->getSigType() == odb::dbSigType::CLOCK) {
                     continue;
                 }
-                float sl = 35e-12f, lim = kInf;
+                float sl = slew_fallback, lim = kInf;
                 readPinSlewAndLimit(network->dbToSta(it), sl, lim);
                 worst_in_slew = std::max(worst_in_slew, sl);
                 if (auto* in_net = it->getNet()) {
@@ -3376,9 +3416,10 @@ std::optional<ExtractedRepeaterTree> RepeaterTreeOpt::extractTree(
         return std::nullopt;
     }
     // Compute exact critical-leaf tree delay AFTER final worst_leaf_slack is known.
+    const float delay_leaf_band = 1.04f * analysis.techScale().d_fo4;
     for (const auto& lf : tree.leaves) {
         if (std::isfinite(lf.slack) &&
-            lf.slack <= tree.worst_leaf_slack + 60e-12f) {
+            lf.slack <= tree.worst_leaf_slack + delay_leaf_band) {
             const float arr = pinMaxArrival(sta, network->dbToSta(lf.iterm));
             tree.estimated_tree_delay =
                 std::max(tree.estimated_tree_delay,
@@ -3408,18 +3449,28 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
     auto* abacus = evaluator.abacus();
     auto* estimator = evaluator.estimator();
 
-    const int dbu_per_um = std::max(1, block->getDbUnitsPerMicron());
+    const TechDesignScale& scale = analysis->techScale();
+    const float d_fo4 = (scale.d_fo4 > 0.0f) ? scale.d_fo4 : 1.0e-11f;
+    const float noise = scale.noiseFloor();
+    const float eff_crit_leaf_band =
+        (opts.crit_leaf_band >= 0.0f) ? opts.crit_leaf_band : (1.13f * d_fo4);
+    const float eff_min_local_gain =
+        (opts.min_local_gain >= 0.0f) ? opts.min_local_gain : (0.07f * d_fo4);
+    const float eff_min_local_gain_gr =
+        (opts.min_local_gain_gr_mode >= 0.0f) ? opts.min_local_gain_gr_mode
+                                              : (0.21f * d_fo4);
+    const float eff_min_gr_gain =
+        (opts.min_gr_gain >= 0.0f) ? opts.min_gr_gain : (1.5f * noise);
+
     const unsigned opt_fo =
         opts.max_fanout_per_repeater > 0
             ? opts.max_fanout_per_repeater
-            : std::min<unsigned>(common->max_fanout > 2u ? common->max_fanout - 2u
-                                                         : common->max_fanout,
-                                 18u);
+            : scale.repeaterFanoutCap(common->max_fanout);
     const unsigned rep_fo_cap = std::max(2u, opt_fo);
 
     // Wire signal RC for Steiner cap estimation & DualPolarityVgDp.
-    double wire_r_per_m = 1.0e6;
-    double wire_c_per_m = 1.0e-10;
+    double wire_r_per_m = 0.0;
+    double wire_c_per_m = 0.0;
     if (estimator && sta->cmdScene()) {
         const double er = estimator->wireSignalResistance(sta->cmdScene());
         const double ec = estimator->wireSignalCapacitance(sta->cmdScene());
@@ -3430,6 +3481,55 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             wire_c_per_m = ec;
         }
     }
+
+    // Unified scale-derived gain acceptance gate shared across local Steiner
+    // trial selection, pre-GR TrialScope commit, and post-GR confirmation.
+    auto passesRepeaterGainGate = [&](bool inplace, unsigned tree_depth,
+                                      int delta_buf, bool strict_gr,
+                                      bool enforce_growth_cap, float base_tns,
+                                      float dw, float dt, float dc, float dct,
+                                      float min_loc, float min_gr) -> bool {
+        const float abs_tns = std::abs(base_tns);
+        const bool small_design = !strict_gr && (abs_tns < 87.0f * d_fo4);
+        if (inplace) {
+            const float sig_ip_tns =
+                small_design ? (0.18f * d_fo4)
+                             : std::max(8.7f * d_fo4, 0.01f * abs_tns);
+            return dw >= -0.5f * noise &&
+                   ((dw >= 0.052f * d_fo4 && dt >= -0.18f * d_fo4) ||
+                    (dc >= 0.26f * d_fo4 && dt >= sig_ip_tns));
+        }
+        if (small_design) {
+            if (enforce_growth_cap && delta_buf > 0 &&
+                !(dc >= 0.035f * d_fo4 &&
+                  (dw >= 0.035f * d_fo4 ||
+                   dt >= 0.26f * d_fo4 * float(delta_buf)))) {
+                return false;
+            }
+            const float cone_bar = enforce_growth_cap ? min_loc : min_gr;
+            return (dw >= 0.035f * d_fo4 && dc >= 0.035f * d_fo4) ||
+                   (dw >= -noise && dc >= cone_bar && dt >= -0.087f * d_fo4) ||
+                   (std::isfinite(dct) && dw >= -noise && dc >= -noise &&
+                    dct >= 2.0f * min_loc);
+        }
+        const float wns_thresh =
+            strict_gr ? std::max(min_gr, 0.087f * d_fo4) : (0.052f * d_fo4);
+        const float tns_dip_lim =
+            (delta_buf > 0) ? (0.35f * d_fo4)
+                            : std::max(0.87f * d_fo4, 0.01f * abs_tns);
+        if (dw >= wns_thresh && dc >= 0.087f * d_fo4 && dt >= -tns_dip_lim) {
+            return true;
+        }
+        if (delta_buf > 0) {
+            return false;
+        }
+        if (tree_depth >= 3u && delta_buf <= -2 && dw >= -0.5f * noise &&
+            dc >= 0.35f * d_fo4 && dt >= 0.35f * d_fo4) {
+            return true;
+        }
+        const float sig_tns = std::max(6.1f * d_fo4, 0.004f * abs_tns);
+        return dw >= -0.5f * noise && dc >= 0.17f * d_fo4 && dt >= sig_tns;
+    };
 
     const RepeaterLibrary rlib = buildRepeaterLibrary(*analysis, sta);
     if (rlib.bufs.empty() && rlib.invs.empty()) {
@@ -3513,22 +3613,25 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             continue;
         }
         ++res.trees_extracted;
-        // True WNS-band + Monster-First ranking: critical trees within
-        // WNS + 80ps come strictly first, and high-delay / high-fanout
-        // depth>=3 trees (e.g. mul_b_38, Booth_4/2, raddr1/2, rs1/2) lead
-        // without looser-slack high-delay trees starving #1 WNS paths!
+        // True WNS-band + high-depth ranking: critical trees within
+        // max(2.3 * d_fo4, 0.15 * |WNS|) of WNS come first, with high-depth /
+        // high-fanout trees prioritized without starving #1 WNS paths.
+        const float seed_wns_band = scale.slackBand(1.40f, 0.15f, init_wns);
         const bool in_wns_band =
             (init_wns < 0.0f) &&
-            (extracted->worst_leaf_slack <= init_wns + 80e-12f);
-        const float wns_band_bonus = in_wns_band ? 2.0f : 0.0f;
+            (extracted->worst_leaf_slack <= init_wns + seed_wns_band);
+        const float wns_band_bonus =
+            in_wns_band
+                ? std::max(scale.clk_period, 35.0f * d_fo4)
+                : 0.0f;
         const float monster_bonus =
             (extracted->max_depth >= 3u && extracted->leaves.size() >= 32u)
-                ? 120e-12f
+                ? (2.10f * d_fo4)
                 : (extracted->max_depth >= 3u
-                       ? 50e-12f
-                       : (extracted->max_depth >= 2u ? 20e-12f : 0.0f));
+                       ? (0.87f * d_fo4)
+                       : (extracted->max_depth >= 2u ? (0.35f * d_fo4) : 0.0f));
         const float capped_delay =
-            std::min(extracted->estimated_tree_delay, 400e-12f);
+            std::min(extracted->estimated_tree_delay, 7.0f * d_fo4);
         const float prio = extracted->worst_leaf_slack -
                            0.45f * capped_delay - monster_bonus - wns_band_bonus;
         seeds.push_back({extracted->root_net->getId(),
@@ -3642,48 +3745,49 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
         std::vector<CandidateTopology> portfolio;
         if (opts.enable_critical_branch_bypass && !opts.dissolve_only) {
             auto bp_cands = buildCriticalBranchBypass(
-                tree, rlib, sta, rep_fo_cap, wire_c_per_m, dbu_per_um, abacus);
+                tree, rlib, sta, rep_fo_cap, wire_c_per_m, scale, abacus);
             for (auto& bc : bp_cands) {
                 portfolio.push_back(std::move(bc));
             }
         }
         if (opts.enable_dissolve && allow_full_rebuild) {
             if (auto c = buildDissolveDirect(tree, rlib, root_fo_cap,
-                                             rep_fo_cap, wire_c_per_m,
-                                             dbu_per_um, abacus)) {
+                                             rep_fo_cap, wire_c_per_m, scale,
+                                             abacus)) {
                 portfolio.push_back(std::move(*c));
             }
         }
         if (opts.enable_inplace_polarity_swap) {
-            if (auto c = buildInPlacePolaritySwap(tree, rlib, sta, rep_fo_cap)) {
+            if (auto c = buildInPlacePolaritySwap(tree, rlib, sta, rep_fo_cap,
+                                                  scale)) {
                 portfolio.push_back(std::move(*c));
             }
         }
         if (opts.enable_parallel_single && tree.leaves.size() <= 64u) {
             if (auto c = buildParallelSingleStage(
-                    tree, rlib, root_fo_cap, rep_fo_cap, opts.crit_leaf_band,
-                    wire_c_per_m, dbu_per_um, abacus)) {
+                    tree, rlib, root_fo_cap, rep_fo_cap, eff_crit_leaf_band,
+                    wire_c_per_m, scale, abacus)) {
                 portfolio.push_back(std::move(*c));
             }
         }
         if (opts.enable_balanced_inv_tree && allow_full_rebuild) {
             if (auto c = buildBalancedTree(
                     tree, rlib, /*inv_trunk=*/true, root_fo_cap, rep_fo_cap,
-                    opts.crit_leaf_band, wire_c_per_m, dbu_per_um, abacus)) {
+                    eff_crit_leaf_band, wire_c_per_m, scale, abacus)) {
                 portfolio.push_back(std::move(*c));
             }
         }
         if (opts.enable_balanced_buf_tree && allow_full_rebuild) {
             if (auto c = buildBalancedTree(
                     tree, rlib, /*inv_trunk=*/false, root_fo_cap, rep_fo_cap,
-                    opts.crit_leaf_band, wire_c_per_m, dbu_per_um, abacus)) {
+                    eff_crit_leaf_band, wire_c_per_m, scale, abacus)) {
                 portfolio.push_back(std::move(*c));
             }
         }
         if (opts.enable_dual_polarity_vg) {
             if (auto c = buildDualPolarityVg(
                     tree, rlib, evaluator, root_fo_cap, rep_fo_cap,
-                    wire_r_per_m, wire_c_per_m, dbu_per_um,
+                    wire_r_per_m, wire_c_per_m, scale,
                     common->allow_sequential_resize)) {
                 portfolio.push_back(std::move(*c));
             }
@@ -3691,7 +3795,7 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
         if (opts.enable_hierarchical_super_sink_dp && allow_full_rebuild) {
             auto ss_cands = buildHierarchicalSuperSinkDp(
                 tree, rlib, evaluator, root_fo_cap, rep_fo_cap, wire_r_per_m,
-                wire_c_per_m, dbu_per_um, common->allow_sequential_resize);
+                wire_c_per_m, scale, common->allow_sequential_resize);
             for (auto& sc : ss_cands) {
                 portfolio.push_back(std::move(sc));
             }
@@ -3740,7 +3844,8 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
         const bool tree_in_wns_band =
             (steiner_baseline.global_wns < 0.0f) &&
             (tree.worst_leaf_slack <=
-             steiner_baseline.global_wns + 120.0e-12f);
+             steiner_baseline.global_wns +
+                 scale.slackBand(3.4f, 0.15f, steiner_baseline.global_wns));
 
         for (const auto& cand : portfolio) {
             const bool is_inplace =
@@ -3817,7 +3922,7 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
                 trial.measure(watched_iterms, watched_bterms);
 
             const float hold_floor =
-                std::min(steiner_baseline.global_hold_wns, 0.0f) - 1.5e-12f;
+                std::min(steiner_baseline.global_hold_wns, 0.0f) - 1.5f * noise;
             const bool hold_ok =
                 !opts.check_hold || (m.global_hold_wns >= hold_floor);
             const bool drv_ok =
@@ -3830,7 +3935,7 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
                  m.worst_fanout_ratio <=
                      std::max(steiner_baseline.worst_fanout_ratio, 1.0f));
             const bool global_safe =
-                m.global_wns >= steiner_baseline.global_wns - 2.0e-12f;
+                m.global_wns >= steiner_baseline.global_wns - 2.0f * noise;
 
             const float d_cone_wns =
                 m.cone_worst_slack - steiner_baseline.cone_worst_slack;
@@ -3841,63 +3946,15 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             const bool use_gr_strict = evaluator.hasGrRoutes();
             const float eff_local_gain =
                 use_gr_strict
-                    ? std::max(opts.min_local_gain, opts.min_local_gain_gr_mode)
-                    : opts.min_local_gain;
+                    ? std::max(eff_min_local_gain, eff_min_local_gain_gr)
+                    : eff_min_local_gain;
 
-            auto passesGlobalGainGate = [&](bool inplace, int delta_buf,
-                                            bool strict_gr, float base_tns,
-                                            float dw, float dt, float dc,
-                                            float dct, float min_loc) -> bool {
-                if (inplace) {
-                    const float abs_tns = std::abs(base_tns);
-                    const float sig_ip_tns =
-                        (!strict_gr && abs_tns < 5.0e-9f)
-                            ? 10.0e-12f
-                            : std::max(500.0e-12f, 0.01f * abs_tns);
-                    return dw >= -0.5e-12f &&
-                           ((dw >= 3.0e-12f && dt >= -10.0e-12f) ||
-                            (dc >= 15.0e-12f && dt >= sig_ip_tns));
-                }
-                const float abs_tns = std::abs(base_tns);
-                if (!strict_gr && abs_tns < 5.0e-9f) {
-                    if (delta_buf > 0 &&
-                        !(dc >= 2.0e-12f &&
-                          (dw >= 2.0e-12f ||
-                           dt >= 15.0e-12f * float(delta_buf)))) {
-                        return false;
-                    }
-                    return (dw >= 2.0e-12f && dc >= 2.0e-12f) ||
-                           (dw >= -1.0e-12f && dc >= min_loc &&
-                            dt >= -5.0e-12f) ||
-                           (dw >= -1.0e-12f && dc >= -1.0e-12f &&
-                            dct >= 2.0f * min_loc);
-                }
-                const float wns_thresh = strict_gr ? 5.0e-12f : 3.0e-12f;
-                const float tns_dip_lim =
-                    (delta_buf > 0) ? 20.0e-12f
-                                    : std::max(50.0e-12f, 0.01f * abs_tns);
-                if (dw >= wns_thresh && dc >= 5.0e-12f && dt >= -tns_dip_lim) {
-                    return true;
-                }
-                // Buffer-growing rebuilds must earn genuine global WNS gain.
-                if (delta_buf > 0) {
-                    return false;
-                }
-                // Deep congestion-reducing collapse (removing >= 2 repeaters
-                // from a depth>=3 serial chain with >= 20ps cone gain and
-                // non-negative global WNS/TNS) frees area & routing demand.
-                if (tree.max_depth >= 3u && delta_buf <= -2 &&
-                    dw >= -0.5e-12f && dc >= 20.0e-12f && dt >= 20.0e-12f) {
-                    return true;
-                }
-                const float sig_tns = std::max(350.0e-12f, 0.004f * abs_tns);
-                return dw >= -0.5e-12f && dc >= 10.0e-12f && dt >= sig_tns;
-            };
             (void)tree_in_wns_band;
-            const bool local_improved = passesGlobalGainGate(
-                is_inplace, net_buf_delta, use_gr_strict,
-                steiner_baseline.global_tns, d_glob_wns, d_glob_tns, d_cone_wns,
-                d_cone_tns, eff_local_gain);
+            const bool local_improved = passesRepeaterGainGate(
+                is_inplace, tree.max_depth, net_buf_delta, use_gr_strict,
+                /*enforce_growth_cap=*/true, steiner_baseline.global_tns,
+                d_glob_wns, d_glob_tns, d_cone_wns, d_cone_tns, eff_local_gain,
+                eff_min_gr_gain);
             const bool growth_roi_ok = local_improved || (net_buf_delta <= 0);
 
             if (d_cone_wns > diag_dcone) {
@@ -3921,11 +3978,12 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             }
 
             if (hold_ok && drv_ok && global_safe && local_improved) {
+                const double inv_fo4 = 1.0 / double(d_fo4);
                 const double score =
-                    double(d_glob_wns) * 1e12 * 14.0 +
-                    double(d_cone_wns) * 1e12 * 8.0 +
-                    double(d_glob_tns) * 1e12 * 2.0 +
-                    double(d_cone_tns) * 1e12 * 0.5 -
+                    double(d_glob_wns) * inv_fo4 * 490.0 +
+                    double(d_cone_wns) * inv_fo4 * 280.0 +
+                    double(d_glob_tns) * inv_fo4 * 70.0 +
+                    double(d_cone_tns) * inv_fo4 * 17.5 -
                     0.50 * double(std::max(0, net_buf_delta));
                 if (!best_win || score > best_win->score) {
                     WinningSnapshot snap;
@@ -4101,7 +4159,7 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             const LocalConeMetrics post_m =
                 commit_trial.measure(watched_iterms, watched_bterms);
             const float hold_floor =
-                std::min(steiner_baseline.global_hold_wns, 0.0f) - 1.5e-12f;
+                std::min(steiner_baseline.global_hold_wns, 0.0f) - 1.5f * noise;
             const bool post_hold_ok =
                 !opts.check_hold || (post_m.global_hold_wns >= hold_floor);
             const bool post_drv_ok =
@@ -4123,45 +4181,11 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
                 post_m.cone_worst_slack - steiner_baseline.cone_worst_slack;
             const float d_ctns =
                 post_m.cone_tns - steiner_baseline.cone_tns;
-            const bool post_strict = evaluator.hasGrRoutes();
-            const float post_abs_tns = std::abs(steiner_baseline.global_tns);
-            bool post_gain_ok = false;
-            if (was_inplace) {
-                const float sig_ip_tns =
-                    (!post_strict && post_abs_tns < 5.0e-9f)
-                        ? 10.0e-12f
-                        : std::max(500.0e-12f, 0.01f * post_abs_tns);
-                post_gain_ok =
-                    (d_wns >= -0.5e-12f) &&
-                    ((d_wns >= 3.0e-12f && d_tns >= -10.0e-12f) ||
-                     (d_cone >= 15.0e-12f && d_tns >= sig_ip_tns));
-            } else if (!post_strict && post_abs_tns < 5.0e-9f) {
-                post_gain_ok =
-                    (d_wns >= 2.0e-12f && d_cone >= 2.0e-12f) ||
-                    (d_wns >= -1.0e-12f && d_cone >= opts.min_gr_gain &&
-                     d_tns >= -5.0e-12f) ||
-                    (d_wns >= -1.0e-12f && d_cone >= -1.0e-12f &&
-                     d_ctns >= 2.0f * opts.min_local_gain);
-            } else {
-                const float wns_thresh = post_strict ? 5.0e-12f : 3.0e-12f;
-                const float tns_dip_lim =
-                    (win_net_buf_delta > 0)
-                        ? 20.0e-12f
-                        : std::max(50.0e-12f, 0.01f * post_abs_tns);
-                const float sig_tns =
-                    std::max(350.0e-12f, 0.004f * post_abs_tns);
-                const bool deep_shrink_ok =
-                    (tree.max_depth >= 3u && win_net_buf_delta <= -2 &&
-                     d_wns >= -0.5e-12f && d_cone >= 20.0e-12f &&
-                     d_tns >= 20.0e-12f);
-                post_gain_ok =
-                    (d_wns >= wns_thresh && d_cone >= 5.0e-12f &&
-                     d_tns >= -tns_dip_lim) ||
-                    (win_net_buf_delta <= 0 &&
-                     (deep_shrink_ok ||
-                      (d_wns >= -0.5e-12f && d_cone >= 10.0e-12f &&
-                       d_tns >= sig_tns)));
-            }
+            const bool post_gain_ok = passesRepeaterGainGate(
+                was_inplace, tree.max_depth, win_net_buf_delta,
+                evaluator.hasGrRoutes(), /*enforce_growth_cap=*/false,
+                steiner_baseline.global_tns, d_wns, d_tns, d_cone, d_ctns,
+                eff_min_local_gain, eff_min_gr_gain);
             if (post_hold_ok && post_drv_ok && post_gain_ok) {
                 // Only destroy removed dbInst/dbNet objects AFTER acceptance
                 // inside a child EcoTransaction merged into commit_trial so a
@@ -4269,7 +4293,7 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             sta->fanoutViolationCount(sta::MinMax::max(), sta->modes());
 
         const float gr_hold_floor =
-            std::min(gr_baseline.global_hold_wns, 0.0f) - 1.5e-12f;
+            std::min(gr_baseline.global_hold_wns, 0.0f) - 1.5f * noise;
         const bool gr_hold_ok =
             !opts.check_hold || (post_gr.global_hold_wns >= gr_hold_floor);
         const bool gr_drv_ok =
@@ -4281,40 +4305,11 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
         const float d_gr_cone_wns =
             post_gr.cone_worst_slack - gr_baseline.cone_worst_slack;
 
-        bool gr_gain_ok = false;
-        const float gr_abs_tns = std::abs(gr_baseline.global_tns);
-        if (was_inplace) {
-            const float sig_ip_tns =
-                (!evaluator.hasGrRoutes() && gr_abs_tns < 5.0e-9f)
-                    ? 10.0e-12f
-                    : std::max(500.0e-12f, 0.01f * gr_abs_tns);
-            gr_gain_ok =
-                (d_gr_wns >= -0.5e-12f) &&
-                ((d_gr_wns >= 3.0e-12f && d_gr_tns >= -10.0e-12f) ||
-                 (d_gr_cone_wns >= 15.0e-12f && d_gr_tns >= sig_ip_tns));
-        } else if (!evaluator.hasGrRoutes() && gr_abs_tns < 5.0e-9f) {
-            gr_gain_ok =
-                (d_gr_wns >= 2.0e-12f && d_gr_cone_wns >= 2.0e-12f) ||
-                (d_gr_wns >= -1.0e-12f && d_gr_cone_wns >= opts.min_gr_gain &&
-                 d_gr_tns >= -5.0e-12f);
-        } else {
-            const float tns_dip_lim =
-                (win_net_buf_delta > 0)
-                    ? 20.0e-12f
-                    : std::max(50.0e-12f, 0.01f * gr_abs_tns);
-            const float sig_tns = std::max(350.0e-12f, 0.004f * gr_abs_tns);
-            const bool deep_shrink_ok =
-                (tree.max_depth >= 3u && win_net_buf_delta <= -2 &&
-                 d_gr_wns >= -0.5e-12f && d_gr_cone_wns >= 20.0e-12f &&
-                 d_gr_tns >= 20.0e-12f);
-            gr_gain_ok =
-                (d_gr_wns >= std::max(opts.min_gr_gain, 5.0e-12f) &&
-                 d_gr_cone_wns >= 5.0e-12f && d_gr_tns >= -tns_dip_lim) ||
-                (win_net_buf_delta <= 0 &&
-                 (deep_shrink_ok ||
-                  (d_gr_wns >= -0.5e-12f && d_gr_cone_wns >= 10.0e-12f &&
-                   d_gr_tns >= sig_tns)));
-        }
+        const bool gr_gain_ok = passesRepeaterGainGate(
+            was_inplace, tree.max_depth, win_net_buf_delta,
+            /*strict_gr=*/evaluator.hasGrRoutes(), /*enforce_growth_cap=*/false,
+            gr_baseline.global_tns, d_gr_wns, d_gr_tns, d_gr_cone_wns,
+            /*dct=*/-kInf, eff_min_local_gain, eff_min_gr_gain);
 
         if (gr_hold_ok && gr_drv_ok && gr_gain_ok) {
             if (!was_bypass) {

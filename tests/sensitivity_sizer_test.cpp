@@ -11,6 +11,7 @@
 #include "actions/incremental_abacus.h"
 #include "actions/netlist.h"
 #include "actions/placement.h"
+#include "algorithms/van_ginneken.h"
 #include "design_analysis.h"
 
 #include "db_sta/dbNetwork.hh"
@@ -2541,6 +2542,182 @@ endmodule
     EXPECT_EQ(block_->findNet("tmp_rollback_net"), nullptr);
     EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
     db_network_->checkAxioms();
+}
+
+// Verify DesignAnalysis::techScale() calibrates all process/design physical
+// anchors directly from Liberty, LEF/row geometry, and SDC clocks without
+// process-specific clamps or hardcoded ps/fF/Ohm constants.
+TEST_F(SensitivitySizerTest, TechDesignScaleCalibratesFromLibertyAndSdc) {
+    const std::string verilog = R"(
+module top(input clk, input d_in, output y0, output y1);
+  wire n0, n1;
+  DFF_X2 u_ff (.D(d_in), .CK(clk), .Q(n0));
+  BUF_X4 u_b0 (.A(n0), .Z(n1));
+  BUF_X2 u_s0 (.A(n1), .Z(y0));
+  INV_X2 u_s1 (.A(n1), .ZN(y1));
+endmodule
+)";
+    readInlineVerilog("tech_scale_calibration", verilog);
+    refreshTiming();
+
+    ecc::RepairCommonOptions common;
+    ecc::detail::DesignAnalysis analysis(block_, sta_.get(), common,
+                                         runtime_.constraints);
+    const ecc::TechDesignScale& sc = analysis.techScale();
+
+    EXPECT_GT(sc.d_fo4, 0.0f);
+    EXPECT_TRUE(std::isfinite(sc.d_fo4));
+    EXPECT_GT(sc.slew_typ, 0.0f);
+    EXPECT_TRUE(std::isfinite(sc.slew_typ));
+    EXPECT_GT(sc.c_typ, 0.0f);
+    EXPECT_GT(sc.c_buf_typ, 0.0f);
+    EXPECT_GT(sc.r_typ, 0.0f);
+    EXPECT_GT(sc.max_cap_typ, sc.c_typ);
+    EXPECT_GT(sc.dbu_per_micron, 0);
+    EXPECT_GT(sc.row_h_dbu, 0);
+    EXPECT_GT(sc.a_typ_dbu2, 0.0);
+    EXPECT_GT(sc.l_typ_w, 0.0);
+    EXPECT_GT(sc.clk_period, 0.0f);
+    EXPECT_GT(sc.noiseFloor(), 0.0f);
+    EXPECT_LT(sc.noiseFloor(), sc.d_fo4);
+
+    const double wr = ep_.wireSignalResistance(sta_->cmdScene());
+    const double wc = ep_.wireSignalCapacitance(sta_->cmdScene());
+    if (wr > 0.0 && wc > 0.0) {
+        EXPECT_GT(sc.bakogluOptSpacingDbu(wr, wc), 0.0);
+        const int step = sc.wireStepDbu(wr, wc, 0.45);
+        EXPECT_GE(step, 8 * sc.row_h_dbu);
+        EXPECT_LE(step, 120 * sc.row_h_dbu);
+    }
+    const unsigned fo_cap = sc.repeaterFanoutCap(20u);
+    EXPECT_GE(fo_cap, 4u);
+    EXPECT_LE(fo_cap, 18u);
+}
+
+// Verify TechDesignScale helper formulas scale strictly across 7nm-like vs
+// 180nm-like process anchors, and verify VanGinneken::solveDualPolarity is
+// scale-invariant under uniform 0.25x and 4.0x time-axis scaling when using
+// auto-derived thresholds (proving zero hidden ps hardcodes remain).
+TEST_F(SensitivitySizerTest, TechDesignScaleAndDualPolarityVgScaleAcrossNodes) {
+    // 1. TechDesignScale cross-node proportionality (7nm-like vs 180nm-like).
+    ecc::TechDesignScale n7;
+    n7.d_fo4 = 8.0e-12f;
+    n7.slew_typ = 10.0e-12f;
+    n7.c_typ = 0.8e-15f;
+    n7.c_buf_typ = 1.2e-15f;
+    n7.r_typ = 120.0f;
+    n7.max_cap_typ = 40.0e-15f;
+    n7.dbu_per_micron = 1000;
+    n7.row_h_dbu = 240;
+    n7.clk_period = 0.5e-9f;
+
+    ecc::TechDesignScale n180;
+    n180.d_fo4 = 180.0e-12f;
+    n180.slew_typ = 220.0e-12f;
+    n180.c_typ = 12.0e-15f;
+    n180.c_buf_typ = 18.0e-15f;
+    n180.r_typ = 480.0f;
+    n180.max_cap_typ = 600.0e-15f;
+    n180.dbu_per_micron = 1000;
+    n180.row_h_dbu = 5000;
+    n180.clk_period = 10.0e-9f;
+
+    EXPECT_NEAR(n7.noiseFloor(), 0.144e-12f, 1e-15f);
+    EXPECT_NEAR(n180.noiseFloor(), 3.24e-12f, 1e-14f);
+    EXPECT_LT(n7.noiseFloor() * 15.0f, n180.noiseFloor());
+    EXPECT_LT(n7.bakogluOptSpacingDbu(2.0e7, 2.0e-10) * 20.0,
+              n180.bakogluOptSpacingDbu(3.0e5, 2.0e-10));
+    EXPECT_LT(n7.wireStepDbu(2.0e7, 2.0e-10, 0.18) * 10,
+              n180.wireStepDbu(3.0e5, 2.0e-10, 0.18));
+    EXPECT_EQ(n7.snapRadiusDbu(8.0), 8 * 240);
+    EXPECT_EQ(n180.snapRadiusDbu(8.0), 8 * 5000);
+    n7.max_cap_typ = 60.0e-15f;
+    EXPECT_EQ(n7.repeaterFanoutCap(24u), 9u); // floor(0.12 * 60 / 0.8) = 9
+    ecc::TechDesignScale tight_cap = n7;
+    tight_cap.max_cap_typ = 32.0e-15f;
+    EXPECT_EQ(tight_cap.repeaterFanoutCap(24u), 4u); // floor(0.12 * 32 / 0.8) = 4
+
+    // 2. VanGinneken::solveDualPolarity exact scale invariance under alpha-scaled
+    //    time/resistance axis (alpha = 0.25 -> 7nm-like, 1.0 -> 45nm, 4.0 -> 180nm).
+    auto runScaledVg = [&](double alpha) {
+        ecc::DualPolarityVgInput in;
+        in.root_net = reinterpret_cast<odb::dbNet*>(uintptr_t(0x1));
+        in.root_x = 0;
+        in.root_y = 0;
+        in.driver_res = float(280.0 * alpha);
+        in.driver_intrinsic = float(25.0e-12 * alpha);
+        in.driver_max_cap = 250.0e-15f;
+        in.wire_res_per_meter = 2.0e6 * alpha;
+        in.wire_cap_per_meter = 2.0e-10;
+        in.dbu_per_micron = 1000;
+        in.ref_row_height_dbu = 1400;
+        in.max_buffers = 8u;
+        in.max_depth = 3u;
+        in.max_fanout = 16u;
+        in.max_frontier = 40u;
+        // Leave stage_cost_sec, max_wire_step_dbu, min_exposed_cap_margin,
+        // ref_fo4_delay, and ref_input_cap at auto-derived sentinels!
+        in.try_timing_driven_topologies = true;
+
+        ecc::DualPolarityRepeater inv_m;
+        inv_m.master = reinterpret_cast<odb::dbMaster*>(0x101);
+        inv_m.is_inverter = true;
+        inv_m.input_cap = 6.0e-15f;
+        inv_m.drive_res = float(140.0 * alpha);
+        inv_m.intrinsic_delay = float(14.0e-12 * alpha);
+        inv_m.max_cap = 200.0e-15f;
+        inv_m.area = 2.0;
+
+        ecc::DualPolarityRepeater buf_m;
+        buf_m.master = reinterpret_cast<odb::dbMaster*>(0x102);
+        buf_m.is_inverter = false;
+        buf_m.input_cap = 8.0e-15f;
+        buf_m.drive_res = float(120.0 * alpha);
+        buf_m.intrinsic_delay = float(26.0e-12 * alpha);
+        buf_m.max_cap = 260.0e-15f;
+        buf_m.area = 3.0;
+        in.repeaters = {inv_m, buf_m};
+
+        // 2 far critical sinks + 4 nearby high-capacitance slack-rich sinks.
+        for (int i = 0; i < 2; ++i) {
+            ecc::DualPolarityLoad s;
+            s.term = reinterpret_cast<odb::dbObject*>(uintptr_t(0x200 + i));
+            s.x = 180000 + i * 10000;
+            s.y = i * 4000;
+            s.capacitance = 5.0e-15f;
+            s.required_slack = float(0.0 * alpha);
+            s.inverted = false;
+            in.loads.push_back(s);
+        }
+        for (int i = 0; i < 4; ++i) {
+            ecc::DualPolarityLoad s;
+            s.term = reinterpret_cast<odb::dbObject*>(uintptr_t(0x300 + i));
+            s.x = 12000 + i * 3000;
+            s.y = 20000 + i * 5000;
+            s.capacitance = 25.0e-15f;
+            s.required_slack = float(160.0e-12 * alpha);
+            s.inverted = false;
+            in.loads.push_back(s);
+        }
+        return ecc::VanGinneken::solveDualPolarity(in);
+    };
+
+    const auto r_base = runScaledVg(1.0);
+    const auto r_fast = runScaledVg(0.25);
+    const auto r_slow = runScaledVg(4.0);
+
+    ASSERT_TRUE(r_base.valid);
+    ASSERT_TRUE(r_fast.valid);
+    ASSERT_TRUE(r_slow.valid);
+    EXPECT_GT(r_base.repeater_count, 0u);
+    EXPECT_EQ(r_fast.repeater_count, r_base.repeater_count);
+    EXPECT_EQ(r_slow.repeater_count, r_base.repeater_count);
+    EXPECT_EQ(r_fast.plan.nodes.size(), r_base.plan.nodes.size());
+    EXPECT_EQ(r_slow.plan.nodes.size(), r_base.plan.nodes.size());
+    EXPECT_NEAR(r_fast.root_slack / 0.25, r_base.root_slack,
+                std::abs(r_base.root_slack) * 1e-4 + 1e-15);
+    EXPECT_NEAR(r_slow.root_slack / 4.0, r_base.root_slack,
+                std::abs(r_base.root_slack) * 1e-4 + 1e-15);
 }
 
 } // namespace

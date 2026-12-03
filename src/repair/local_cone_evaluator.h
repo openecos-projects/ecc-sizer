@@ -57,8 +57,9 @@ struct LocalTuneOptions {
     unsigned max_candidates_per_inst = 3;
     float slew_repair_ratio = 0.74f;
     float cap_repair_ratio = 0.86f;
-    float sibling_downsize_margin = 100e-12f;
-    float min_slack_gain = 0.5e-12f;
+    // < 0 => auto-derived from DesignAnalysis::techScale() (2.85 * d_fo4 / 0.015 * d_fo4).
+    float sibling_downsize_margin = -1.0f;
+    float min_slack_gain = -1.0f;
     bool allow_downsize = true;
     bool allow_sequential = true;
     bool check_hold = true;

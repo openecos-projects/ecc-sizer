@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 ICT, CAS
 // SPDX-License-Identifier: Apache-2.0
 #include "design_analysis.h"
+#include "algorithms/delay_penalty.h"
 #include "spdlog/spdlog.h"
+#include "sta/Clock.hh"
 #include "sta/EquivCells.hh"
 #include "sta/Fuzzy.hh"
 #include "db_sta/dbNetwork.hh"
@@ -12,6 +14,7 @@
 #include "sta/TimingRole.hh"
 #include "sta/Liberty.hh"
 #include "sta/Mode.hh"
+#include "sta/PortDirection.hh"
 #include "sta/Sdc.hh"
 #include "sta/Scene.hh"
 #include "sta/TableModel.hh"
@@ -221,6 +224,251 @@ DesignAnalysis::DesignAnalysis(odb::dbBlock* block, sta::dbSta* sta,
                 }
             }
         }
+    }
+
+    // Calibrate process- and design-derived physical anchors (TechDesignScale)
+    // once from Liberty timing/electrical tables, LEF/row geometry, and SDC.
+    {
+        auto medianOf = [](std::vector<double>& vals) -> double {
+            if (vals.empty()) {
+                return 0.0;
+            }
+            const size_t mid = vals.size() / 2;
+            std::nth_element(vals.begin(), vals.begin() + mid, vals.end());
+            return vals[mid];
+        };
+
+        tech_scale_.dbu_per_micron =
+            block_ ? std::max(1, block_->getDbUnitsPerMicron()) : 1000;
+
+        // 1. Standard-cell row height in DBU from placement rows or core masters.
+        std::vector<double> row_heights;
+        if (block_) {
+            for (auto* row : block_->getRows()) {
+                if (row && row->getSite() && row->getSite()->getHeight() > 0) {
+                    row_heights.push_back(double(row->getSite()->getHeight()));
+                }
+            }
+        }
+        if (row_heights.empty()) {
+            for (const auto& cm : cells_) {
+                if (cm.master && cm.master->getHeight() > 0) {
+                    row_heights.push_back(double(cm.master->getHeight()));
+                }
+            }
+        }
+        tech_scale_.row_h_dbu =
+            !row_heights.empty()
+                ? std::max(1, static_cast<int>(std::lround(medianOf(row_heights))))
+                : tech_scale_.dbu_per_micron;
+
+        // 2. Minimum positive SDC clock period (seconds).
+        float min_period = kInf;
+        if (sta_ && sta_->cmdMode() && sta_->cmdMode()->sdc()) {
+            for (const auto* clk : sta_->cmdMode()->sdc()->clocks()) {
+                if (clk) {
+                    const float p = clk->period();
+                    if (std::isfinite(p) && p > 0.0f) {
+                        min_period = std::min(min_period, p);
+                    }
+                }
+            }
+        }
+        tech_scale_.clk_period = std::isfinite(min_period) ? min_period : 0.0f;
+
+        // 3. Electrical anchors (c_typ, c_buf_typ, r_typ, max_cap_typ) from Liberty.
+        std::vector<double> cell_caps;
+        std::vector<double> cell_res;
+        std::vector<double> cell_mcaps;
+        for (const auto& cm : cells_) {
+            if (!cm.cell || !cm.master ||
+                isDelayCellName(cm.master->getName())) {
+                continue;
+            }
+            if (cm.output) {
+                const float r = cm.output->driveResistance();
+                if (std::isfinite(r) && r > 0.0f) {
+                    cell_res.push_back(double(r));
+                }
+            }
+            if (std::isfinite(cm.max_cap) && cm.max_cap > 0.0f) {
+                cell_mcaps.push_back(double(cm.max_cap));
+            }
+            sta::LibertyCellPortIterator pit(cm.cell);
+            while (pit.hasNext()) {
+                const auto* port = pit.next();
+                if (port && port->direction()->isInput() && !port->isClock() &&
+                    !port->isPwrGnd()) {
+                    const float c = port->capacitance();
+                    if (std::isfinite(c) && c > 0.0f) {
+                        cell_caps.push_back(double(c));
+                    }
+                }
+            }
+        }
+
+        std::vector<double> buf_caps;
+        std::vector<double> buf_res;
+        std::vector<double> buf_mcaps;
+        std::vector<double> fo4_delays;
+        std::vector<double> fo4_slews;
+
+        // Self-consistent 3-step FO4+wire fixed-point iteration per non-delay
+        // repeater (4.5 * C_in = FO4 + 0.5x local interconnect cap):
+        // s_{k+1} = slew(buf, 4.5 * C_in, s_k), starting from 0 (no hardcoded
+        // ps seed and no process-specific clamp).
+        auto measureFo4 = [&](const CellModel& rep) {
+            if (!rep.master || !rep.cell || !rep.input || !rep.output ||
+                isDelayCellName(rep.master->getName())) {
+                return;
+            }
+            const float cin = rep.input->capacitance();
+            if (!std::isfinite(cin) || cin <= 0.0f) {
+                return;
+            }
+            buf_caps.push_back(double(cin));
+            const float r = rep.output->driveResistance();
+            if (std::isfinite(r) && r > 0.0f) {
+                buf_res.push_back(double(r));
+            }
+            if (std::isfinite(rep.max_cap) && rep.max_cap > 0.0f) {
+                buf_mcaps.push_back(double(rep.max_cap));
+            }
+            float in_slew = 0.0f;
+            for (int iter = 0; iter < 3; ++iter) {
+                const auto [d, ns] = predictedTiming(rep, 4.5f * cin, in_slew);
+                if (!std::isfinite(ns) || ns <= 0.0f) {
+                    if (iter == 0 && tech_scale_.clk_period > 0.0f) {
+                        in_slew = 0.05f * tech_scale_.clk_period;
+                        continue;
+                    }
+                    break;
+                }
+                in_slew = ns;
+            }
+            const auto [d_conv, s_conv] =
+                predictedTiming(rep, 4.5f * cin, in_slew);
+            if (std::isfinite(d_conv) && d_conv > 0.0f) {
+                fo4_delays.push_back(double(d_conv));
+            }
+            if (std::isfinite(s_conv) && s_conv > 0.0f) {
+                fo4_slews.push_back(double(s_conv));
+            }
+        };
+
+        for (const auto& buf : buffers_) {
+            measureFo4(buf);
+        }
+        // Fallback when a library exposes only inverters and no buffers.
+        if (fo4_delays.empty()) {
+            for (const auto& cm : cells_) {
+                if (!cm.cell || !cm.cell->isInverter() || !cm.output) {
+                    continue;
+                }
+                sta::LibertyPort* in_p = nullptr;
+                sta::LibertyCellPortIterator pit(cm.cell);
+                while (pit.hasNext()) {
+                    auto* p = pit.next();
+                    if (p && p->direction()->isInput() && !p->isPwrGnd()) {
+                        in_p = p;
+                        break;
+                    }
+                }
+                if (in_p) {
+                    CellModel inv_m = cm;
+                    inv_m.input = in_p;
+                    measureFo4(inv_m);
+                }
+            }
+        }
+
+        tech_scale_.c_typ =
+            static_cast<float>(!cell_caps.empty() ? medianOf(cell_caps)
+                                                  : medianOf(buf_caps));
+        tech_scale_.c_buf_typ =
+            static_cast<float>(!buf_caps.empty() ? medianOf(buf_caps)
+                                                 : double(tech_scale_.c_typ));
+        tech_scale_.r_typ =
+            static_cast<float>(!buf_res.empty() ? medianOf(buf_res)
+                                                : medianOf(cell_res));
+        tech_scale_.max_cap_typ =
+            static_cast<float>(!buf_mcaps.empty() ? medianOf(buf_mcaps)
+                                                  : medianOf(cell_mcaps));
+
+        if (!fo4_delays.empty()) {
+            tech_scale_.d_fo4 = static_cast<float>(medianOf(fo4_delays));
+        } else if (tech_scale_.r_typ > 0.0f && tech_scale_.c_buf_typ > 0.0f) {
+            tech_scale_.d_fo4 = 4.0f * tech_scale_.r_typ * tech_scale_.c_buf_typ;
+        } else if (tech_scale_.clk_period > 0.0f) {
+            tech_scale_.d_fo4 = 0.02f * tech_scale_.clk_period;
+        } else {
+            tech_scale_.d_fo4 = 1.0e-11f;
+        }
+        tech_scale_.slew_typ =
+            !fo4_slews.empty() ? static_cast<float>(medianOf(fo4_slews))
+                               : tech_scale_.d_fo4;
+
+        // 4. Typical movable core cell area (DBU^2) and leakage (W).
+        std::vector<double> inst_areas;
+        std::vector<double> inst_leaks;
+        if (block_) {
+            const size_t total_insts = block_->getInsts().size();
+            const size_t stride =
+                (total_insts > 4096) ? (total_insts / 2048) : 1;
+            inst_areas.reserve(2048);
+            inst_leaks.reserve(2048);
+            size_t idx = 0;
+            for (auto* inst : block_->getInsts()) {
+                if ((idx++ % stride) != 0) {
+                    continue;
+                }
+                if (inst->isFixed() || !inst->getMaster() ||
+                    !inst->getMaster()->isCore()) {
+                    continue;
+                }
+                const double a = area(inst->getMaster());
+                if (a > 0.0) {
+                    inst_areas.push_back(a);
+                }
+                if (const auto* cell = network_->libertyCell(inst)) {
+                    const double lk = cellLeakage(cell);
+                    if (std::isfinite(lk) && lk > 0.0) {
+                        inst_leaks.push_back(lk);
+                    }
+                }
+            }
+        }
+        if (inst_areas.empty() || inst_leaks.empty()) {
+            const bool need_areas = inst_areas.empty();
+            const bool need_leaks = inst_leaks.empty();
+            for (const auto& cm : cells_) {
+                if (need_areas && cm.area > 0.0) {
+                    inst_areas.push_back(cm.area);
+                }
+                if (need_leaks && cm.cell) {
+                    const double lk = cellLeakage(cm.cell);
+                    if (std::isfinite(lk) && lk > 0.0) {
+                        inst_leaks.push_back(lk);
+                    }
+                }
+            }
+        }
+        if (!inst_areas.empty()) {
+            tech_scale_.a_typ_dbu2 = std::max(1.0, medianOf(inst_areas));
+        }
+        if (!inst_leaks.empty()) {
+            tech_scale_.l_typ_w = std::max(1e-18, medianOf(inst_leaks));
+        }
+
+        spdlog::debug(
+            "tech-scale: d_fo4={:.2f}ps slew_typ={:.2f}ps c_typ={:.2f}fF "
+            "c_buf={:.2f}fF r_typ={:.1f}Ohm max_cap={:.1f}fF row_h={}dbu "
+            "clk_T={:.3f}ns noise={:.2f}ps",
+            tech_scale_.d_fo4 * 1e12f, tech_scale_.slew_typ * 1e12f,
+            tech_scale_.c_typ * 1e15f, tech_scale_.c_buf_typ * 1e15f,
+            tech_scale_.r_typ, tech_scale_.max_cap_typ * 1e15f,
+            tech_scale_.row_h_dbu, tech_scale_.clk_period * 1e9f,
+            tech_scale_.noiseFloor() * 1e12f);
     }
 }
 

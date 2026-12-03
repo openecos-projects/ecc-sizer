@@ -945,13 +945,14 @@ struct ChildFoldItem {
 };
 
 // Stratify multi-degree children into non-critical (min_req > global_min_req +
-// 40ps) and critical groups. Each group is folded as a polarity-grouped
+// 1.15 * d_fo4) and critical groups. Each group is folded as a polarity-grouped
 // balanced binary tree (preventing deep serial caterpillars), with the entire
 // non-critical subtree joined below the critical subtree and the single most
 // critical child merged last at the top so a single isolation repeater can
 // shield all non-critical loads from the critical path.
 ChildFoldItem foldChildrenBySlack(std::vector<ChildFoldItem>& children, int x,
                                   int y, double global_min_req,
+                                  double nc_slack_margin,
                                   std::vector<DpTreeNode>& nodes) {
     if (children.empty()) {
         return {};
@@ -984,7 +985,7 @@ ChildFoldItem foldChildrenBySlack(std::vector<ChildFoldItem>& children, int x,
     std::vector<ChildFoldItem> nc_items;
     std::vector<ChildFoldItem> crit_items;
     for (const auto& c : children) {
-        if (c.min_req > global_min_req + 40.0e-12) {
+        if (c.min_req > global_min_req + nc_slack_margin) {
             nc_items.push_back(c);
         } else {
             crit_items.push_back(c);
@@ -1034,7 +1035,7 @@ ChildFoldItem foldChildrenBySlack(std::vector<ChildFoldItem>& children, int x,
 
 int buildFluteBinaryTreeSubset(const DualPolarityVgInput& input,
                                const std::vector<int>& subset,
-                               double global_min_req,
+                               double global_min_req, double nc_slack_margin,
                                est::EstimateParasitics* estimator,
                                std::vector<DpTreeNode>& nodes) {
     if (subset.empty()) {
@@ -1169,7 +1170,7 @@ int buildFluteBinaryTreeSubset(const DualPolarityVgInput& input,
             }
         }
         return foldChildrenBySlack(children, pt_loc[u].x(), pt_loc[u].y(),
-                                   global_min_req, nodes);
+                                   global_min_req, nc_slack_margin, nodes);
     };
 
     int root_idx = dfs(dfs, root_sp).node_idx;
@@ -1193,6 +1194,7 @@ int buildFluteBinaryTreeSubset(const DualPolarityVgInput& input,
 // detours, while slack-rich loads use low alpha (~0.20) to minimize wirelength.
 int buildPrimDijkstraTree(const DualPolarityVgInput& input,
                           double global_min_req, double req_span,
+                          double ref_fo4_delay,
                           std::vector<DpTreeNode>& nodes) {
     const int n = static_cast<int>(input.loads.size());
     if (n <= 0) {
@@ -1204,7 +1206,9 @@ int buildPrimDijkstraTree(const DualPolarityVgInput& input,
     std::vector<double> req(total, global_min_req);
     px[0] = input.root_x;
     py[0] = input.root_y;
-    const double denom = std::max(req_span, 150.0e-12);
+    const double denom = std::max(req_span, 2.60 * ref_fo4_delay);
+    const double nc_mix_margin = 1.04 * ref_fo4_delay;
+    const double nc_fold_margin = 0.70 * ref_fo4_delay;
     for (int i = 0; i < n; ++i) {
         px[i + 1] = input.loads[i].x;
         py[i + 1] = input.loads[i].y;
@@ -1243,7 +1247,7 @@ int buildPrimDijkstraTree(const DualPolarityVgInput& input,
                 // Discourage attaching a critical sink downstream of a
                 // much less critical sink (prevents mixing heavy non-critical
                 // loads onto the critical trunk).
-                if (u != 0 && req[u] > req[v] + 60.0e-12) {
+                if (u != 0 && req[u] > req[v] + nc_mix_margin) {
                     cost += 0.45 * double(root_dist[u] + d_uv);
                 }
                 if (cost < best_cost) {
@@ -1291,7 +1295,7 @@ int buildPrimDijkstraTree(const DualPolarityVgInput& input,
             }
         }
         return foldChildrenBySlack(children, px[u], py[u], global_min_req,
-                                   nodes);
+                                   nc_fold_margin, nodes);
     };
 
     return dfs(dfs, 0).node_idx;
@@ -1303,13 +1307,15 @@ int buildPrimDijkstraTree(const DualPolarityVgInput& input,
 // single buffer while leaving the critical subtree minimal and unobstructed.
 int buildCritSplitRootTree(const DualPolarityVgInput& input,
                            double global_min_req, double req_span,
+                           double ref_fo4_delay,
                            est::EstimateParasitics* estimator,
                            std::vector<DpTreeNode>& nodes) {
-    if (req_span <= 40.0e-12 || input.loads.size() < 3) {
+    const double nc_fold_margin = 0.70 * ref_fo4_delay;
+    if (req_span <= nc_fold_margin || input.loads.size() < 3) {
         return -1;
     }
     const double crit_thresh =
-        global_min_req + std::min(75.0e-12, 0.45 * req_span);
+        global_min_req + std::min(1.30 * ref_fo4_delay, 0.45 * req_span);
     std::vector<int> crit_ids;
     std::vector<int> nc_ids;
     for (int i = 0; i < static_cast<int>(input.loads.size()); ++i) {
@@ -1323,9 +1329,9 @@ int buildCritSplitRootTree(const DualPolarityVgInput& input,
         return -1;
     }
     const int nc_root = buildFluteBinaryTreeSubset(
-        input, nc_ids, global_min_req, estimator, nodes);
+        input, nc_ids, global_min_req, nc_fold_margin, estimator, nodes);
     const int crit_root = buildFluteBinaryTreeSubset(
-        input, crit_ids, global_min_req, estimator, nodes);
+        input, crit_ids, global_min_req, nc_fold_margin, estimator, nodes);
     if (nc_root < 0 || crit_root < 0) {
         return -1;
     }
@@ -1339,7 +1345,7 @@ int buildCritSplitRootTree(const DualPolarityVgInput& input,
 // (including near-driver fractional taps 0.15, 0.35, 0.65 on root-adjacent
 // long edges).
 int subdivideWires(int idx, bool is_root_adjacent, int max_step_dbu,
-                   std::vector<DpTreeNode>& nodes) {
+                   int min_step_dbu, std::vector<DpTreeNode>& nodes) {
     if (idx < 0) {
         return -1;
     }
@@ -1348,17 +1354,17 @@ int subdivideWires(int idx, bool is_root_adjacent, int max_step_dbu,
         return idx;
     }
     if (kind == DpTreeNode::Kind::Junction) {
-        const int l =
-            subdivideWires(nodes[idx].left, is_root_adjacent, max_step_dbu, nodes);
+        const int l = subdivideWires(nodes[idx].left, is_root_adjacent,
+                                     max_step_dbu, min_step_dbu, nodes);
         const int r = subdivideWires(nodes[idx].right, is_root_adjacent,
-                                     max_step_dbu, nodes);
+                                     max_step_dbu, min_step_dbu, nodes);
         nodes[idx].left = l;
         nodes[idx].right = r;
         return idx;
     }
     // Wire node: first recurse into child.
     const int child_idx =
-        subdivideWires(nodes[idx].left, false, max_step_dbu, nodes);
+        subdivideWires(nodes[idx].left, false, max_step_dbu, min_step_dbu, nodes);
     nodes[idx].left = child_idx;
 
     const int ux = nodes[idx].x;
@@ -1366,7 +1372,7 @@ int subdivideWires(int idx, bool is_root_adjacent, int max_step_dbu,
     const int vx = nodes[child_idx].x;
     const int vy = nodes[child_idx].y;
     const int total_len = nodes[idx].wire_len_dbu;
-    const int eff_step = std::max(10000, max_step_dbu);
+    const int eff_step = std::max(std::max(1, min_step_dbu), max_step_dbu);
 
     std::vector<double> fracs; // strictly inside (0, 1), ordered child -> parent
     if (is_root_adjacent && total_len > eff_step / 2) {
@@ -1411,6 +1417,7 @@ void pruneDualPolarityFrontier(std::vector<int>& frontier,
                                const std::vector<DpState>& pool,
                                unsigned max_frontier,
                                double stage_cost_sec,
+                               double ref_fo4_delay,
                                double noncrit_req_ceil) {
     if (frontier.size() <= 1) {
         return;
@@ -1444,7 +1451,7 @@ void pruneDualPolarityFrontier(std::vector<int>& frontier,
     uint16_t best_loads = std::numeric_limits<uint16_t>::max();
     double best_stage_w = std::numeric_limits<double>::infinity();
     const double keep_stage_slack_band =
-        std::max(2.0e-12, 2.5 * std::max(0.0, stage_cost_sec));
+        std::max(0.06 * ref_fo4_delay, 2.5 * std::max(0.0, stage_cost_sec));
     for (int id : frontier) {
         const auto& s = pool[id];
         const double cr = cappedReq(s);
@@ -1539,7 +1546,101 @@ VanGinneken::solveDualPolarity(const DualPolarityVgInput& input,
         1.0 / (std::max(1, input.dbu_per_micron) * 1.0e6);
     const double r_per_m = std::max(0.0, input.wire_res_per_meter);
     const double c_per_m = std::max(0.0, input.wire_cap_per_meter);
-    const double stage_cost = std::max(0.0, double(input.stage_cost_sec));
+
+    // Derive process physical anchors (d_ref, c_ref, r_ref, row_h, wire_step)
+    // from caller-supplied TechDesignScale or directly from input repeaters &
+    // wire RC so standalone DP calls remain completely technology-independent.
+    auto medianVec = [](std::vector<double>& v) -> double {
+        if (v.empty()) {
+            return 0.0;
+        }
+        const size_t mid = v.size() / 2;
+        std::nth_element(v.begin(), v.begin() + mid, v.end());
+        return v[mid];
+    };
+    std::vector<double> rep_caps;
+    std::vector<double> rep_res;
+    std::vector<double> rep_fo4;
+    rep_caps.reserve(input.repeaters.size());
+    rep_res.reserve(input.repeaters.size());
+    rep_fo4.reserve(input.repeaters.size());
+    for (const auto& rep : input.repeaters) {
+        if (rep.input_cap > 0.0f && std::isfinite(rep.input_cap)) {
+            rep_caps.push_back(double(rep.input_cap));
+        }
+        const double r =
+            std::isfinite(rep.drive_res_rise) && std::isfinite(rep.drive_res_fall)
+                ? 0.5 * (double(rep.drive_res_rise) + double(rep.drive_res_fall))
+                : double(rep.drive_res);
+        const double intr =
+            std::isfinite(rep.intrinsic_rise) && std::isfinite(rep.intrinsic_fall)
+                ? 0.5 * (double(rep.intrinsic_rise) + double(rep.intrinsic_fall))
+                : double(rep.intrinsic_delay);
+        if (r > 0.0 && std::isfinite(r)) {
+            rep_res.push_back(r);
+        }
+        if (rep.input_cap > 0.0f && r > 0.0 && std::isfinite(intr)) {
+            const double d = intr + r * 4.0 * double(rep.input_cap);
+            if (d > 0.0 && std::isfinite(d)) {
+                rep_fo4.push_back(d);
+            }
+        }
+    }
+    double c_ref = (input.ref_input_cap > 0.0f && std::isfinite(input.ref_input_cap))
+                       ? double(input.ref_input_cap)
+                       : medianVec(rep_caps);
+    if (!(c_ref > 0.0)) {
+        std::vector<double> ld_caps;
+        ld_caps.reserve(input.loads.size());
+        for (const auto& ld : input.loads) {
+            if (ld.capacitance > 0.0f && std::isfinite(ld.capacitance)) {
+                ld_caps.push_back(double(ld.capacitance));
+            }
+        }
+        c_ref = medianVec(ld_caps);
+    }
+    double r_ref = medianVec(rep_res);
+    if (!(r_ref > 0.0) && input.driver_res > 0.0f && std::isfinite(input.driver_res)) {
+        r_ref = double(input.driver_res);
+    }
+    double d_ref = (input.ref_fo4_delay > 0.0f && std::isfinite(input.ref_fo4_delay))
+                       ? double(input.ref_fo4_delay)
+                       : medianVec(rep_fo4);
+    if (!(d_ref > 0.0)) {
+        const double drv_d = double(input.driver_intrinsic) +
+                             double(input.driver_res) * 4.0 * std::max(0.0, c_ref);
+        d_ref = (std::isfinite(drv_d) && drv_d > 0.0) ? drv_d : 1.0e-11;
+    }
+    const int row_h_dbu =
+        (input.ref_row_height_dbu > 0)
+            ? input.ref_row_height_dbu
+            : std::max(1, input.dbu_per_micron);
+    const int min_wire_step_dbu = std::max(1, 4 * row_h_dbu);
+    int eff_wire_step_dbu = input.max_wire_step_dbu;
+    if (eff_wire_step_dbu <= 0) {
+        if (r_per_m > 0.0 && c_per_m > 0.0 && r_ref > 0.0 && c_ref > 0.0) {
+            const double l_opt_dbu =
+                std::sqrt(2.0 * r_ref * c_ref / (r_per_m * c_per_m)) * 1.0e6 *
+                double(std::max(1, input.dbu_per_micron));
+            eff_wire_step_dbu = static_cast<int>(
+                std::clamp(0.18 * l_opt_dbu, double(8 * row_h_dbu),
+                           double(120 * row_h_dbu)));
+        } else {
+            eff_wire_step_dbu = 30 * row_h_dbu;
+        }
+    }
+    const double stage_cost =
+        (input.stage_cost_sec >= 0.0f && std::isfinite(input.stage_cost_sec))
+            ? double(input.stage_cost_sec)
+            : (0.043 * d_ref);
+    const double eff_min_exposed_cap =
+        (input.min_exposed_cap_margin >= 0.0f &&
+         std::isfinite(input.min_exposed_cap_margin))
+            ? double(input.min_exposed_cap_margin)
+            : (1.5 * c_ref);
+    const double stage2_cap_margin = 4.5 * c_ref;
+    const double single_load_large_cap = 9.0 * c_ref;
+    const double nc_fold_margin = 0.70 * d_ref;
 
     // Compute load required-time spread and polarity mix for timing-driven
     // topology builders and surplus-slack Pareto pruning.
@@ -1564,7 +1665,7 @@ VanGinneken::solveDualPolarity(const DualPolarityVgInput& input,
         global_max_req = 0.0;
     }
     const double req_span = std::max(0.0, global_max_req - global_min_req);
-    const double noncrit_req_ceil = global_min_req + 140.0e-12;
+    const double noncrit_req_ceil = global_min_req + 2.43 * d_ref;
     const bool has_mixed_polarity = has_pos_load && has_inv_load;
     const unsigned eff_max_depth = std::max(1u, input.max_depth);
 
@@ -1617,7 +1718,7 @@ VanGinneken::solveDualPolarity(const DualPolarityVgInput& input,
             return;
         }
         root_idx = subdivideWires(root_idx, /*is_root_adjacent=*/true,
-                                  input.max_wire_step_dbu, nodes);
+                                  eff_wire_step_dbu, min_wire_step_dbu, nodes);
 
         std::vector<DpState> pool;
         pool.reserve(nodes.size() * 32 + 256);
@@ -1666,13 +1767,12 @@ VanGinneken::solveDualPolarity(const DualPolarityVgInput& input,
                             }
                             const double min_cap_thresh =
                                 (base.depth >= 1u)
-                                    ? std::max(double(rep.input_cap) + 15.0e-15,
+                                    ? std::max(double(rep.input_cap) +
+                                                   stage2_cap_margin,
                                                2.2 * double(rep.input_cap))
-                                    : std::max(
-                                          double(rep.input_cap) +
-                                              double(
-                                                  input.min_exposed_cap_margin),
-                                          1.3 * double(rep.input_cap));
+                                    : std::max(double(rep.input_cap) +
+                                                   eff_min_exposed_cap,
+                                               1.3 * double(rep.input_cap));
                             if (!bypass_for_polarity_fix &&
                                 base.cap < min_cap_thresh &&
                                 base.direct_loads <= input.max_fanout / 2) {
@@ -1742,7 +1842,7 @@ VanGinneken::solveDualPolarity(const DualPolarityVgInput& input,
                                             added[p].begin(), added[p].end());
                         pruneDualPolarityFrontier(frontiers[p], pool,
                                                   input.max_frontier,
-                                                  stage_cost,
+                                                  stage_cost, d_ref,
                                                   noncrit_req_ceil);
                     }
                 }
@@ -1773,9 +1873,10 @@ VanGinneken::solveDualPolarity(const DualPolarityVgInput& input,
                 res[pol].push_back(addState(st));
                 // At an individual load pin, only allow repeater insertion when
                 // required for polarity matching (inverted load or mixed-polarity
-                // tree) or for an unusually large single-pin load (> 30fF).
+                // tree) or for an unusually large single-pin load (> 9 * c_ref).
                 if (ld.inverted || has_mixed_polarity ||
-                    ld.capacitance > 30.0e-15f) {
+                    (single_load_large_cap > 0.0 &&
+                     double(ld.capacitance) > single_load_large_cap)) {
                     tryInsertRepeaters(node_idx, res);
                 }
                 return res;
@@ -1810,7 +1911,8 @@ VanGinneken::solveDualPolarity(const DualPolarityVgInput& input,
                         res[p].push_back(addState(ws));
                     }
                     pruneDualPolarityFrontier(res[p], pool, input.max_frontier,
-                                              stage_cost, noncrit_req_ceil);
+                                              stage_cost, d_ref,
+                                              noncrit_req_ceil);
                 }
                 tryInsertRepeaters(node_idx, res);
                 return res;
@@ -1855,7 +1957,7 @@ VanGinneken::solveDualPolarity(const DualPolarityVgInput& input,
                     }
                 }
                 pruneDualPolarityFrontier(res[p], pool, input.max_frontier,
-                                          stage_cost, noncrit_req_ceil);
+                                          stage_cost, d_ref, noncrit_req_ceil);
             }
             tryInsertRepeaters(node_idx, res);
             return res;
@@ -1947,7 +2049,7 @@ VanGinneken::solveDualPolarity(const DualPolarityVgInput& input,
         std::vector<DpTreeNode> nodes;
         nodes.reserve(input.loads.size() * 6 + 16);
         const int r1 = buildFluteBinaryTreeSubset(
-            input, all_ids, global_min_req, estimator, nodes);
+            input, all_ids, global_min_req, nc_fold_margin, estimator, nodes);
         solveOnTree(r1, nodes, /*topo_id=*/0);
     }
 
@@ -1957,15 +2059,15 @@ VanGinneken::solveDualPolarity(const DualPolarityVgInput& input,
             std::vector<DpTreeNode> nodes;
             nodes.reserve(input.loads.size() * 6 + 16);
             const int r2 = buildPrimDijkstraTree(input, global_min_req,
-                                                 req_span, nodes);
+                                                 req_span, d_ref, nodes);
             solveOnTree(r2, nodes, /*topo_id=*/1);
         }
         // Topology S3: Critical / non-critical root-split FLUTE subtrees.
-        if (req_span > 40.0e-12) {
+        if (req_span > nc_fold_margin) {
             std::vector<DpTreeNode> nodes;
             nodes.reserve(input.loads.size() * 6 + 16);
             const int r3 = buildCritSplitRootTree(
-                input, global_min_req, req_span, estimator, nodes);
+                input, global_min_req, req_span, d_ref, estimator, nodes);
             solveOnTree(r3, nodes, /*topo_id=*/2);
         }
     }
