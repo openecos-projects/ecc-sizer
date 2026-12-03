@@ -350,6 +350,36 @@ bool replaceCell(const CellReplacement& replacement) {
            compatibleCellMasters(inst->getMaster(), master) && inst->swapMaster(master);
 }
 
+std::string makeUniqueInstName(odb::dbBlock* block, std::string_view base_name) {
+    std::string candidate(base_name);
+    if (!block || candidate.empty() || !block->findInst(candidate.c_str())) {
+        return candidate;
+    }
+    for (uint64_t suffix = 1;; ++suffix) {
+        candidate.assign(base_name);
+        candidate.push_back('_');
+        candidate.append(std::to_string(suffix));
+        if (!block->findInst(candidate.c_str())) {
+            return candidate;
+        }
+    }
+}
+
+std::string makeUniqueNetName(odb::dbBlock* block, std::string_view base_name) {
+    std::string candidate(base_name);
+    if (!block || candidate.empty() || !block->findNet(candidate.c_str())) {
+        return candidate;
+    }
+    for (uint64_t suffix = 1;; ++suffix) {
+        candidate.assign(base_name);
+        candidate.push_back('_');
+        candidate.append(std::to_string(suffix));
+        if (!block->findNet(candidate.c_str())) {
+            return candidate;
+        }
+    }
+}
+
 BufferTreeEdits applyBufferTree(const BufferTreePlan& plan,
                                 const BufferInsertionOptions& naming) {
     BufferTreeEdits result;

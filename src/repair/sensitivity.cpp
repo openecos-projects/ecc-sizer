@@ -2846,16 +2846,16 @@ std::vector<DriverSizingMove> probeDriverSizingMoves(
     //    downsizing NEVER leaks TNS on negative-slack side paths!
     //    Only when caller explicitly passes side_load_slack_margin < 0 (worst
     //    slack bucket in WNS-focus pass) allow negative-slack headroom trading
-    //    (>= 5.7*d_fo4 above WNS) and require >= 0.11*d_fo4 critical-arc gain.
+    //    (>= 3.33*d_fo4 above WNS) and require >= 0.067*d_fo4 critical-arc gain.
     if (load_planner && common.actions.load_downsize) {
         const TechDesignScale& tscale = analysis.techScale();
         const float d_fo4 = tscale.d_fo4;
         const float noise = tscale.noiseFloor();
         const bool allow_neg_headroom = (side_load_slack_margin < 0.0f);
-        float eff_floor = std::max(side_load_slack_margin, 0.52f * d_fo4);
+        float eff_floor = std::max(side_load_slack_margin, 0.50f * d_fo4);
         if (allow_neg_headroom && std::isfinite(worst_load_slack) &&
             worst_load_slack < 0.0f) {
-            eff_floor = worst_load_slack + 3.5f * d_fo4;
+            eff_floor = worst_load_slack + 3.33f * d_fo4;
         }
         std::unordered_set<odb::dbObject*> eff_protected = critical_loads;
         if (allow_neg_headroom) {
@@ -2910,7 +2910,7 @@ std::vector<DriverSizingMove> probeDriverSizingMoves(
                 continue;
             }
             if (allow_neg_headroom && lc.slack < 0.0f &&
-                total_gain < 0.07 * double(d_fo4)) {
+                total_gain < 0.067 * double(d_fo4)) {
                 continue;
             }
             auto* old_c = network->libertyCell(lc.inst);

@@ -6318,14 +6318,19 @@ odb::dbInst* applyCloneGate(sta::dbSta* sta, const CloneGatePlan& plan,
     }
 
     // Create new clone instance and output net via OpenSTA/dbNetwork so STA
-    // graph vertices are created and journaled cleanly inside EcoTransaction!
+    // graph vertices are created and journaled cleanly inside EcoTransaction.
+    // Always uniquify names against block so repeated sizer passes (e.g.
+    // Sizer -> TDP -> Sizer) never collide with existing co_clone_* names and
+    // trigger a null dereference inside sta::Sta::makeInstanceAfter().
     auto* clone_lib_cell =
         db_net->libertyCell(db_net->dbToSta(plan.clone_master));
     if (!clone_lib_cell) {
         return nullptr;
     }
+    const std::string eff_clone_name = makeUniqueInstName(block, clone_name);
+    const std::string eff_net_name = makeUniqueNetName(block, net_name);
     sta::Instance* clone_sta =
-        sta->makeInstance(clone_name.c_str(), clone_lib_cell, parent);
+        sta->makeInstance(eff_clone_name.c_str(), clone_lib_cell, parent);
     if (!clone_sta) {
         return nullptr;
     }
@@ -6337,7 +6342,7 @@ odb::dbInst* applyCloneGate(sta::dbSta* sta, const CloneGatePlan& plan,
     clone_db->setLocation(plan.clone_loc.x, plan.clone_loc.y);
     clone_db->setPlacementStatus(odb::dbPlacementStatus::PLACED);
 
-    sta::Net* out_sta_net = sta->makeNet(net_name.c_str(), parent);
+    sta::Net* out_sta_net = sta->makeNet(eff_net_name.c_str(), parent);
     if (!out_sta_net) {
         return nullptr;
     }
@@ -8522,8 +8527,11 @@ bool applyLogicRestructure(sta::dbSta* sta, const LogicRestructurePlan& plan,
                 plan.g1_inst->getMaster()->getHeight();
 
         sta::Instance* parent = db_net->topInstance();
+        auto* block = plan.g1_inst->getBlock();
+        const std::string eff_inst_name =
+            makeUniqueInstName(block, new_inst_name);
         sta::Instance* fused_sta =
-            sta->makeInstance(new_inst_name.c_str(), fused_lib, parent);
+            sta->makeInstance(eff_inst_name.c_str(), fused_lib, parent);
         if (!fused_sta) {
             return false;
         }

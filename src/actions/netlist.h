@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -102,6 +103,11 @@ bool compatibleCellMasters(odb::dbMaster* from, odb::dbMaster* to);
 // Reject protected instances and incompatible masters. Timing refresh belongs
 // to the caller; an unchanged master is a successful no-op.
 bool replaceCell(const CellReplacement& replacement);
+
+// Return base_name if unused in block, or base_name_<k> guaranteed not to
+// collide with any existing dbInst / dbNet (safe across repeated sizer passes).
+std::string makeUniqueInstName(odb::dbBlock* block, std::string_view base_name);
+std::string makeUniqueNetName(odb::dbBlock* block, std::string_view base_name);
 
 struct BufferInsertion {
     odb::dbNet* net = nullptr;

@@ -945,7 +945,7 @@ struct ChildFoldItem {
 };
 
 // Stratify multi-degree children into non-critical (min_req > global_min_req +
-// 1.15 * d_fo4) and critical groups. Each group is folded as a polarity-grouped
+// nc_slack_margin) and critical groups. Each group is folded as a polarity-grouped
 // balanced binary tree (preventing deep serial caterpillars), with the entire
 // non-critical subtree joined below the critical subtree and the single most
 // critical child merged last at the top so a single isolation repeater can
@@ -1206,9 +1206,9 @@ int buildPrimDijkstraTree(const DualPolarityVgInput& input,
     std::vector<double> req(total, global_min_req);
     px[0] = input.root_x;
     py[0] = input.root_y;
-    const double denom = std::max(req_span, 2.60 * ref_fo4_delay);
-    const double nc_mix_margin = 1.04 * ref_fo4_delay;
-    const double nc_fold_margin = 0.70 * ref_fo4_delay;
+    const double denom = std::max(req_span, 2.50 * ref_fo4_delay);
+    const double nc_mix_margin = 1.00 * ref_fo4_delay;
+    const double nc_fold_margin = 0.67 * ref_fo4_delay;
     for (int i = 0; i < n; ++i) {
         px[i + 1] = input.loads[i].x;
         py[i + 1] = input.loads[i].y;
@@ -1310,12 +1310,12 @@ int buildCritSplitRootTree(const DualPolarityVgInput& input,
                            double ref_fo4_delay,
                            est::EstimateParasitics* estimator,
                            std::vector<DpTreeNode>& nodes) {
-    const double nc_fold_margin = 0.70 * ref_fo4_delay;
+    const double nc_fold_margin = 0.67 * ref_fo4_delay;
     if (req_span <= nc_fold_margin || input.loads.size() < 3) {
         return -1;
     }
     const double crit_thresh =
-        global_min_req + std::min(1.30 * ref_fo4_delay, 0.45 * req_span);
+        global_min_req + std::min(1.25 * ref_fo4_delay, 0.45 * req_span);
     std::vector<int> crit_ids;
     std::vector<int> nc_ids;
     for (int i = 0; i < static_cast<int>(input.loads.size()); ++i) {
@@ -1451,7 +1451,7 @@ void pruneDualPolarityFrontier(std::vector<int>& frontier,
     uint16_t best_loads = std::numeric_limits<uint16_t>::max();
     double best_stage_w = std::numeric_limits<double>::infinity();
     const double keep_stage_slack_band =
-        std::max(0.06 * ref_fo4_delay, 2.5 * std::max(0.0, stage_cost_sec));
+        std::max(0.033 * ref_fo4_delay, 2.5 * std::max(0.0, stage_cost_sec));
     for (int id : frontier) {
         const auto& s = pool[id];
         const double cr = cappedReq(s);
@@ -1632,7 +1632,7 @@ VanGinneken::solveDualPolarity(const DualPolarityVgInput& input,
     const double stage_cost =
         (input.stage_cost_sec >= 0.0f && std::isfinite(input.stage_cost_sec))
             ? double(input.stage_cost_sec)
-            : (0.043 * d_ref);
+            : (0.042 * d_ref);
     const double eff_min_exposed_cap =
         (input.min_exposed_cap_margin >= 0.0f &&
          std::isfinite(input.min_exposed_cap_margin))
@@ -1640,7 +1640,7 @@ VanGinneken::solveDualPolarity(const DualPolarityVgInput& input,
             : (1.5 * c_ref);
     const double stage2_cap_margin = 4.5 * c_ref;
     const double single_load_large_cap = 9.0 * c_ref;
-    const double nc_fold_margin = 0.70 * d_ref;
+    const double nc_fold_margin = 0.67 * d_ref;
 
     // Compute load required-time spread and polarity mix for timing-driven
     // topology builders and surplus-slack Pareto pruning.
@@ -1665,7 +1665,7 @@ VanGinneken::solveDualPolarity(const DualPolarityVgInput& input,
         global_max_req = 0.0;
     }
     const double req_span = std::max(0.0, global_max_req - global_min_req);
-    const double noncrit_req_ceil = global_min_req + 2.43 * d_ref;
+    const double noncrit_req_ceil = global_min_req + 2.33 * d_ref;
     const bool has_mixed_polarity = has_pos_load && has_inv_load;
     const unsigned eff_max_depth = std::max(1u, input.max_depth);
 

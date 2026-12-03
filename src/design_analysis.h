@@ -83,7 +83,7 @@ struct TechDesignScale {
     float clk_period = 0.0f;
 
     float noiseFloor() const {
-        const float fo4_eps = 0.018f * d_fo4;
+        const float fo4_eps = d_fo4 / 60.0f;
         const float clk_eps =
             (clk_period > 0.0f) ? (1.0e-4f * clk_period) : 0.0f;
         return std::max(fo4_eps, clk_eps);

@@ -85,7 +85,7 @@ struct DualPolarityVgInput {
     float ref_fo4_delay = 0.0f;
     float ref_input_cap = 0.0f;
     int ref_row_height_dbu = 0;
-    // < 0 => auto-derived as 0.07 * ref_fo4_delay.
+    // < 0 => auto-derived as 0.042 * ref_fo4_delay.
     float stage_cost_sec = -1.0f;
     bool try_timing_driven_topologies = true;
     double wire_res_per_meter = 0.0;
@@ -95,7 +95,7 @@ struct DualPolarityVgInput {
     unsigned max_depth = 3;
     unsigned max_fanout = 20;
     unsigned max_frontier = 48;
-    // <= 0 => auto-derived as 0.45 * L_opt (Bakoglu optimal repeater spacing).
+    // <= 0 => auto-derived as 0.18 * L_opt (Bakoglu optimal repeater spacing).
     int max_wire_step_dbu = 0;
     // < 0 => auto-derived as 1.5 * ref_input_cap.
     float min_exposed_cap_margin = -1.0f;

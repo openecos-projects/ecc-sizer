@@ -1418,7 +1418,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         const float eff_wns_noise_tol =
             options.wns_noise_tolerance >= 0.0f
                 ? options.wns_noise_tolerance
-                : std::max(0.045f * d_std, 2.0f * noise);
+                : std::max(0.042f * d_std, 2.0f * noise);
         est::EstimateParasitics* local_est =
             runtime.parasitics_estimator
                 ? runtime.parasitics_estimator
@@ -1442,7 +1442,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             double(std::max(1, tech_scale.dbu_per_micron));
         const double area_max_resize_hpwl_um =
             l_opt_um > 0.0
-                ? std::clamp(0.26 * l_opt_um, 25.0 * row_h_um, 80.0 * row_h_um)
+                ? std::clamp(0.255 * l_opt_um, 25.0 * row_h_um, 80.0 * row_h_um)
                 : 45.0 * row_h_um;
         const double area_max_unbuffer_hpwl_um =
             l_opt_um > 0.0
@@ -1969,7 +1969,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             !state.violating();
 
                         // (1) Single-gate sizing & VT & SideLoadDownsize:
-                        //     Strict TNS-safe positive margin (>= 0.85*d_fo4) in
+                        //     Strict TNS-safe positive margin (>= 0.50*d_fo4) in
                         //     prepass/wide-band/TNS/polish; only allow
                         //     negative-slack headroom trading in worst
                         //     slack bucket of WnsFocusPass.
@@ -1978,7 +1978,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                              slackBucketOf(dnode.orig_slack) == 0u)
                                 ? -noise
                                 : std::max(options.side_load_slack_margin,
-                                           0.52f * d_std);
+                                           0.50f * d_std);
                         auto sizing_moves = detail::probeDriverSizingMoves(
                             analysis, cells,
                             load_planner ? &*load_planner : nullptr, sta, state,
@@ -3430,12 +3430,14 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             }
                             ++edits_done;
                         } else if (p.clone_plan) {
-                            const std::string cname =
+                            const std::string cname = makeUniqueInstName(
+                                block,
                                 "co_clone_" + std::to_string(cur_seq) + "_" +
-                                std::to_string(sub_idx);
-                            const std::string nname =
+                                    std::to_string(sub_idx));
+                            const std::string nname = makeUniqueNetName(
+                                block,
                                 "co_cnet_" + std::to_string(cur_seq) + "_" +
-                                std::to_string(sub_idx++);
+                                    std::to_string(sub_idx++));
                             auto* clone_orig_old_m =
                                 p.clone_plan->orig_inst
                                     ? p.clone_plan->orig_inst->getMaster()
@@ -3464,9 +3466,10 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             batch_topo_mutated = true;
                             ++edits_done;
                         } else if (p.restructure_plan) {
-                            const std::string fname =
+                            const std::string fname = makeUniqueInstName(
+                                block,
                                 "co_fuse_" + std::to_string(cur_seq) + "_" +
-                                std::to_string(sub_idx++);
+                                    std::to_string(sub_idx++));
                             odb::dbInst* del_a = nullptr;
                             odb::dbInst* del_b = nullptr;
                             odb::dbInst* up_inst = nullptr;
@@ -3736,7 +3739,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                              cfg.phase == ConePhaseKind::TnsBandPass);
                         if (tns_first_phase) {
                             const double big_tns_win = std::max(
-                                std::max(tns_tol, 1.40 * double(d_std)),
+                                std::max(tns_tol, 1.33 * double(d_std)),
                                 0.0008 * std::abs(tns_before));
                             if (tg >= big_tns_win &&
                                 (!std::isfinite(dyn_floor) ||
@@ -3747,7 +3750,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             if (wg >= std::max(2.0 * double(noise),
                                                0.05 * double(d_std))) {
                                 const double t_allow = std::max(
-                                    std::max(tns_tol, 4.35 * double(d_std)),
+                                    std::max(tns_tol, 4.16 * double(d_std)),
                                     0.005 * std::abs(tns_before));
                                 if (t_after + t_allow >= tns_before) {
                                     return true;
@@ -3758,14 +3761,14 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             if (wg >= std::max(double(noise),
                                                0.03 * double(d_std))) {
                                 const double t_allow = std::max(
-                                    std::max(tns_tol, 5.20 * double(d_std)),
+                                    std::max(tns_tol, 5.00 * double(d_std)),
                                     0.010 * std::abs(tns_before));
                                 if (t_after + t_allow >= tns_before) {
                                     return true;
                                 }
                             }
                             const double strong_tns_win = std::max(
-                                std::max(tns_tol, 4.35 * double(d_std)),
+                                std::max(tns_tol, 4.16 * double(d_std)),
                                 0.002 * std::abs(tns_before));
                             if (tg >= strong_tns_win &&
                                 w_after + 0.12 * double(d_std) >= wns_before) {
@@ -3774,7 +3777,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         }
 
                         const double eff_wns_tol =
-                            (tg > std::max(tns_tol, 0.26 * double(d_std)))
+                            (tg > std::max(tns_tol, 0.25 * double(d_std)))
                                 ? std::max(double(tol.wns_absolute),
                                            double(eff_wns_noise_tol))
                                 : double(tol.wns_absolute);
@@ -3782,7 +3785,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             (wg > std::max(double(tol.wns_absolute),
                                            2.0 * double(noise)))
                                 ? std::max(tns_tol,
-                                           std::max(0.26 * double(d_std),
+                                           std::max(0.25 * double(d_std),
                                                     std::abs(tns_before) * 5e-4))
                                 : tns_tol;
                         if (w_after + eff_wns_tol < wns_before) {
@@ -4147,7 +4150,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     // For proactive near-DRV cushion (cur_drv==0 && ratio<1),
                     // skip WNS-tight nets so we never disturb the critical path!
                     if (cur_drv == 0u && r <= 1.0f &&
-                        eff_s < raw_wns + 0.87f * d_std) {
+                        eff_s < raw_wns + 0.83f * d_std) {
                         return;
                     }
                     viols.push_back({st.net, r, eff_s});
@@ -4291,12 +4294,12 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         const unsigned a_drv = m_after.total_slew_violations +
                                                m_after.total_cap_violations;
                         const float w_tol = allow_width_growth
-                                                ? (0.21f * d_std)
-                                                : (0.07f * d_std);
+                                                ? (0.20f * d_std)
+                                                : (0.067f * d_std);
                         const float t_tol = tech_scale.tnsFloor(
-                            2.60f, 0.005f, result.after.setup_tns);
+                            2.50f, 0.005f, result.after.setup_tns);
                         const float pro_t_tol = tech_scale.tnsFloor(
-                            0.87f, 0.0005f, result.after.setup_tns);
+                            0.83f, 0.0005f, result.after.setup_tns);
                         const bool drv_ok =
                             (cur_drv > 0u)
                                 ? (a_drv < cur_drv)
@@ -4353,10 +4356,10 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             }
                         }
                         const float w_tol = allow_width_growth
-                                                ? (0.21f * d_std)
-                                                : (0.07f * d_std);
+                                                ? (0.20f * d_std)
+                                                : (0.067f * d_std);
                         const float t_tol = tech_scale.tnsFloor(
-                            2.60f, 0.005f, result.after.setup_tns);
+                            2.50f, 0.005f, result.after.setup_tns);
                         // Single-edit fallback for top critical violators (or
                         // proactive positive-slack near-DRV cushion pins!):
                         const auto& single_src =
@@ -4402,7 +4405,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                         ? (sd_after < sd_cur)
                                         : (sd_after == 0u &&
                                            sw + 2.0f * noise >= raw_wns &&
-                                           sm.setup_tns + 0.35f * d_std >=
+                                           sm.setup_tns + 0.33f * d_std >=
                                                result.after.setup_tns);
                                 if (single_drv_ok && sw + w_tol >= raw_wns &&
                                     sm.setup_tns + t_tol >=
@@ -4586,11 +4589,11 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         const unsigned sd_after =
                             sm.total_slew_violations + sm.total_cap_violations;
                         const float t_tol = tech_scale.tnsFloor(
-                            3.50f, 0.005f, result.after.setup_tns);
+                            3.33f, 0.005f, result.after.setup_tns);
                         if (sd_after < sd_cur &&
                             sm.total_fanout_violations <=
                                 result.after.total_fanout_violations &&
-                            sw + 0.17f * d_std >= raw_wns &&
+                            sw + 0.167f * d_std >= raw_wns &&
                             sm.setup_tns + t_tol >= result.after.setup_tns &&
                             (!options.common.tolerances.check_hold ||
                              sm.hold_wns +
@@ -4731,7 +4734,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             fcfg.effective_target = 0.0f;
             fcfg.bucket_width = 0.60f * d_std;
             fcfg.roi_cutoff = 0.015 * double(d_std);
-            fcfg.min_gain = std::max(options.min_improvement, 0.26f * d_std);
+            fcfg.min_gain = std::max(options.min_improvement, 0.25f * d_std);
             fcfg.zero_displacement_only = true;
             fcfg.batch_limit = 4u;
             fcfg.max_driver_probes = 1024u;
@@ -4775,7 +4778,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         if (options.run_wide_band && options.common.actions.resize &&
             raw_wns < 0.0f) {
             auto* network = sta->getDbNetwork();
-            const bool severe_setup = raw_wns < -4.35f * d_std;
+            const bool severe_setup = raw_wns < -4.16f * d_std;
             const unsigned max_wpasses = severe_setup ? 2u : 1u;
             const float min_sr = severe_setup ? 0.24f : 0.55f;
             const float min_cr = severe_setup ? 0.65f : 0.78f;
@@ -4819,12 +4822,12 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         network->dbToSta(st.driver),
                         sta::RiseFallBoth::riseFall(), sta->scenes(),
                         sta::MinMax::max()));
-                    if (!std::isfinite(slk) || slk >= -0.17f * d_std) {
+                    if (!std::isfinite(slk) || slk >= -0.167f * d_std) {
                         return;
                     }
                     // For moderate slew (0.24..0.35), require significant
-                    // setup violation (<-0.87*d_fo4) so we don't bloat near-met nets.
-                    if (sr <= 0.35f && cr <= 0.65f && slk >= -0.87f * d_std) {
+                    // setup violation (<-0.83*d_fo4) so we don't bloat near-met nets.
+                    if (sr <= 0.35f && cr <= 0.65f && slk >= -0.83f * d_std) {
                         return;
                     }
                     weak_list.push_back({&st, std::max(sr, cr), slk, is_seq});
@@ -4876,7 +4879,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             sta::RiseFallBoth::riseFall(), sta->scenes(),
                             sta::MinMax::max()));
                         if (std::isfinite(islk) &&
-                            islk < w.slack - 0.35f * d_std) {
+                            islk < w.slack - 0.33f * d_std) {
                             has_tight_in = true;
                             break;
                         }
@@ -5001,8 +5004,8 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     float ww = raw_wns;
                     inspect(wm, &ww);
                     const float wt_tol = tech_scale.tnsFloor(
-                        2.60f, 0.003f, result.after.setup_tns);
-                    if (ww + 0.14f * d_std >= raw_wns &&
+                        2.50f, 0.003f, result.after.setup_tns);
+                    if (ww + 0.133f * d_std >= raw_wns &&
                         wm.setup_tns + wt_tol >= result.after.setup_tns &&
                         (!options.common.tolerances.check_hold ||
                          wm.hold_wns +
@@ -5252,12 +5255,12 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             ropts.run_positive_resize = (max_rsz_passes > 0u);
             ropts.run_delete_buffer = (max_ub_passes > 0u);
             ropts.recover_vt_leakage = allow_vt;
-            ropts.slack_floor = 4.35f * d_std;
+            ropts.slack_floor = 4.16f * d_std;
             ropts.drv_cushion = 0.50f;
             ropts.max_resize_hpwl_um = area_max_resize_hpwl_um;
             ropts.max_unbuffer_hpwl_um = area_max_unbuffer_hpwl_um;
-            ropts.wns_tolerance = std::max(0.5f * noise, 0.009f * d_std);
-            ropts.tns_tolerance = std::max(5.0f * noise, 0.087f * d_std);
+            ropts.wns_tolerance = 0.5f * noise;
+            ropts.tns_tolerance = 5.0f * noise;
             // Use AreaRecovery's own inverter-calibrated d_std (not ConeOpt's
             // larger FO4 d_std) so ds_out <= 2*d_std prevents slew-cliff rejects.
             ropts.std_delay_sec = 0.0f;
@@ -5337,8 +5340,8 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             rt_opts.slack_cutoff = 0.0f;
             rt_opts.min_depth = 2u;
             rt_opts.min_internal_repeaters = 2u;
-            rt_opts.min_tree_delay = 0.60f * d_std;
-            rt_opts.min_local_gain_gr_mode = 0.24f * d_std;
+            rt_opts.min_tree_delay = 0.58f * d_std;
+            rt_opts.min_local_gain_gr_mode = 0.233f * d_std;
             rt_opts.max_gr_rollbacks = 4u;
             rt_opts.max_trees = 48u;
             rt_opts.max_commits = 20u;
@@ -5419,11 +5422,11 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
 
                 if (pass1_parent) {
                     const float t_tol = tech_scale.tnsFloor(
-                        8.7f, 0.03f, banked_metrics.setup_tns);
+                        8.33f, 0.03f, banked_metrics.setup_tns);
                     // Only roll back Pass 1 on catastrophic blowup (remember
                     // banked_raw_wns was GR-10 while Pass 1 is GR-25/15!).
                     const bool catastrophic =
-                        (raw_wns < banked_raw_wns - 4.85f * d_std &&
+                        (raw_wns < banked_raw_wns - 4.66f * d_std &&
                          result.after.setup_tns + t_tol <
                              banked_metrics.setup_tns * 1.15f);
                     if (catastrophic) {
@@ -5582,7 +5585,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 fcfg.effective_target = wns_target;
                 fcfg.bucket_width = 0.25f * d_std;
                 fcfg.roi_cutoff = 0.005 * double(d_std);
-                fcfg.min_gain = std::max(options.min_improvement, 0.17f * d_std);
+                fcfg.min_gain = std::max(options.min_improvement, 0.167f * d_std);
                 fcfg.zero_displacement_only = false;
                 fcfg.allow_side_tns_tradeoff = false;
                 fcfg.batch_limit = 2u;
@@ -5702,7 +5705,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         // Guarded 3-step hill-climbing journal for barrier
                         // crossing (Clone/Buffer/TreeRebuffer + 2 recovery waves):
                         bool hill_won = false;
-                        if (!already_met && raw_wns < -0.26f * d_std &&
+                        if (!already_met && raw_wns < -0.25f * d_std &&
                             hill_episodes < kMaxHillEpisodes &&
                             trialsAvailable()) {
                             ++hill_episodes;
@@ -5719,7 +5722,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             clearAllFailedHistory();
 
                             const float hc_tns_tol = tech_scale.tnsFloor(
-                                0.35f, 0.002f, pre_h_tns);
+                                0.33f, 0.002f, pre_h_tns);
                             for (unsigned hs = 0;
                                  hs < 3u && trialsAvailable(); ++hs) {
                                 WaveConfig hcfg = scfg;
@@ -5738,18 +5741,18 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                 hcfg.allow_gate_move = false;
                                 hcfg.hill_climb_wns_dip =
                                     (hs == 0u)
-                                        ? (0.38f * d_std)
-                                        : (hs == 1u ? (0.17f * d_std) : 0.0f);
+                                        ? (0.367f * d_std)
+                                        : (hs == 1u ? (0.167f * d_std) : 0.0f);
                                 hcfg.hill_climb_tns_dip =
                                     (hs == 0u)
-                                        ? tech_scale.tnsFloor(0.78f, 0.003f,
+                                        ? tech_scale.tnsFloor(0.75f, 0.003f,
                                                               pre_h_tns)
                                         : (hs == 1u
                                                ? tech_scale.tnsFloor(
-                                                     0.43f, 0.0015f, pre_h_tns)
+                                                     0.417f, 0.0015f, pre_h_tns)
                                                : 0.0f);
                                 hcfg.wns_guard_floor =
-                                    pre_h_wns - 0.48f * d_std;
+                                    pre_h_wns - 0.467f * d_std;
                                 bool hbuilt = false;
                                 if (!runConeOptWave(hcfg, active_cone, empty_skip,
                                                   hbuilt)) {
@@ -5760,7 +5763,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                          pre_h_tns) ||
                                     (raw_wns + noise >= pre_h_wns &&
                                      result.after.setup_tns >
-                                         pre_h_tns + 0.43f * d_std)) {
+                                         pre_h_tns + 0.417f * d_std)) {
                                     hill_won = true;
                                     break;
                                 }
@@ -5817,7 +5820,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 post_rt_opts.slack_cutoff = 0.0f;
                 post_rt_opts.min_depth = 2u;
                 post_rt_opts.min_internal_repeaters = 2u;
-                post_rt_opts.min_local_gain_gr_mode = 0.17f * d_std;
+                post_rt_opts.min_local_gain_gr_mode = 0.167f * d_std;
                 post_rt_opts.max_gr_rollbacks = 2u;
                 post_rt_opts.max_trees = 24u;
                 post_rt_opts.max_commits = 10u;
@@ -5875,7 +5878,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     ucfg.bucket_width = std::max(2.0f * noise, 0.12f * d_std);
                     ucfg.roi_cutoff = 0.001 * double(d_std);
                     ucfg.min_gain =
-                        std::max(options.min_improvement, 0.07f * d_std);
+                        std::max(options.min_improvement, 0.067f * d_std);
                     ucfg.wns_guard_floor =
                         raw_wns - options.common.tolerances.wns_absolute;
                     ucfg.allow_side_tns_tradeoff = false;
@@ -5922,7 +5925,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         result.after.total_slew_violations +
                         result.after.total_cap_violations;
                     const float p2_tns_tol = tech_scale.tnsFloor(
-                        4.35f, 0.02f, pre_p2_tns);
+                        4.16f, 0.02f, pre_p2_tns);
                     const bool hold_ok =
                         !options.common.tolerances.check_hold ||
                         (result.after.hold_wns +
@@ -5937,9 +5940,9 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                           result.after.setup_tns + p2_tns_tol >= pre_p2_tns) ||
                          (raw_wns + 2.0f * noise >= pre_p2_wns &&
                           result.after.setup_tns >
-                              pre_p2_tns + 0.35f * d_std) ||
+                              pre_p2_tns + 0.33f * d_std) ||
                          (post_p2_drv + 2u <= pre_p2_drv &&
-                          raw_wns + 0.14f * d_std >= pre_p2_wns &&
+                          raw_wns + 0.133f * d_std >= pre_p2_wns &&
                           result.after.setup_tns + p2_tns_tol >= pre_p2_tns));
                     if (p2_won) {
                         const double dbu = std::max(

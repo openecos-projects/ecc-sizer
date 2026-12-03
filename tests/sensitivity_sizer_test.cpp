@@ -2622,8 +2622,8 @@ TEST_F(SensitivitySizerTest, TechDesignScaleAndDualPolarityVgScaleAcrossNodes) {
     n180.row_h_dbu = 5000;
     n180.clk_period = 10.0e-9f;
 
-    EXPECT_NEAR(n7.noiseFloor(), 0.144e-12f, 1e-15f);
-    EXPECT_NEAR(n180.noiseFloor(), 3.24e-12f, 1e-14f);
+    EXPECT_NEAR(n7.noiseFloor(), n7.d_fo4 / 60.0f, 1e-15f);
+    EXPECT_NEAR(n180.noiseFloor(), n180.d_fo4 / 60.0f, 1e-14f);
     EXPECT_LT(n7.noiseFloor() * 15.0f, n180.noiseFloor());
     EXPECT_LT(n7.bakogluOptSpacingDbu(2.0e7, 2.0e-10) * 20.0,
               n180.bakogluOptSpacingDbu(3.0e5, 2.0e-10));
@@ -2718,6 +2718,119 @@ TEST_F(SensitivitySizerTest, TechDesignScaleAndDualPolarityVgScaleAcrossNodes) {
                 std::abs(r_base.root_slack) * 1e-4 + 1e-15);
     EXPECT_NEAR(r_slow.root_slack / 4.0, r_base.root_slack,
                 std::abs(r_base.root_slack) * 1e-4 + 1e-15);
+}
+
+// Regression test for multi-pass sizer runs (e.g. Sizer -> TDP -> Sizer) where
+// clone/fusion/repeater-swap names from pass 1 already exist in the block:
+// applyCloneGate and applyLogicRestructure must uniquify colliding names so
+// sta::Sta::makeInstance never receives nullptr and crashes with SIGSEGV.
+TEST_F(SensitivitySizerTest, MultiPassUniqueNamesPreventCloneAndFusionCollisions) {
+    const std::string verilog = R"(
+module top(
+    input clk,
+    input a,
+    input b,
+    output y0,
+    output y1,
+    output y2
+);
+  wire n_nand, n_inv_in, n_inv_out, co_cnet_55_0;
+  NAND2_X1 u_nand (.A1(a), .A2(b), .ZN(n_nand));
+  BUF_X1 l0 (.A(n_nand), .Z(y0));
+  BUF_X1 l1 (.A(n_nand), .Z(y1));
+  // Pre-existing pass-1 clone instance & net with exact colliding names:
+  BUF_X1 co_clone_55_0 (.A(a), .Z(co_cnet_55_0));
+  // Pre-existing pass-1 fusion instance with exact colliding name:
+  BUF_X1 co_fuse_7_0 (.A(co_cnet_55_0), .Z(n_inv_in));
+  // Combinational gate + inverter pair for GateInvFusion:
+  NAND2_X1 g1 (.A1(a), .A2(b), .ZN(n_inv_out));
+  INV_X1 g_inv (.A(n_inv_out), .ZN(y2));
+endmodule
+)";
+    readInlineVerilog("multipass_unique_names", verilog);
+
+    auto* u_nand = block_->findInst("u_nand");
+    auto* l1 = block_->findInst("l1");
+    auto* g1 = block_->findInst("g1");
+    auto* g_inv = block_->findInst("g_inv");
+    auto* and2_master = lib_->findMaster("AND2_X1");
+    ASSERT_NE(u_nand, nullptr);
+    ASSERT_NE(l1, nullptr);
+    ASSERT_NE(g1, nullptr);
+    ASSERT_NE(g_inv, nullptr);
+    ASSERT_NE(and2_master, nullptr);
+
+    u_nand->setLocation(1000, 1000);
+    block_->findInst("l0")->setLocation(4000, 1000);
+    l1->setLocation(8000, 1000);
+    block_->findInst("co_clone_55_0")->setLocation(1000, 3000);
+    block_->findInst("co_fuse_7_0")->setLocation(4000, 3000);
+    g1->setLocation(1000, 5000);
+    g_inv->setLocation(3000, 5000);
+    refreshTiming();
+
+    // Helper checks directly.
+    EXPECT_EQ(ecc::makeUniqueInstName(block_, "co_clone_55_0"), "co_clone_55_0_1");
+    EXPECT_EQ(ecc::makeUniqueInstName(block_, "fresh_inst"), "fresh_inst");
+    EXPECT_EQ(ecc::makeUniqueNetName(block_, "co_cnet_55_0"), "co_cnet_55_0_1");
+    EXPECT_EQ(ecc::makeUniqueNetName(block_, "fresh_net"), "fresh_net");
+
+    // 1. applyCloneGate with colliding clone_name & net_name must succeed and
+    //    uniquify both without dereferencing nullptr inside Sta::makeInstance.
+    {
+        ecc::EcoTransaction tx(block_);
+        ecc::setup_ops::CloneGatePlan cgp;
+        cgp.orig_inst = u_nand;
+        cgp.orig_net = block_->findNet("n_nand");
+        cgp.orig_master = u_nand->getMaster();
+        cgp.clone_master = u_nand->getMaster();
+        cgp.clone_loc = {5000, 1000};
+        cgp.moved_loads = {l1->findITerm("A")};
+        odb::dbInst* c1 = ecc::setup_ops::applyCloneGate(
+            sta_.get(), cgp, "co_clone_55_0", "co_cnet_55_0");
+        ASSERT_NE(c1, nullptr);
+        EXPECT_NE(c1->getName(), "co_clone_55_0");
+        EXPECT_NE(block_->findInst("co_clone_55_0"), c1);
+        refreshTiming();
+        db_network_->checkAxioms();
+
+        // Applying a second clone with the same colliding base name must also
+        // produce a distinct unique instance name.
+        cgp.orig_net = block_->findNet("n_nand");
+        cgp.moved_loads = {block_->findInst("l0")->findITerm("A")};
+        odb::dbInst* c2 = ecc::setup_ops::applyCloneGate(
+            sta_.get(), cgp, "co_clone_55_0", "co_cnet_55_0");
+        ASSERT_NE(c2, nullptr);
+        EXPECT_NE(c2->getName(), c1->getName());
+        refreshTiming();
+        db_network_->checkAxioms();
+        tx.rollback();
+    }
+
+    // 2. applyLogicRestructure (GateInvFusion) with colliding new_inst_name
+    //    must succeed and uniquify instead of crashing in Sta::makeInstance.
+    {
+        ecc::EcoTransaction tx(block_);
+        ecc::setup_ops::LogicRestructurePlan rp;
+        rp.kind = ecc::setup_ops::RestructureKind::GateInvFusion;
+        rp.g1_inst = g1;
+        rp.inv_inst = g_inv;
+        rp.mid_net = block_->findNet("n_inv_out");
+        rp.out_net = block_->findNet("y2");
+        rp.fused_master = and2_master;
+        rp.fused_out_mterm = "ZN";
+        rp.fused_inputs = {{"A1", block_->findNet("a")},
+                           {"A2", block_->findNet("b")}};
+        odb::dbInst* created = nullptr;
+        ASSERT_TRUE(ecc::setup_ops::applyLogicRestructure(
+            sta_.get(), rp, "co_fuse_7_0", created));
+        EXPECT_NE(block_->findInst("co_fuse_7_0_1"), nullptr);
+        refreshTiming();
+        db_network_->checkAxioms();
+        tx.rollback();
+    }
+    refreshTiming();
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
 }
 
 } // namespace

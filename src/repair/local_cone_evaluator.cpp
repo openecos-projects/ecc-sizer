@@ -1026,16 +1026,16 @@ LocalTuneStats LocalConeEvaluator::TrialScope::tuneNeighborhood(
         eval_.analysis_ ? eval_.analysis_->techScale() : TechDesignScale{};
     const float d_fo4 = (scale.d_fo4 > 0.0f) ? scale.d_fo4 : 1.0e-11f;
     const float slack_noise =
-        (scale.d_fo4 > 0.0f) ? scale.noiseFloor() : (0.018f * d_fo4);
-    const float drv_timing_tol = std::max(3.0f * slack_noise, 0.052f * d_fo4);
+        (scale.d_fo4 > 0.0f) ? scale.noiseFloor() : (d_fo4 / 60.0f);
+    const float drv_timing_tol = std::max(3.0f * slack_noise, 0.05f * d_fo4);
     const float eff_sib_margin =
         (opts.sibling_downsize_margin >= 0.0f)
             ? opts.sibling_downsize_margin
-            : (1.75f * d_fo4);
+            : (1.67f * d_fo4);
     const float eff_min_gain =
         (opts.min_slack_gain >= 0.0f)
             ? opts.min_slack_gain
-            : std::max(0.009f * d_fo4, 0.5f * slack_noise);
+            : (0.5f * slack_noise);
     const double norm_area = std::max(1.0, scale.a_typ_dbu2);
 
     // Pass 1: Clear local DRV & proactive slew/cap cushion on focus drivers.
