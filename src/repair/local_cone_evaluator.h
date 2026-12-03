@@ -1,0 +1,236 @@
+// SPDX-FileCopyrightText: 2026 ICT, CAS
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "actions/incremental_abacus.h"
+#include "actions/netlist.h"
+#include "algorithms/cell_candidates.h"
+#include "design_analysis.h"
+
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace est {
+class EstimateParasitics;
+} // namespace est
+
+namespace odb {
+class dbBlock;
+class dbBTerm;
+class dbInst;
+class dbITerm;
+class dbNet;
+} // namespace odb
+
+namespace sta {
+class dbSta;
+} // namespace sta
+
+namespace ecc {
+
+struct LocalConeMetrics {
+    float global_wns = 0.0f;
+    float global_tns = 0.0f;
+    float global_hold_wns = 0.0f;
+    float global_hold_tns = 0.0f;
+    float cone_worst_slack = std::numeric_limits<float>::infinity();
+    float cone_tns = 0.0f;
+    unsigned local_slew_vios = 0;
+    unsigned local_cap_vios = 0;
+    unsigned local_fanout_vios = 0;
+    float worst_slew_ratio = 0.0f;
+    float worst_cap_ratio = 0.0f;
+    float worst_fanout_ratio = 0.0f;
+
+    unsigned totalLocalDrv() const {
+        return local_slew_vios + local_cap_vios + local_fanout_vios;
+    }
+};
+
+struct LocalTuneOptions {
+    unsigned max_rounds = 2;
+    unsigned max_insts = 12;
+    unsigned max_candidates_per_inst = 3;
+    float slew_repair_ratio = 0.74f;
+    float cap_repair_ratio = 0.86f;
+    float sibling_downsize_margin = 100e-12f;
+    float min_slack_gain = 0.5e-12f;
+    bool allow_downsize = true;
+    bool allow_sequential = true;
+    bool check_hold = true;
+    bool zero_displacement_only = false;
+};
+
+struct LocalTuneStats {
+    unsigned drv_fixes = 0;
+    unsigned upsizes = 0;
+    unsigned downsizes = 0;
+    unsigned evaluated_candidates = 0;
+};
+
+// Native transactional local evaluation engine for heavyweight multi-cell
+// setup optimizations.
+//
+// Evaluates speculative netlist / sizing / repeater-tree trials directly on
+// OpenDB inside a nested EcoTransaction + IncrementalAbacus transaction while
+// pausing global-router dirty-net callbacks, updating ONLY touched local nets
+// via fast FLUTE Steiner RC + live incremental OpenSTA, and performing exact
+// 1-hop coordinate sizing before either:
+//   - rolling back with exact GR-RC restoration (zero FastRoute hysteresis), or
+//   - committing and marking only the accepted winner's nets dirty for GR.
+class LocalConeEvaluator {
+  public:
+    class TrialScope;
+
+    LocalConeEvaluator(
+        odb::dbBlock* block, sta::dbSta* sta, detail::DesignAnalysis* analysis,
+        detail::CellCandidates* cells, IncrementalAbacus* abacus,
+        est::EstimateParasitics* estimator, const RepairCommonOptions* common,
+        std::function<void()> fallback_refresh = {},
+        std::function<void(bool)> set_local_eval_paused = {},
+        std::function<void(const std::vector<odb::dbNet*>&, bool)>
+            mark_nets_dirty_for_gr = {});
+
+    bool canUseLocalSteinerRc() const;
+    bool hasGrRoutes() const;
+
+    // Update FLUTE Steiner parasitics on ONLY the supplied live nets and run
+    // live incremental OpenSTA (falls back to fallback_refresh_ when no
+    // EstimateParasitics instance is attached).
+    void refreshLocalNets(const std::vector<odb::dbNet*>& nets,
+                          bool topology_changed = true,
+                          bool update_requireds = true) const;
+
+    // Fast sizing-only incremental update: re-estimates Steiner RC ONLY on
+    // geometry-changed nets (when width changed or neighbors shifted), marks
+    // pin-cap-only nets delay-invalid in O(1), skips Network::clear(), and
+    // optionally skips backward required propagation for upstream-only probes.
+    void refreshLocalSizing(const std::vector<odb::dbNet*>& geom_changed_nets,
+                            const std::vector<odb::dbNet*>& pin_cap_only_nets,
+                            bool update_requireds = true) const;
+
+    // Restore original GR (or Steiner) parasitics on the supplied live nets
+    // and run live incremental OpenSTA.
+    void restoreOriginalNets(const std::vector<odb::dbNet*>& nets,
+                             bool update_requireds = true) const;
+
+    // Measure live global + local cone setup/hold timing and local DRV ratios.
+    LocalConeMetrics
+    measureCone(const std::vector<odb::dbITerm*>& watched_iterms,
+                const std::vector<odb::dbBTerm*>& watched_bterms,
+                const std::vector<odb::dbNet*>& local_nets) const;
+
+    // Helper: delete OpenSTA parasitic network & reduced PiElmore for a net.
+    void deleteNetParasitics(odb::dbNet* net) const;
+
+    // Notify global-routing incremental tracker that the supplied nets changed.
+    void markNetsDirtyForGr(const std::vector<odb::dbNet*>& nets,
+                            bool created_insts = false) const;
+
+    odb::dbBlock* block() const { return block_; }
+    sta::dbSta* sta() const { return sta_; }
+    detail::DesignAnalysis* analysis() const { return analysis_; }
+    detail::CellCandidates* cells() const { return cells_; }
+    IncrementalAbacus* abacus() const { return abacus_; }
+    est::EstimateParasitics* estimator() const { return estimator_; }
+    const RepairCommonOptions* common() const { return common_; }
+
+  private:
+    friend class TrialScope;
+
+    void clearNetworkDriverCache() const;
+    bool isManagedSignalNet(odb::dbNet* net) const;
+
+    odb::dbBlock* block_ = nullptr;
+    sta::dbSta* sta_ = nullptr;
+    detail::DesignAnalysis* analysis_ = nullptr;
+    detail::CellCandidates* cells_ = nullptr;
+    IncrementalAbacus* abacus_ = nullptr;
+    est::EstimateParasitics* estimator_ = nullptr;
+    const RepairCommonOptions* common_ = nullptr;
+    std::function<void()> fallback_refresh_;
+    std::function<void(bool)> set_local_eval_paused_;
+    std::function<void(const std::vector<odb::dbNet*>&, bool)>
+        mark_nets_dirty_for_gr_;
+};
+
+class LocalConeEvaluator::TrialScope {
+  public:
+    explicit TrialScope(LocalConeEvaluator& eval,
+                        const std::vector<odb::dbNet*>& initial_orig_nets = {},
+                        bool pause_gr_observers = true);
+    ~TrialScope();
+
+    TrialScope(const TrialScope&) = delete;
+    TrialScope& operator=(const TrialScope&) = delete;
+    TrialScope(TrialScope&&) = delete;
+    TrialScope& operator=(TrialScope&&) = delete;
+
+    // Track a pre-existing net before mutating/destroying it so rollback
+    // restores its exact original GR/Steiner RC and commit marks it dirty.
+    void trackOriginalNet(odb::dbNet* net);
+    void trackOriginalNets(const std::vector<odb::dbNet*>& nets);
+    void trackIncidentOriginalNets(odb::dbInst* inst);
+
+    // Track a newly created net/instance during this trial so rollback cleans
+    // up its OpenSTA parasitics before EcoTransaction destroys it, and commit
+    // marks it dirty and triggers supply reconnection.
+    void trackCreatedNet(odb::dbNet* net);
+    void trackCreatedInst(odb::dbInst* inst);
+
+    // Flush IncrementalAbacus pending cell moves into OpenDB inside this trial
+    // and track all moved instances' incident nets. Returns false if Abacus
+    // reported an overflow failure.
+    bool legalizePending();
+
+    // Legalize pending moves and refresh Steiner RC + live STA on all tracked
+    // nets plus any extra_nets.
+    void refreshLocal(const std::vector<odb::dbNet*>& extra_nets = {},
+                      bool update_requireds = true);
+
+    // Measure live cone metrics across watched pins and all live tracked nets.
+    LocalConeMetrics
+    measure(const std::vector<odb::dbITerm*>& watched_iterms,
+            const std::vector<odb::dbBTerm*>& watched_bterms,
+            const std::vector<odb::dbNet*>& extra_nets = {}) const;
+
+    // Run 2-pass exact-STA 1-hop coordinate sizing (Pass 1: local DRV/slew
+    // clearance; Pass 2: iterative upsize/VT/sibling-downsize timing polish)
+    // directly inside this live speculative trial.
+    LocalTuneStats
+    tuneNeighborhood(const std::vector<odb::dbInst*>& focus_insts,
+                     const std::vector<odb::dbITerm*>& watched_iterms,
+                     const std::vector<odb::dbBTerm*>& watched_bterms,
+                     const LocalTuneOptions& opts = {});
+
+    // Commit this trial into OpenDB + IncrementalAbacus, unpause GR observers,
+    // and mark all live dirty nets for incremental global routing.
+    // Returns all live nets touched by this trial (for incremental analysis).
+    std::vector<odb::dbNet*> commit();
+
+    // Atomically undo all OpenDB + Abacus edits, delete temporary created-net
+    // parasitics, restore original GR/Steiner RC on pre-existing nets, refresh
+    // live STA back to the exact pre-trial state, and unpause GR observers.
+    void rollback(bool update_requireds = true);
+
+    bool active() const { return active_; }
+
+  private:
+    std::vector<odb::dbNet*> collectLiveTrackedNets(
+        const std::vector<odb::dbNet*>& extra_nets = {}) const;
+
+    LocalConeEvaluator& eval_;
+    EcoTransaction tx_;
+    bool abacus_tx_active_ = false;
+    bool paused_ = false;
+    bool active_ = true;
+    bool created_any_inst_ = false;
+    std::unordered_set<uint32_t> orig_net_ids_;
+    std::unordered_set<uint32_t> created_net_ids_;
+};
+
+} // namespace ecc

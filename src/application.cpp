@@ -985,6 +985,14 @@ class ApplicationFlow {
                     session.resumeIncrementalGr();
                 }
             };
+            cone_runtime.parasitics_estimator = session.parasiticsEstimator();
+            cone_runtime.set_local_eval_paused = [this](bool paused) {
+                session.setLocalEvalPaused(paused);
+            };
+            cone_runtime.mark_nets_dirty_for_gr =
+                [this](const std::vector<odb::dbNet*>& nets, bool created_insts) {
+                    session.markNetsDirtyForIncrementalGr(nets, created_insts);
+                };
             const auto cone_result =
                 ConeOptRepairer::run(block, sta, refresh,
                                      session.design().getResizer(), cone_options,

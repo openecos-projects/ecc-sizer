@@ -15,6 +15,7 @@ class Design;
 namespace odb {
 class dbBlock;
 class dbInst;
+class dbNet;
 } // namespace odb
 namespace sta {
 class dbSta;
@@ -22,6 +23,7 @@ class Pin;
 class Scene;
 } // namespace sta
 namespace est {
+class EstimateParasitics;
 class IncrementalParasiticsGuard;
 }
 namespace rsz {
@@ -81,7 +83,11 @@ class DesignSession {
     void refreshFullGlobalRouting(int min_congestion_iters = 0);
     void suspendIncrementalGr();
     void resumeIncrementalGr();
+    void setLocalEvalPaused(bool paused);
+    est::EstimateParasitics* parasiticsEstimator() const;
     void markInstancesDirtyForIncrementalGr(const std::vector<odb::dbInst*>& insts);
+    void markNetsDirtyForIncrementalGr(const std::vector<odb::dbNet*>& nets,
+                                       bool created_instances = false);
     void markGrClean();
     void setSkipClockNetsInGr(bool skip) { skip_clock_nets_in_gr_ = skip; }
     bool isGrClean() const { return gr_clean_ && gr_initialized_; }

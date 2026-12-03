@@ -3,9 +3,11 @@
 
 #pragma once
 
-#include <optional>
 #include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace odb {
@@ -35,6 +37,13 @@ class EcoTransaction {
     EcoTransaction& operator=(EcoTransaction&&) = delete;
 
     bool active() const { return active_; }
+    // Snapshot a net's dbITerm linked-list order before structural/pin edits;
+    // restored identically on rollback() so OpenDB undo_disconnectObject()
+    // never reverses pin order and perturbs FastRoute/FLUTE tie-breaking.
+    // Call ONLY while incremental GR/parasitic DB callbacks are paused (e.g.
+    // inside LocalConeEvaluator::TrialScope) so re-linking never fires live
+    // route invalidations.
+    void preserveNetPinOrder(odb::dbNet* net);
     void suspend();
     void commit();
     void rollback();
@@ -43,6 +52,8 @@ class EcoTransaction {
     odb::dbBlock* block_;
     bool active_ = true;
     bool suspended_ = false;
+    std::unordered_map<uint32_t, std::vector<odb::dbITerm*>>
+        preserved_net_orders_;
 };
 
 struct BufferLocation {

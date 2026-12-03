@@ -8,6 +8,8 @@
 #include "algorithms/delay_penalty.h"
 #include "algorithms/path.h"
 #include "repair/area_recovery.h"
+#include "repair/local_cone_evaluator.h"
+#include "repair/repeater_tree_opt.h"
 #include "repair/sensitivity.h"
 #include "repair/setup_ops.h"
 
@@ -5336,11 +5338,78 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             }
         };
 
-        // Physical Pass 1 Legalization + Real Congestion GR Refresh!
+        // Pre-Full-GR RepeaterTreeOpt (End of Pass 1):
+        // Collapse multi-stage depth>=2 BUF/INV serial daisy-chains using
+        // LocalConeEvaluator right BEFORE Pass 1's full-chip global_route
+        // (runAuthoritativeRefresh) so every rebuilt repeater tree receives a
+        // fresh globally congestion-negotiated 3D GR route with ZERO
+        // incremental-GR rollback hysteresis!
+        est::EstimateParasitics* local_est =
+            runtime.parasitics_estimator
+                ? runtime.parasitics_estimator
+                : (resizer ? resizer->getEstimateParasitics() : nullptr);
+        LocalConeEvaluator local_eval(
+            block, sta, &analysis, &cells,
+            inc_abacus.active() ? &inc_abacus : nullptr, local_est,
+            &options.common, [&]() { runRefresh(/*restoring=*/false); },
+            runtime.set_local_eval_paused, runtime.mark_nets_dirty_for_gr);
+
         if (stale_timing) {
             runRefresh(/*restoring=*/true);
             inspect(result.after, &raw_wns);
         }
+        if (raw_wns < 0.0f && options.common.actions.buffer &&
+            options.run_wns_focus) {
+            RepeaterTreeOptOptions rt_opts;
+            rt_opts.slack_cutoff = 0.0f;
+            rt_opts.min_depth = 2u;
+            rt_opts.min_internal_repeaters = 2u;
+            rt_opts.min_tree_delay = 35.0e-12f;
+            rt_opts.min_local_gain_gr_mode = 14.0e-12f;
+            rt_opts.max_gr_rollbacks = 4u;
+            rt_opts.max_trees = 48u;
+            rt_opts.max_commits = 20u;
+            rt_opts.max_net_buffer_growth_per_tree = 4;
+            rt_opts.time_budget_sec = 20.0;
+            rt_opts.enable_critical_branch_bypass = false;
+            rt_opts.check_hold = options.common.tolerances.check_hold;
+            rt_opts.check_drv = options.common.tolerances.check_drv;
+            rt_opts.include_unbuffered_medium_nets = false;
+            // When Pass 1 will immediately run full-chip global_route, pass
+            // empty authoritative_gr_refresh so trials commit cleanly into
+            // OpenDB+Abacus with zero incremental-GR rip-up hysteresis!
+            const bool will_full_gr =
+                options.final_legalize && static_cast<bool>(runtime.prepare);
+            const auto rt_res = RepeaterTreeOpt::run(
+                local_eval, runtime.constraints,
+                will_full_gr
+                    ? std::function<void()>{}
+                    : std::function<void()>{
+                          [&]() { runRefresh(/*restoring=*/false); }},
+                [&](const std::vector<odb::dbNet*>&) {
+                    any_displacement_edits = true;
+                },
+                rt_opts);
+            if (rt_res.trees_committed > 0u || rt_res.gr_rollbacks > 0u) {
+                need_full_analysis = true;
+                ++design_epoch;
+                if (rt_res.trees_committed > 0u) {
+                    result.tree_rebuffers +=
+                        rt_res.trees_committed - rt_res.dissolved_wins;
+                    result.unbuffered_nets += rt_res.dissolved_wins;
+                    result.inserted_buffers += rt_res.inserted_repeaters;
+                    result.net_buffer_delta += rt_res.net_repeater_delta;
+                    result.wns_focus_commits += rt_res.trees_committed;
+                    result.accepted_batches += rt_res.trees_committed;
+                    result.attempted_batches += rt_res.trees_committed;
+                }
+                if (!will_full_gr || !any_displacement_edits) {
+                    inspect(result.after, &raw_wns);
+                }
+            }
+        }
+
+        // Physical Pass 1 Legalization + Real Congestion GR Refresh!
         if (options.final_legalize && runtime.prepare) {
             const bool abacus_legal_p1 =
                 inc_abacus.active() && inc_abacus.verifyLegal();
@@ -5529,8 +5598,9 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 }
             }
 
-            // Step 2A.5: StarFlatten (with optional root co-upsize) on real
-            // congestion GR to collapse deep serial buffer daisy-chains!
+            // Step 2A.5: Remaining shallow StarFlatten (with optional root
+            // co-upsize) on real congestion GR. (Heavy multi-stage
+            // RepeaterTreeOpt already ran right before Pass-1 full GR.)
             if (raw_wns < 0.0f && options.common.actions.buffer &&
                 trialsAvailable()) {
                 WaveConfig fcfg;
@@ -5573,8 +5643,8 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             };
             const std::array<WnsSubBand, 3> sub_bands{{
                 {0.85f, 0.015, 16u, 3u, 14u, false, false},
-                {0.40f, 0.004, 6u, 2u, 16u, true, true},
-                {0.12f, 0.001, 2u, 1u, 16u, true, true},
+                {0.40f, 0.004, 6u, 2u, 16u, false, true},
+                {0.12f, 0.001, 2u, 1u, 16u, false, true},
             }};
 
             unsigned hill_episodes = 0;
@@ -5692,7 +5762,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                 hcfg.roi_cutoff = 0.001 * double(d_std);
                                 hcfg.batch_limit = (hs == 0u) ? 2u : 6u;
                                 hcfg.max_buffer_probes = 36u;
-                                hcfg.allow_gate_move = (hs == 0u);
+                                hcfg.allow_gate_move = false;
                                 hcfg.hill_climb_wns_dip =
                                     (hs == 0u) ? 22e-12f
                                                : (hs == 1u ? 10e-12f : 0.0f);
@@ -5765,10 +5835,55 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 }
             }
 
-            // Step 2B: Post-rebuffer critical-cone Unbuffer + StarFlatten
-            // cleanup (collapses any over-buffered fo=1..2 critical leaf
-            // buffers like BUFX2P5 inserted by VgRebuffer during sub_bands,
-            // with max_buffer_probes=0 so zero new buffers are inserted!):
+            // Step 2B: Post-rebuffer zero-demolition polish on live GR:
+            //   - InPlacePolaritySwap (zero new nets, BUF <-> INV tree DP)
+            //   - CriticalBranchBypass (zero dbNet::destroy, detaches only
+            //     buried depth>=3 critical leaves onto a 1..2-stage LVT lane)
+            if (raw_wns < 0.0f && options.common.actions.buffer) {
+                RepeaterTreeOptOptions post_rt_opts;
+                post_rt_opts.slack_cutoff = 0.0f;
+                post_rt_opts.min_depth = 2u;
+                post_rt_opts.min_internal_repeaters = 2u;
+                post_rt_opts.min_local_gain_gr_mode = 10.0e-12f;
+                post_rt_opts.max_gr_rollbacks = 2u;
+                post_rt_opts.max_trees = 24u;
+                post_rt_opts.max_commits = 10u;
+                post_rt_opts.max_net_buffer_growth_per_tree = 0;
+                post_rt_opts.max_total_net_buffer_growth = 0;
+                post_rt_opts.time_budget_sec = 4.0;
+                post_rt_opts.dissolve_only = true;
+                post_rt_opts.enable_dissolve = false;
+                post_rt_opts.enable_inplace_polarity_swap = true;
+                post_rt_opts.enable_critical_branch_bypass = false;
+                post_rt_opts.enable_parallel_single = false;
+                post_rt_opts.enable_balanced_inv_tree = false;
+                post_rt_opts.enable_balanced_buf_tree = false;
+                post_rt_opts.enable_dual_polarity_vg = false;
+                post_rt_opts.enable_hierarchical_super_sink_dp = false;
+                post_rt_opts.check_hold = options.common.tolerances.check_hold;
+                post_rt_opts.check_drv = options.common.tolerances.check_drv;
+                const auto post_rt = RepeaterTreeOpt::run(
+                    local_eval, runtime.constraints,
+                    [&]() { runRefresh(/*restoring=*/false); },
+                    [&](const std::vector<odb::dbNet*>&) {
+                        any_displacement_edits = true;
+                    },
+                    post_rt_opts);
+                if (post_rt.trees_committed > 0u || post_rt.gr_rollbacks > 0u) {
+                    need_full_analysis = true;
+                    inspect(result.after, &raw_wns);
+                    ++design_epoch;
+                    if (post_rt.trees_committed > 0u) {
+                        result.tree_rebuffers += post_rt.trees_committed;
+                        result.inserted_buffers += post_rt.inserted_repeaters;
+                        result.net_buffer_delta += post_rt.net_repeater_delta;
+                        result.wns_focus_commits += post_rt.trees_committed;
+                        result.accepted_batches += post_rt.trees_committed;
+                        result.attempted_batches += post_rt.trees_committed;
+                    }
+                }
+            }
+
             if (raw_wns < 0.0f && options.common.actions.buffer) {
                 startPhaseBudget(6u,
                                  /*ignore_global=*/!options.max_trials

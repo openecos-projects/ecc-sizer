@@ -22,6 +22,22 @@ EcoTransaction::EcoTransaction(odb::dbBlock* block) : block_(block) {
 EcoTransaction::~EcoTransaction() {
     rollback();
 }
+void EcoTransaction::preserveNetPinOrder(odb::dbNet* net) {
+    if (!active_ || !net || net->isSpecial() || net->getSigType().isSupply()) {
+        return;
+    }
+    const uint32_t id = net->getId();
+    if (preserved_net_orders_.contains(id)) {
+        return;
+    }
+    std::vector<odb::dbITerm*> order;
+    for (odb::dbITerm* it : net->getITerms()) {
+        order.push_back(it);
+    }
+    if (order.size() >= 2u) {
+        preserved_net_orders_.emplace(id, std::move(order));
+    }
+}
 void EcoTransaction::suspend() {
     if (!active_ || suspended_) {
         throw std::logic_error("ECO is not recording");
@@ -34,6 +50,7 @@ void EcoTransaction::commit() {
         throw std::logic_error("ECO is already closed");
     }
     odb::dbDatabase::commitEco(block_);
+    preserved_net_orders_.clear();
     active_ = false;
 }
 void EcoTransaction::rollback() {
@@ -44,6 +61,40 @@ void EcoTransaction::rollback() {
     // a second undo of the same journal during exception unwinding.
     active_ = false;
     odb::dbDatabase::undoEco(block_);
+
+    if (!preserved_net_orders_.empty()) {
+        for (const auto& [net_id, saved] : preserved_net_orders_) {
+            odb::dbNet* net = odb::dbNet::getValidNet(block_, net_id);
+            if (!net || saved.size() < 2u) {
+                continue;
+            }
+            std::vector<odb::dbITerm*> cur;
+            cur.reserve(saved.size());
+            for (odb::dbITerm* it : net->getITerms()) {
+                cur.push_back(it);
+            }
+            if (cur.size() != saved.size() || cur == saved) {
+                continue;
+            }
+            bool all_on_net = true;
+            for (odb::dbITerm* it : saved) {
+                if (!it || it->getNet() != net) {
+                    all_on_net = false;
+                    break;
+                }
+            }
+            if (!all_on_net) {
+                continue;
+            }
+            for (odb::dbITerm* it : saved) {
+                it->disconnect();
+            }
+            for (auto rit = saved.rbegin(); rit != saved.rend(); ++rit) {
+                (*rit)->connect(net);
+            }
+        }
+        preserved_net_orders_.clear();
+    }
 }
 
 static BufferInsertionResult failure(BufferInsertionStatus status,

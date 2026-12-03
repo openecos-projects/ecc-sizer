@@ -9,6 +9,12 @@
 #include <optional>
 #include <string>
 
+namespace est {
+class EstimateParasitics;
+} // namespace est
+namespace odb {
+class dbNet;
+} // namespace odb
 namespace rsz {
 class Resizer;
 } // namespace rsz
@@ -76,6 +82,13 @@ struct ConeOptRuntime : RepairRuntime {
     // observers never collide with bulk placement updates.
     std::function<void()> suspend_incremental_gr;
     std::function<void()> resume_incremental_gr;
+    // Fast local transactional evaluation hooks (suppresses GR dirty-net
+    // callbacks during speculative local Steiner-RC trials, and marks only
+    // accepted winner nets dirty before incremental GR commit).
+    est::EstimateParasitics* parasitics_estimator = nullptr;
+    std::function<void(bool)> set_local_eval_paused;
+    std::function<void(const std::vector<odb::dbNet*>&, bool)>
+        mark_nets_dirty_for_gr;
 };
 
 struct ConeOptResult {

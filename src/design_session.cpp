@@ -47,7 +47,16 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
     }
     ~GrMoveObserver() override { removeOwner(); }
 
+    void setPaused(bool paused) { paused_ = paused; }
+    void markInstsCreated() {
+        gr_clean_ = false;
+        insts_created_ = true;
+    }
+
     void inDbInstCreate(odb::dbInst* inst) override {
+        if (paused_) {
+            return;
+        }
         gr_clean_ = false;
         insts_created_ = true;
         if (inst) {
@@ -56,6 +65,9 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
     }
 
     void inDbInstDestroy(odb::dbInst* inst) override {
+        if (paused_) {
+            return;
+        }
         gr_clean_ = false;
         if (!inst) {
             return;
@@ -67,9 +79,17 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
         }
     }
 
-    void inDbPreMoveInst(odb::dbInst* inst) override { recordBaseline(inst); }
+    void inDbPreMoveInst(odb::dbInst* inst) override {
+        if (paused_) {
+            return;
+        }
+        recordBaseline(inst);
+    }
 
     void inDbPostMoveInst(odb::dbInst* inst) override {
+        if (paused_) {
+            return;
+        }
         gr_clean_ = false;
         if (!inst) {
             return;
@@ -81,12 +101,18 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
 
     void inDbInstSwapMasterBefore(odb::dbInst* inst,
                                   odb::dbMaster* new_master) override {
+        if (paused_) {
+            return;
+        }
         recordBaseline(inst);
         same_geom_swap_ =
             inst && mastersPinGeomIdentical(inst->getMaster(), new_master);
     }
 
     void inDbInstSwapMasterAfter(odb::dbInst* inst) override {
+        if (paused_) {
+            return;
+        }
         if (!inst) {
             return;
         }
@@ -105,6 +131,9 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
     }
 
     void inDbITermPreDisconnect(odb::dbITerm* iterm) override {
+        if (paused_) {
+            return;
+        }
         gr_clean_ = false;
         if (iterm) {
             if (auto* inst = iterm->getInst()) {
@@ -115,6 +144,9 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
     }
 
     void inDbITermPostConnect(odb::dbITerm* iterm) override {
+        if (paused_) {
+            return;
+        }
         gr_clean_ = false;
         if (iterm) {
             if (auto* inst = iterm->getInst()) {
@@ -306,6 +338,7 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
     grt::GlobalRouter* grouter_;
     const std::unordered_set<uint32_t>& skipped_clock_net_ids_;
     bool& gr_clean_;
+    bool paused_ = false;
     bool same_geom_swap_ = false;
     bool insts_created_ = false;
     std::unordered_set<uint32_t> watched_ids_;
@@ -883,6 +916,71 @@ void DesignSession::resumeIncrementalGr() {
     if (!incremental_gr_guard_) {
         incremental_gr_guard_ =
             std::make_unique<est::IncrementalParasiticsGuard>(estimator);
+    }
+}
+
+void DesignSession::setLocalEvalPaused(bool paused) {
+    if (gr_move_observer_) {
+        gr_move_observer_->setPaused(paused);
+    }
+    if (auto* estimator = design_->getOpenRoad()->getEstimateParasitics()) {
+        if (gr_initialized_) {
+            estimator->setIncrementalParasiticsEnabled(!paused);
+            if (paused) {
+                // CRITICAL: detach GlobalRouter's GRouteDbCbk during
+                // speculative local trials so destroying/reconnecting nets
+                // never erases pre-existing 3D GR routes or dirties grouter_!
+                if (auto* incr = estimator->getIncrementalGRT()) {
+                    delete incr;
+                    estimator->setIncrementalGRT(nullptr);
+                }
+            } else if (!estimator->getIncrementalGRT()) {
+                if (auto* router = design_->getGlobalRouter();
+                    router && block()) {
+                    estimator->setIncrementalGRT(
+                        new grt::IncrementalGRoute(router, block()));
+                }
+            }
+        }
+        if (gr_initialized_ || hasExtractedParasitics()) {
+            if (paused) {
+                estimator->removeDbCbkOwner();
+            } else if (auto* blk = block()) {
+                estimator->setDbCbkOwner(blk);
+            }
+        }
+    }
+}
+
+est::EstimateParasitics* DesignSession::parasiticsEstimator() const {
+    return design_ ? design_->getOpenRoad()->getEstimateParasitics() : nullptr;
+}
+
+void DesignSession::markNetsDirtyForIncrementalGr(
+    const std::vector<odb::dbNet*>& nets, bool created_instances) {
+    if (created_instances && gr_move_observer_) {
+        gr_move_observer_->markInstsCreated();
+    }
+    if (!inputs_.global_routing || hasExtractedParasitics() || !gr_initialized_) {
+        return;
+    }
+    auto* estimator = design_->getOpenRoad()->getEstimateParasitics();
+    auto* router = design_->getGlobalRouter();
+    if (!estimator || !router) {
+        return;
+    }
+    gr_clean_ = false;
+    std::unordered_set<odb::dbNet*> seen;
+    for (auto* net : nets) {
+        if (!net || net->isSpecial() || net->getSigType().isSupply() ||
+            net->getSigType() == odb::dbSigType::CLOCK ||
+            skipped_clock_net_ids_.contains(net->getId())) {
+            continue;
+        }
+        if (seen.insert(net).second) {
+            router->addDirtyNet(net);
+            estimator->parasiticsInvalid(net);
+        }
     }
 }
 

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "repair/area_recovery.h"
+#include "repair/local_cone_evaluator.h"
+#include "repair/repeater_tree_opt.h"
 #include "repair/sensitivity.h"
 #include "repair/cone_opt.h"
 #include "repair/setup_ops.h"
@@ -1633,6 +1635,910 @@ endmodule
     EXPECT_NE(std::string(block_->findInst("u_nand")->getMaster()->getName()),
               "NAND2_X1");
     EXPECT_NO_THROW(dp_.checkPlacement(false));
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+    db_network_->checkAxioms();
+}
+
+// Verify LocalConeEvaluator:
+//   (1) Speculative buffer insertion + sizing inside TrialScope updates local
+//       Steiner RC & live STA, then rolls back losslessly with zero dirty nets
+//       marked and exact pre-trial WNS/TNS restored.
+//   (2) tuneNeighborhood jointly upsizes a critical driver and downsizes a
+//       slack-rich heavy sibling inside TrialScope, then commits cleanly.
+TEST_F(SensitivitySizerTest, LocalConeEvaluatorRollbackAndNeighborhoodTuning) {
+    const std::string verilog = R"(
+module top(
+    input clk,
+    input a1, input a2,
+    output y_crit,
+    output y_easy0,
+    output y_easy1
+);
+  wire n_drv;
+  NAND2_X1 u_drv (.A1(a1), .A2(a2), .ZN(n_drv));
+  BUF_X2 u_crit (.A(n_drv), .Z(y_crit));
+  BUF_X16 u_easy0 (.A(n_drv), .Z(y_easy0));
+  BUF_X16 u_easy1 (.A(n_drv), .Z(y_easy1));
+endmodule
+)";
+    readInlineVerilog("local_cone_eval", verilog);
+    block_->findInst("u_drv")->setLocation(10000, 10000);
+    block_->findInst("u_crit")->setLocation(16000, 10000);
+    block_->findInst("u_easy0")->setLocation(16000, 12800);
+    block_->findInst("u_easy1")->setLocation(16000, 15600);
+    ecc::legalizeRepairPlacement(block_, &dp_);
+    block_->findInst("u_crit")->setPlacementStatus(
+        odb::dbPlacementStatus::FIRM);
+
+    dialPortSlack("y_crit", -0.09e-9f);
+    dialPortSlack("y_easy0", 0.40e-9f);
+    dialPortSlack("y_easy1", 0.40e-9f);
+    refreshTiming();
+
+    ecc::RepairCommonOptions common;
+    common.allow_sequential_resize = true;
+    ecc::detail::DesignAnalysis analysis(block_, sta_.get(), common,
+                                         runtime_.constraints);
+    ecc::detail::CellCandidates cells(analysis, sta_.get(), common);
+    ecc::IncrementalAbacus abacus;
+    ASSERT_TRUE(abacus.init(block_));
+
+    bool paused_state = false;
+    unsigned pause_calls = 0;
+    unsigned unpause_calls = 0;
+    unsigned dirty_commit_calls = 0;
+    std::vector<odb::dbNet*> last_dirty_nets;
+
+    ecc::LocalConeEvaluator evaluator(
+        block_, sta_.get(), &analysis, &cells, &abacus, &ep_, &common,
+        [&]() { refreshTiming(); },
+        [&](bool p) {
+            paused_state = p;
+            if (p) {
+                ++pause_calls;
+            } else {
+                ++unpause_calls;
+            }
+        },
+        [&](const std::vector<odb::dbNet*>& nets, bool /*created*/) {
+            ++dirty_commit_calls;
+            last_dirty_nets = nets;
+        });
+
+    ASSERT_TRUE(evaluator.canUseLocalSteinerRc());
+    auto* u_drv = block_->findInst("u_drv");
+    auto* u_crit = block_->findInst("u_crit");
+    auto* u_easy0 = block_->findInst("u_easy0");
+    auto* u_easy1 = block_->findInst("u_easy1");
+    auto* n_drv = block_->findNet("n_drv");
+    auto* crit_iterm = u_crit->findITerm("A");
+    ASSERT_NE(u_drv, nullptr);
+    ASSERT_NE(n_drv, nullptr);
+    ASSERT_NE(crit_iterm, nullptr);
+
+    const float pre_wns = float(sta_->worstSlack(sta::MinMax::max()));
+    const float pre_tns = float(sta_->totalNegativeSlack(sta::MinMax::max()));
+    auto* orig_drv_master = u_drv->getMaster();
+
+    // 1. Speculative buffer insertion + rollback must restore exact state.
+    {
+        ecc::LocalConeEvaluator::TrialScope trial(evaluator, {n_drv});
+        EXPECT_TRUE(paused_state);
+        ecc::BufferInsertionOptions bopt;
+        bopt.location = ecc::BufferLocation{13000, 10000};
+        bopt.buffer_name_prefix = "spec_buf";
+        bopt.net_name_prefix = "spec_net";
+        auto ins = ecc::OpenDbBufferInserter::insertBufferBeforeLoads(
+            n_drv, {crit_iterm}, lib_->findMaster("BUF_X4"), bopt);
+        ASSERT_TRUE(ins.ok());
+        trial.trackCreatedInst(ins.buffer);
+        trial.trackCreatedNet(ins.output_net);
+        ASSERT_TRUE(abacus.insertCell(ins.buffer, 13000, 10000));
+        trial.refreshLocal();
+        const auto m_trial = trial.measure({crit_iterm}, {});
+        EXPECT_TRUE(std::isfinite(m_trial.cone_worst_slack));
+        trial.rollback();
+    }
+    EXPECT_FALSE(paused_state);
+    EXPECT_EQ(pause_calls, 1u);
+    EXPECT_EQ(unpause_calls, 1u);
+    EXPECT_EQ(dirty_commit_calls, 0u);
+    EXPECT_EQ(u_drv->getMaster(), orig_drv_master);
+    EXPECT_EQ(block_->findNet("spec_net_0"), nullptr);
+    EXPECT_NEAR(float(sta_->worstSlack(sta::MinMax::max())), pre_wns, 1e-13f);
+    EXPECT_NEAR(float(sta_->totalNegativeSlack(sta::MinMax::max())), pre_tns,
+                1e-13f);
+    EXPECT_TRUE(abacus.verifyLegal());
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+
+    // 1b. tuneNeighborhood followed by rollback must also undo EVERY master
+    //     swap and EVERY Abacus cell displacement pixel-identically!
+    {
+        int drv_x0 = 0, drv_y0 = 0, e0_x0 = 0, e0_y0 = 0;
+        u_drv->getLocation(drv_x0, drv_y0);
+        u_easy0->getLocation(e0_x0, e0_y0);
+        auto* orig_e0_master = u_easy0->getMaster();
+        {
+            ecc::LocalConeEvaluator::TrialScope trial(evaluator, {n_drv});
+            ecc::LocalTuneOptions topts;
+            topts.check_hold = false;
+            topts.allow_downsize = true;
+            topts.max_rounds = 2;
+            const auto tstats = trial.tuneNeighborhood(
+                {u_drv, u_easy0, u_easy1}, {crit_iterm}, {}, topts);
+            EXPECT_GT(tstats.upsizes + tstats.downsizes, 0u);
+            trial.rollback();
+        }
+        int drv_x1 = 0, drv_y1 = 0, e0_x1 = 0, e0_y1 = 0;
+        u_drv->getLocation(drv_x1, drv_y1);
+        u_easy0->getLocation(e0_x1, e0_y1);
+        EXPECT_EQ(u_drv->getMaster(), orig_drv_master);
+        EXPECT_EQ(u_easy0->getMaster(), orig_e0_master);
+        EXPECT_EQ(drv_x1, drv_x0);
+        EXPECT_EQ(drv_y1, drv_y0);
+        EXPECT_EQ(e0_x1, e0_x0);
+        EXPECT_EQ(e0_y1, e0_y0);
+        EXPECT_TRUE(abacus.verifyLegal());
+        EXPECT_NO_THROW(dp_.checkPlacement(false));
+        EXPECT_NEAR(float(sta_->worstSlack(sta::MinMax::max())), pre_wns, 1e-13f);
+    }
+
+    // 2. Neighborhood coordinate tuning + commit must improve critical slack,
+    //    upsize u_drv, downsize heavy slack-rich siblings, and mark dirty nets.
+    {
+        ecc::LocalConeEvaluator::TrialScope trial(evaluator, {n_drv});
+        const auto before_m = trial.measure({crit_iterm}, {});
+        ecc::LocalTuneOptions topts;
+        topts.check_hold = false;
+        topts.allow_downsize = true;
+        topts.max_rounds = 4;
+        const auto tstats = trial.tuneNeighborhood(
+            {u_drv, u_easy0, u_easy1}, {crit_iterm}, {}, topts);
+        const auto after_m = trial.measure({crit_iterm}, {});
+        EXPECT_GT(tstats.upsizes + tstats.downsizes, 0u);
+        EXPECT_GT(after_m.cone_worst_slack, before_m.cone_worst_slack + 0.01e-9f);
+        EXPECT_GT(after_m.global_wns, before_m.global_wns + 0.01e-9f);
+        auto dirty = trial.commit();
+        EXPECT_FALSE(dirty.empty());
+    }
+    EXPECT_FALSE(paused_state);
+    EXPECT_EQ(dirty_commit_calls, 1u);
+    EXPECT_FALSE(last_dirty_nets.empty());
+    EXPECT_NE(u_drv->getMaster(), orig_drv_master);
+    EXPECT_LT(u_easy0->getMaster()->getWidth() + u_easy1->getMaster()->getWidth(),
+              2u * lib_->findMaster("BUF_X16")->getWidth());
+    EXPECT_TRUE(abacus.verifyLegal());
+    EXPECT_NO_THROW(dp_.checkPlacement(false));
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+    db_network_->checkAxioms();
+}
+
+// Verify RepeaterTreeOpt:
+//   (1) Atomically dissolves a 5-stage mixed BUF/INV serial daisy-chain feeding
+//       12 mixed-polarity leaves and collapses it into a balanced shallow
+//       polarity-exact tree (INV->INV / BUF->BUF / parallel 1-stage).
+//   (2) Atomically dissolves a redundant even-parity INV -> {INV_a, INV_b}
+//       chain with root co-upsize.
+//   (3) Preserves exact boolean polarity on every leaf, placement legality,
+//       and OpenDB/OpenSTA axioms.
+TEST_F(SensitivitySizerTest, RepeaterTreeOptFlattensMultiStageBufInvChain) {
+    const std::string verilog = R"(
+module top(
+    input clk,
+    input d_chain,
+    input a1, input a2,
+    output p0, output p1, output p2, output p3, output p4, output p5,
+    output p6, output p7, output p8, output p9, output q0, output q1,
+    output e0, output e1
+);
+  // Tree 1: 5-stage mixed BUF/INV serial chain with 10 positive + 2 inverted leaves.
+  wire c0, c1, c2, c3, c4, c5;
+  DFF_X1 u_ff (.D(d_chain), .CK(clk), .Q(c0));
+  BUF_X4 rb1 (.A(c0), .Z(c1));
+  BUF_X4 s0 (.A(c1), .Z(p0));
+  BUF_X4 s1 (.A(c1), .Z(p1));
+  INV_X4 ri2 (.A(c1), .ZN(c2));
+  BUF_X4 s_inv0 (.A(c2), .Z(q0));
+  BUF_X4 s_inv1 (.A(c2), .Z(q1));
+  INV_X4 ri3 (.A(c2), .ZN(c3));
+  BUF_X4 s2 (.A(c3), .Z(p2));
+  BUF_X4 s3 (.A(c3), .Z(p3));
+  BUF_X4 rb4 (.A(c3), .Z(c4));
+  BUF_X4 s4 (.A(c4), .Z(p4));
+  BUF_X4 s5 (.A(c4), .Z(p5));
+  BUF_X4 s6 (.A(c4), .Z(p6));
+  BUF_X4 rb5 (.A(c4), .Z(c5));
+  BUF_X4 s7 (.A(c5), .Z(p7));
+  BUF_X4 s8 (.A(c5), .Z(p8));
+  BUF_X4 s9 (.A(c5), .Z(p9));
+
+  // Tree 2: Redundant even-parity INV -> {INV_a, INV_b} tree.
+  wire m0, m1, m2a, m2b;
+  NAND2_X1 u_nand (.A1(a1), .A2(a2), .ZN(m0));
+  INV_X2 ei0 (.A(m0), .ZN(m1));
+  INV_X2 ei1a (.A(m1), .ZN(m2a));
+  INV_X2 ei1b (.A(m1), .ZN(m2b));
+  BUF_X2 el0 (.A(m2a), .Z(e0));
+  BUF_X2 el1 (.A(m2b), .Z(e1));
+endmodule
+)";
+    readInlineVerilog("repeater_tree_opt", verilog);
+    block_->findInst("u_ff")->setLocation(8000, 10000);
+    block_->findInst("rb1")->setLocation(12000, 10000);
+    block_->findInst("ri2")->setLocation(16000, 10000);
+    block_->findInst("ri3")->setLocation(20000, 10000);
+    block_->findInst("rb4")->setLocation(24000, 10000);
+    block_->findInst("rb5")->setLocation(28000, 10000);
+    block_->findInst("s0")->setLocation(12000, 12800);
+    block_->findInst("s1")->setLocation(14000, 12800);
+    block_->findInst("s_inv0")->setLocation(16000, 12800);
+    block_->findInst("s_inv1")->setLocation(18000, 12800);
+    block_->findInst("s2")->setLocation(20000, 12800);
+    block_->findInst("s3")->setLocation(22000, 12800);
+    block_->findInst("s4")->setLocation(24000, 12800);
+    block_->findInst("s5")->setLocation(26000, 12800);
+    block_->findInst("s6")->setLocation(28000, 12800);
+    block_->findInst("s7")->setLocation(30000, 12800);
+    block_->findInst("s8")->setLocation(32000, 12800);
+    block_->findInst("s9")->setLocation(34000, 12800);
+
+    block_->findInst("u_nand")->setLocation(8000, 20000);
+    block_->findInst("ei0")->setLocation(10000, 20000);
+    block_->findInst("ei1a")->setLocation(12000, 20000);
+    block_->findInst("ei1b")->setLocation(12000, 22800);
+    block_->findInst("el0")->setLocation(14000, 20000);
+    block_->findInst("el1")->setLocation(14000, 22800);
+    ecc::legalizeRepairPlacement(block_, &dp_);
+
+    for (const char* fixed_ld :
+         {"s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9",
+          "s_inv0", "s_inv1", "el0", "el1"}) {
+        block_->findInst(fixed_ld)->setPlacementStatus(
+            odb::dbPlacementStatus::FIRM);
+    }
+
+    dialPortSlack("p0", 0.05e-9f);
+    dialPortSlack("p1", 0.05e-9f);
+    dialPortSlack("q0", -0.04e-9f);
+    dialPortSlack("q1", -0.04e-9f);
+    dialPortSlack("p2", -0.05e-9f);
+    dialPortSlack("p3", -0.05e-9f);
+    dialPortSlack("p4", -0.09e-9f);
+    dialPortSlack("p5", -0.09e-9f);
+    dialPortSlack("p6", -0.09e-9f);
+    dialPortSlack("p7", -0.16e-9f);
+    dialPortSlack("p8", -0.16e-9f);
+    dialPortSlack("p9", -0.16e-9f);
+    dialPortSlack("e0", -0.10e-9f);
+    dialPortSlack("e1", -0.10e-9f);
+    refreshTiming();
+
+    ecc::RepairCommonOptions common;
+    common.allow_sequential_resize = true;
+    common.max_fanout = 6; // Force multi-level tree on Tree 1's 12 leaves!
+    ecc::detail::DesignAnalysis analysis(block_, sta_.get(), common,
+                                         runtime_.constraints);
+    ecc::detail::CellCandidates cells(analysis, sta_.get(), common);
+    ecc::IncrementalAbacus abacus;
+    ASSERT_TRUE(abacus.init(block_));
+
+    ecc::LocalConeEvaluator evaluator(
+        block_, sta_.get(), &analysis, &cells, &abacus, &ep_, &common,
+        [&]() { refreshTiming(); });
+
+    // Check extraction of Tree 1 (including mixed BUF/INV parity!).
+    auto tree1 = ecc::RepeaterTreeOpt::extractTree(
+        block_->findNet("c5"), sta_.get(), analysis, runtime_.constraints);
+    ASSERT_TRUE(tree1.has_value());
+    EXPECT_EQ(tree1->root_net, block_->findNet("c0"));
+    EXPECT_EQ(tree1->internal_repeaters.size(), 5u);
+    EXPECT_EQ(tree1->inv_count, 2u);
+    EXPECT_EQ(tree1->leaves.size(), 12u);
+    unsigned inv_leaf_cnt = 0;
+    for (const auto& lf : tree1->leaves) {
+        if (lf.inverted) {
+            ++inv_leaf_cnt;
+        }
+    }
+    EXPECT_EQ(inv_leaf_cnt, 2u);
+
+    const float pre_wns = float(sta_->worstSlack(sta::MinMax::max()));
+    const float pre_tns = float(sta_->totalNegativeSlack(sta::MinMax::max()));
+
+    ecc::RepeaterTreeOptOptions rt_opts;
+    rt_opts.max_fanout_per_repeater = 6u;
+    rt_opts.check_hold = false;
+    rt_opts.check_drv = false;
+    const auto rt_res = ecc::RepeaterTreeOpt::run(
+        evaluator, runtime_.constraints, [&]() { refreshTiming(); }, {},
+        rt_opts);
+
+    const float post_wns = float(sta_->worstSlack(sta::MinMax::max()));
+    const float post_tns = float(sta_->totalNegativeSlack(sta::MinMax::max()));
+
+    EXPECT_EQ(rt_res.trees_committed, 2u);
+    EXPECT_GT(post_wns, pre_wns + 0.045e-9f);
+    EXPECT_GT(post_tns, pre_tns + 0.20e-9f);
+    // All 5 old serial repeaters dissolved and Tree 2's 3 inverters dissolved!
+    EXPECT_EQ(block_->findInst("rb5"), nullptr);
+    EXPECT_EQ(block_->findInst("ei0"), nullptr);
+    EXPECT_EQ(block_->findInst("ei1a"), nullptr);
+    EXPECT_EQ(block_->findInst("ei1b"), nullptr);
+    // Re-extract Tree 1 and verify exact parity is preserved for all 12 leaves!
+    auto post_tree1 = ecc::RepeaterTreeOpt::extractTree(
+        block_->findNet("c0"), sta_.get(), analysis, runtime_.constraints);
+    ASSERT_TRUE(post_tree1.has_value());
+    EXPECT_EQ(post_tree1->leaves.size(), 12u);
+    EXPECT_LT(post_tree1->max_depth, 5u);
+    for (const auto& lf : post_tree1->leaves) {
+        const std::string iname = lf.iterm->getInst()->getName();
+        const bool expected_inv = (iname == "s_inv0" || iname == "s_inv1");
+        EXPECT_EQ(lf.inverted, expected_inv) << iname;
+    }
+
+    EXPECT_TRUE(abacus.verifyLegal());
+    EXPECT_NO_THROW(dp_.checkPlacement(false));
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+    db_network_->checkAxioms();
+}
+
+// Verify exact O(N) In-Place Polarity-Consistent BUF -> INV Tree Replacement DP:
+//   - Converts a 2-level BUF -> {BUF_a, BUF_b} tree into INV -> {INV_a, INV_b}
+//     in place with ZERO new nets, strict area reduction, strict WNS/TNS gain,
+//     and exact per-leaf boolean polarity invariance.
+TEST_F(SensitivitySizerTest, RepeaterTreeOptInPlaceBufToInvTreeDp) {
+    const std::string verilog = R"(
+module top(
+    input clk,
+    input d_in,
+    output y0, output y1, output y2, output y3, output y4, output y5
+);
+  wire n0, n1, n2a, n2b;
+  DFF_X1 u_ff (.D(d_in), .CK(clk), .Q(n0));
+  BUF_X4 b_root (.A(n0), .Z(n1));
+  BUF_X4 b_a (.A(n1), .Z(n2a));
+  BUF_X4 b_b (.A(n1), .Z(n2b));
+  BUF_X4 s0 (.A(n2a), .Z(y0));
+  BUF_X4 s1 (.A(n2a), .Z(y1));
+  BUF_X4 s2 (.A(n2a), .Z(y2));
+  BUF_X4 s3 (.A(n2b), .Z(y3));
+  BUF_X4 s4 (.A(n2b), .Z(y4));
+  BUF_X4 s5 (.A(n2b), .Z(y5));
+endmodule
+)";
+    readInlineVerilog("inplace_buf_to_inv_dp", verilog);
+    block_->findInst("u_ff")->setLocation(8000, 10000);
+    block_->findInst("b_root")->setLocation(14000, 10000);
+    block_->findInst("b_a")->setLocation(20000, 10000);
+    block_->findInst("b_b")->setLocation(20000, 15600);
+    block_->findInst("s0")->setLocation(26000, 10000);
+    block_->findInst("s1")->setLocation(28000, 10000);
+    block_->findInst("s2")->setLocation(30000, 10000);
+    block_->findInst("s3")->setLocation(26000, 15600);
+    block_->findInst("s4")->setLocation(28000, 15600);
+    block_->findInst("s5")->setLocation(30000, 15600);
+    ecc::legalizeRepairPlacement(block_, &dp_);
+    for (const char* fixed_ld : {"s0", "s1", "s2", "s3", "s4", "s5"}) {
+        block_->findInst(fixed_ld)->setPlacementStatus(
+            odb::dbPlacementStatus::FIRM);
+    }
+    for (const char* p : {"y0", "y1", "y2", "y3", "y4", "y5"}) {
+        dialPortSlack(p, -0.09e-9f);
+    }
+    refreshTiming();
+
+    ecc::RepairCommonOptions common;
+    common.allow_sequential_resize = true;
+    ecc::detail::DesignAnalysis analysis(block_, sta_.get(), common,
+                                         runtime_.constraints);
+    ecc::detail::CellCandidates cells(analysis, sta_.get(), common);
+    ecc::IncrementalAbacus abacus;
+    ASSERT_TRUE(abacus.init(block_));
+
+    ecc::LocalConeEvaluator evaluator(
+        block_, sta_.get(), &analysis, &cells, &abacus, &ep_, &common,
+        [&]() { refreshTiming(); });
+
+    const size_t pre_nets = block_->getNets().size();
+    const float pre_wns = float(sta_->worstSlack(sta::MinMax::max()));
+    const float pre_tns = float(sta_->totalNegativeSlack(sta::MinMax::max()));
+
+    // Isolate InPlacePolaritySwap alone.
+    ecc::RepeaterTreeOptOptions opts;
+    opts.enable_dissolve = false;
+    opts.enable_inplace_polarity_swap = true;
+    opts.enable_parallel_single = false;
+    opts.enable_balanced_inv_tree = false;
+    opts.enable_balanced_buf_tree = false;
+    opts.enable_dual_polarity_vg = false;
+    opts.enable_hierarchical_super_sink_dp = false;
+    opts.enable_critical_branch_bypass = false;
+    opts.check_hold = false;
+    opts.check_drv = false;
+
+    const auto rt_res = ecc::RepeaterTreeOpt::run(
+        evaluator, runtime_.constraints, [&]() { refreshTiming(); }, {}, opts);
+
+    const float post_wns = float(sta_->worstSlack(sta::MinMax::max()));
+    const float post_tns = float(sta_->totalNegativeSlack(sta::MinMax::max()));
+
+    EXPECT_EQ(rt_res.trees_committed, 1u);
+    EXPECT_EQ(rt_res.inplace_polarity_wins, 1u);
+    EXPECT_EQ(rt_res.net_repeater_delta, 0);
+    EXPECT_EQ(block_->getNets().size(), pre_nets);
+    EXPECT_GT(post_wns, pre_wns + 0.01e-9f);
+    EXPECT_GT(post_tns, pre_tns + 0.06e-9f);
+
+    auto post_tree = ecc::RepeaterTreeOpt::extractTree(
+        block_->findNet("n0"), sta_.get(), analysis, runtime_.constraints);
+    ASSERT_TRUE(post_tree.has_value());
+    EXPECT_EQ(post_tree->leaves.size(), 6u);
+    EXPECT_EQ(post_tree->inv_count, 3u);
+    for (const auto& lf : post_tree->leaves) {
+        EXPECT_FALSE(lf.inverted);
+    }
+
+    EXPECT_TRUE(abacus.verifyLegal());
+    EXPECT_NO_THROW(dp_.checkPlacement(false));
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+    db_network_->checkAxioms();
+}
+
+// Verify Joint (Driver Resize x Timing-Driven Multi-Topology Dual-Polarity VG-DP):
+// A weak NAND2_X1 root drives a critical sink + 5 slack-rich heavy BUF_X16 sinks
+// through a suboptimal 2-stage buffer chain. DualPolarityVgDp should jointly
+// upsize the root driver and isolate the non-critical heavy loads from the
+// critical sink, yielding strong WNS/TNS gain with exact polarity and legality.
+TEST_F(SensitivitySizerTest, DualPolarityVgJointDriverResizeAndTimingDrivenTopo) {
+    const std::string verilog = R"(
+module top(
+    input clk,
+    input a1, input a2,
+    output y_crit,
+    output y_nc0, output y_nc1, output y_nc2, output y_nc3, output y_nc4
+);
+  wire n0, n1, n2;
+  NAND2_X1 u_nand (.A1(a1), .A2(a2), .ZN(n0));
+  BUF_X2 b1 (.A(n0), .Z(n1));
+  BUF_X2 b2 (.A(n1), .Z(n2));
+  BUF_X16 s_nc0 (.A(n2), .Z(y_nc0));
+  BUF_X16 s_nc1 (.A(n2), .Z(y_nc1));
+  BUF_X16 s_nc2 (.A(n2), .Z(y_nc2));
+  BUF_X16 s_nc3 (.A(n2), .Z(y_nc3));
+  BUF_X16 s_nc4 (.A(n2), .Z(y_nc4));
+  BUF_X4 s_crit (.A(n2), .Z(y_crit));
+endmodule
+)";
+    readInlineVerilog("joint_driver_vg_dp", verilog);
+    block_->findInst("u_nand")->setLocation(8000, 10000);
+    block_->findInst("b1")->setLocation(12000, 10000);
+    block_->findInst("b2")->setLocation(16000, 10000);
+    block_->findInst("s_nc0")->setLocation(14000, 18000);
+    block_->findInst("s_nc1")->setLocation(18000, 18000);
+    block_->findInst("s_nc2")->setLocation(22000, 18000);
+    block_->findInst("s_nc3")->setLocation(26000, 18000);
+    block_->findInst("s_nc4")->setLocation(30000, 18000);
+    block_->findInst("s_crit")->setLocation(24000, 10000);
+    ecc::legalizeRepairPlacement(block_, &dp_);
+    for (const char* fixed_ld :
+         {"s_nc0", "s_nc1", "s_nc2", "s_nc3", "s_nc4", "s_crit"}) {
+        block_->findInst(fixed_ld)->setPlacementStatus(
+            odb::dbPlacementStatus::FIRM);
+    }
+    dialPortSlack("y_crit", -0.15e-9f);
+    for (const char* p : {"y_nc0", "y_nc1", "y_nc2", "y_nc3", "y_nc4"}) {
+        dialPortSlack(p, 0.25e-9f);
+    }
+    refreshTiming();
+
+    ecc::RepairCommonOptions common;
+    ecc::detail::DesignAnalysis analysis(block_, sta_.get(), common,
+                                         runtime_.constraints);
+    ecc::detail::CellCandidates cells(analysis, sta_.get(), common);
+    ecc::IncrementalAbacus abacus;
+    ASSERT_TRUE(abacus.init(block_));
+    ecc::LocalConeEvaluator evaluator(
+        block_, sta_.get(), &analysis, &cells, &abacus, &ep_, &common,
+        [&]() { refreshTiming(); });
+
+    auto* orig_root_m = block_->findInst("u_nand")->getMaster();
+    const float pre_wns = float(sta_->worstSlack(sta::MinMax::max()));
+
+    ecc::RepeaterTreeOptOptions opts;
+    opts.enable_dissolve = false;
+    opts.enable_inplace_polarity_swap = false;
+    opts.enable_parallel_single = false;
+    opts.enable_balanced_inv_tree = false;
+    opts.enable_balanced_buf_tree = false;
+    opts.enable_dual_polarity_vg = true;
+    opts.enable_hierarchical_super_sink_dp = false;
+    opts.enable_critical_branch_bypass = false;
+    opts.check_hold = false;
+    opts.check_drv = false;
+
+    const auto rt_res = ecc::RepeaterTreeOpt::run(
+        evaluator, runtime_.constraints, [&]() { refreshTiming(); }, {}, opts);
+
+    const float post_wns = float(sta_->worstSlack(sta::MinMax::max()));
+    EXPECT_EQ(rt_res.trees_committed, 1u);
+    EXPECT_EQ(rt_res.dual_pol_vg_wins, 1u);
+    EXPECT_GT(post_wns, pre_wns + 0.04e-9f);
+    // Root driver should have been jointly upsized from NAND2_X1!
+    EXPECT_NE(block_->findInst("u_nand")->getMaster(), orig_root_m);
+
+    auto post_tree = ecc::RepeaterTreeOpt::extractTree(
+        block_->findNet("n0"), sta_.get(), analysis, runtime_.constraints);
+    ASSERT_TRUE(post_tree.has_value());
+    EXPECT_EQ(post_tree->leaves.size(), 6u);
+    for (const auto& lf : post_tree->leaves) {
+        EXPECT_FALSE(lf.inverted);
+    }
+    EXPECT_TRUE(abacus.verifyLegal());
+    EXPECT_NO_THROW(dp_.checkPlacement(false));
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+    db_network_->checkAxioms();
+}
+
+// Verify Hierarchical Super-Sink Clustering -> Unified Joint Dual-Polarity VG-DP
+// on a large-fanout (48 leaves > 36) mixed-polarity 4-stage serial daisy-chain.
+TEST_F(SensitivitySizerTest, RepeaterTreeOptHierarchicalSuperSinkDpLargeFanout) {
+    std::string verilog = "module top(\n  input clk, input d_in";
+    for (int i = 0; i < 48; ++i) {
+        verilog += ", output y" + std::to_string(i);
+    }
+    verilog += "\n);\n";
+    verilog += "  wire n0, n1, n2, n3, n4;\n";
+    verilog += "  DFF_X1 u_ff (.D(d_in), .CK(clk), .Q(n0));\n";
+    verilog += "  BUF_X4 r1 (.A(n0), .Z(n1));\n";
+    verilog += "  INV_X4 r2 (.A(n1), .ZN(n2));\n";
+    verilog += "  INV_X4 r3 (.A(n2), .ZN(n3));\n";
+    verilog += "  BUF_X4 r4 (.A(n3), .Z(n4));\n";
+    // 10 positive leaves on n1, 8 inverted leaves on n2, 14 positive on n3,
+    // 16 positive (critical) on n4 -> 48 leaves total!
+    for (int i = 0; i < 48; ++i) {
+        const char* src = (i < 10) ? "n1" : (i < 18 ? "n2" : (i < 32 ? "n3" : "n4"));
+        verilog += "  BUF_X2 s" + std::to_string(i) + " (.A(" + src + "), .Z(y" +
+                   std::to_string(i) + "));\n";
+    }
+    verilog += "endmodule\n";
+
+    readInlineVerilog("super_sink_dp_48", verilog);
+    block_->findInst("u_ff")->setLocation(6000, 10000);
+    block_->findInst("r1")->setLocation(10000, 10000);
+    block_->findInst("r2")->setLocation(14000, 10000);
+    block_->findInst("r3")->setLocation(18000, 10000);
+    block_->findInst("r4")->setLocation(22000, 10000);
+    for (int i = 0; i < 48; ++i) {
+        auto* inst = block_->findInst(("s" + std::to_string(i)).c_str());
+        inst->setLocation(8000 + (i % 12) * 3000, 14000 + (i / 12) * 5600);
+    }
+    ecc::legalizeRepairPlacement(block_, &dp_);
+    for (int i = 0; i < 48; ++i) {
+        block_->findInst(("s" + std::to_string(i)).c_str())
+            ->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+        const float slk = (i >= 44) ? -0.18e-9f : (i >= 32 ? -0.10e-9f : 0.04e-9f);
+        dialPortSlack(("y" + std::to_string(i)).c_str(), slk);
+    }
+    refreshTiming();
+
+    ecc::RepairCommonOptions common;
+    common.allow_sequential_resize = true;
+    common.max_fanout = 12;
+    ecc::detail::DesignAnalysis analysis(block_, sta_.get(), common,
+                                         runtime_.constraints);
+    ecc::detail::CellCandidates cells(analysis, sta_.get(), common);
+    ecc::IncrementalAbacus abacus;
+    ASSERT_TRUE(abacus.init(block_));
+    ecc::LocalConeEvaluator evaluator(
+        block_, sta_.get(), &analysis, &cells, &abacus, &ep_, &common,
+        [&]() { refreshTiming(); });
+
+    const float pre_wns = float(sta_->worstSlack(sta::MinMax::max()));
+    const float pre_tns = float(sta_->totalNegativeSlack(sta::MinMax::max()));
+
+    ecc::RepeaterTreeOptOptions opts;
+    opts.max_fanout_per_repeater = 12u;
+    opts.max_net_buffer_growth_per_tree = 8;
+    opts.enable_dissolve = false;
+    opts.enable_inplace_polarity_swap = false;
+    opts.enable_parallel_single = false;
+    opts.enable_balanced_inv_tree = false;
+    opts.enable_balanced_buf_tree = false;
+    opts.enable_dual_polarity_vg = false;
+    opts.enable_hierarchical_super_sink_dp = true;
+    opts.enable_critical_branch_bypass = false;
+    opts.check_hold = false;
+    opts.check_drv = false;
+
+    const auto rt_res = ecc::RepeaterTreeOpt::run(
+        evaluator, runtime_.constraints, [&]() { refreshTiming(); }, {}, opts);
+
+    const float post_wns = float(sta_->worstSlack(sta::MinMax::max()));
+    const float post_tns = float(sta_->totalNegativeSlack(sta::MinMax::max()));
+
+    EXPECT_EQ(rt_res.trees_committed, 1u);
+    EXPECT_EQ(rt_res.super_sink_dp_wins, 1u);
+    EXPECT_GT(post_wns, pre_wns + 0.05e-9f);
+    EXPECT_GT(post_tns, pre_tns + 0.65e-9f);
+
+    auto post_tree = ecc::RepeaterTreeOpt::extractTree(
+        block_->findNet("n0"), sta_.get(), analysis, runtime_.constraints);
+    ASSERT_TRUE(post_tree.has_value());
+    EXPECT_EQ(post_tree->leaves.size(), 48u);
+    EXPECT_LT(post_tree->max_depth, 4u);
+    unsigned inv_cnt = 0;
+    for (const auto& lf : post_tree->leaves) {
+        const std::string nm = lf.iterm->getInst()->getName();
+        const int idx = std::stoi(nm.substr(1));
+        const bool exp_inv = (idx >= 10 && idx < 18);
+        EXPECT_EQ(lf.inverted, exp_inv) << nm;
+        if (lf.inverted) {
+            ++inv_cnt;
+        }
+    }
+    EXPECT_EQ(inv_cnt, 8u);
+    EXPECT_TRUE(abacus.verifyLegal());
+    EXPECT_NO_THROW(dp_.checkPlacement(false));
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+    db_network_->checkAxioms();
+}
+
+// Verify InPlacePolaritySwap direct-leaf re-tap unlock on a multi-tap serial
+// chain: b_root drives 2 direct leaves (d0, d1) PLUS b_child (4 leaves s0..s3).
+// Re-tapping d0/d1 onto root net n0 unlocks in-place b_root/b_child BUF->INV
+// conversion with ZERO new nets, exact polarity on all 6 leaves, and WNS gain.
+TEST_F(SensitivitySizerTest, RepeaterTreeOptInPlaceMultiTapRetapBufToInv) {
+    const std::string verilog = R"(
+module top(
+    input clk,
+    input d_in,
+    output yd0, output yd1,
+    output y0, output y1, output y2, output y3
+);
+  wire n0, n1, n2;
+  DFF_X2 u_ff (.D(d_in), .CK(clk), .Q(n0));
+  BUF_X4 b_root (.A(n0), .Z(n1));
+  BUF_X1 d0 (.A(n1), .Z(yd0));
+  BUF_X1 d1 (.A(n1), .Z(yd1));
+  BUF_X4 b_child (.A(n1), .Z(n2));
+  BUF_X4 s0 (.A(n2), .Z(y0));
+  BUF_X4 s1 (.A(n2), .Z(y1));
+  BUF_X4 s2 (.A(n2), .Z(y2));
+  BUF_X4 s3 (.A(n2), .Z(y3));
+endmodule
+)";
+    readInlineVerilog("inplace_multitap_retap", verilog);
+    block_->findInst("u_ff")->setLocation(8000, 10000);
+    block_->findInst("b_root")->setLocation(12000, 10000);
+    block_->findInst("d0")->setLocation(10000, 12800);
+    block_->findInst("d1")->setLocation(12000, 12800);
+    block_->findInst("b_child")->setLocation(18000, 10000);
+    block_->findInst("s0")->setLocation(22000, 10000);
+    block_->findInst("s1")->setLocation(24000, 10000);
+    block_->findInst("s2")->setLocation(22000, 12800);
+    block_->findInst("s3")->setLocation(24000, 12800);
+    ecc::legalizeRepairPlacement(block_, &dp_);
+    for (const char* fixed_ld : {"d0", "d1", "s0", "s1", "s2", "s3"}) {
+        block_->findInst(fixed_ld)->setPlacementStatus(
+            odb::dbPlacementStatus::FIRM);
+    }
+    dialPortSlack("yd0", 0.10e-9f);
+    dialPortSlack("yd1", 0.10e-9f);
+    for (const char* p : {"y0", "y1", "y2", "y3"}) {
+        dialPortSlack(p, -0.09e-9f);
+    }
+    refreshTiming();
+
+    ecc::RepairCommonOptions common;
+    common.allow_sequential_resize = true;
+    ecc::detail::DesignAnalysis analysis(block_, sta_.get(), common,
+                                         runtime_.constraints);
+    ecc::detail::CellCandidates cells(analysis, sta_.get(), common);
+    ecc::IncrementalAbacus abacus;
+    ASSERT_TRUE(abacus.init(block_));
+    ecc::LocalConeEvaluator evaluator(
+        block_, sta_.get(), &analysis, &cells, &abacus, &ep_, &common,
+        [&]() { refreshTiming(); });
+
+    const size_t pre_nets = block_->getNets().size();
+    const float pre_wns = float(sta_->worstSlack(sta::MinMax::max()));
+
+    ecc::RepeaterTreeOptOptions opts;
+    opts.enable_dissolve = false;
+    opts.enable_inplace_polarity_swap = true;
+    opts.enable_parallel_single = false;
+    opts.enable_balanced_inv_tree = false;
+    opts.enable_balanced_buf_tree = false;
+    opts.enable_dual_polarity_vg = false;
+    opts.enable_hierarchical_super_sink_dp = false;
+    opts.enable_critical_branch_bypass = false;
+    opts.check_hold = false;
+    opts.check_drv = false;
+
+    const auto rt_res = ecc::RepeaterTreeOpt::run(
+        evaluator, runtime_.constraints, [&]() { refreshTiming(); }, {}, opts);
+
+    const float post_wns = float(sta_->worstSlack(sta::MinMax::max()));
+    EXPECT_EQ(rt_res.trees_committed, 1u);
+    EXPECT_EQ(rt_res.inplace_polarity_wins, 1u);
+    EXPECT_EQ(rt_res.net_repeater_delta, 0);
+    EXPECT_EQ(block_->getNets().size(), pre_nets);
+    EXPECT_GT(post_wns, pre_wns + 0.01e-9f);
+
+    // d0 and d1 should be re-tapped to root net n0, and both repeaters should
+    // now be inverters with exact polarity on all 6 leaves!
+    EXPECT_EQ(block_->findInst("d0")->findITerm("A")->getNet(),
+              block_->findNet("n0"));
+    EXPECT_EQ(block_->findInst("d1")->findITerm("A")->getNet(),
+              block_->findNet("n0"));
+    auto post_tree = ecc::RepeaterTreeOpt::extractTree(
+        block_->findNet("n0"), sta_.get(), analysis, runtime_.constraints);
+    ASSERT_TRUE(post_tree.has_value());
+    EXPECT_EQ(post_tree->leaves.size(), 6u);
+    EXPECT_EQ(post_tree->inv_count, 2u);
+    for (const auto& lf : post_tree->leaves) {
+        EXPECT_FALSE(lf.inverted);
+    }
+    EXPECT_TRUE(abacus.verifyLegal());
+    EXPECT_NO_THROW(dp_.checkPlacement(false));
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+    db_network_->checkAxioms();
+}
+
+// Verify CriticalBranchBypass on a deep 4-stage serial repeater chain (40 leaves,
+// 36 non-critical + 4 critical buried at depth 4): detaches ONLY the 4 buried
+// critical leaves onto a fast-track bypass tapped from root_net, leaving all
+// existing repeaters and 36 non-critical leaves untouched, with huge WNS gain.
+TEST_F(SensitivitySizerTest, RepeaterTreeOptCriticalBranchBypassCutsDeepGiantChain) {
+    std::string verilog = "module top(\n  input clk, input d_in";
+    for (int i = 0; i < 40; ++i) {
+        verilog += ", output y" + std::to_string(i);
+    }
+    verilog += "\n);\n";
+    verilog += "  wire n0, n1, n2, n3, n4;\n";
+    verilog += "  DFF_X2 u_ff (.D(d_in), .CK(clk), .Q(n0));\n";
+    verilog += "  BUF_X4 r1 (.A(n0), .Z(n1));\n";
+    verilog += "  BUF_X4 r2 (.A(n1), .Z(n2));\n";
+    verilog += "  BUF_X4 r3 (.A(n2), .Z(n3));\n";
+    verilog += "  BUF_X4 r4 (.A(n3), .Z(n4));\n";
+    // 12 non-critical leaves on each of n1, n2, n3 (36 total) + 4 critical on n4!
+    for (int i = 0; i < 40; ++i) {
+        const char* src = (i < 12) ? "n1" : (i < 24 ? "n2" : (i < 36 ? "n3" : "n4"));
+        verilog += "  BUF_X2 s" + std::to_string(i) + " (.A(" + src + "), .Z(y" +
+                   std::to_string(i) + "));\n";
+    }
+    verilog += "endmodule\n";
+
+    readInlineVerilog("critical_branch_bypass_40", verilog);
+    block_->findInst("u_ff")->setLocation(6000, 10000);
+    block_->findInst("r1")->setLocation(12000, 10000);
+    block_->findInst("r2")->setLocation(18000, 10000);
+    block_->findInst("r3")->setLocation(24000, 10000);
+    block_->findInst("r4")->setLocation(30000, 10000);
+    for (int i = 0; i < 40; ++i) {
+        auto* inst = block_->findInst(("s" + std::to_string(i)).c_str());
+        inst->setLocation(10000 + (i % 10) * 3000, 14000 + (i / 10) * 5600);
+    }
+    ecc::legalizeRepairPlacement(block_, &dp_);
+    for (int i = 0; i < 40; ++i) {
+        block_->findInst(("s" + std::to_string(i)).c_str())
+            ->setPlacementStatus(odb::dbPlacementStatus::FIRM);
+        const float slk = (i >= 36) ? -0.22e-9f : 0.15e-9f;
+        dialPortSlack(("y" + std::to_string(i)).c_str(), slk);
+    }
+    refreshTiming();
+
+    ecc::RepairCommonOptions common;
+    common.allow_sequential_resize = true;
+    common.max_fanout = 16;
+    ecc::detail::DesignAnalysis analysis(block_, sta_.get(), common,
+                                         runtime_.constraints);
+    ecc::detail::CellCandidates cells(analysis, sta_.get(), common);
+    ecc::IncrementalAbacus abacus;
+    ASSERT_TRUE(abacus.init(block_));
+    ecc::LocalConeEvaluator evaluator(
+        block_, sta_.get(), &analysis, &cells, &abacus, &ep_, &common,
+        [&]() { refreshTiming(); });
+
+    const float pre_wns = float(sta_->worstSlack(sta::MinMax::max()));
+
+    ecc::RepeaterTreeOptOptions opts;
+    opts.max_fanout_per_repeater = 16u;
+    opts.enable_dissolve = false;
+    opts.enable_inplace_polarity_swap = false;
+    opts.enable_parallel_single = false;
+    opts.enable_balanced_inv_tree = false;
+    opts.enable_balanced_buf_tree = false;
+    opts.enable_dual_polarity_vg = false;
+    opts.enable_hierarchical_super_sink_dp = false;
+    opts.enable_critical_branch_bypass = true;
+    opts.check_hold = false;
+    opts.check_drv = false;
+
+    const auto rt_res = ecc::RepeaterTreeOpt::run(
+        evaluator, runtime_.constraints, [&]() { refreshTiming(); }, {}, opts);
+
+    const float post_wns = float(sta_->worstSlack(sta::MinMax::max()));
+    EXPECT_EQ(rt_res.trees_committed, 1u);
+    EXPECT_EQ(rt_res.critical_bypass_wins, 1u);
+    EXPECT_EQ(rt_res.removed_repeaters, 0u);
+    EXPECT_GT(post_wns, pre_wns + 0.08e-9f);
+
+    // All 4 original repeaters and all 36 non-critical leaves remain untouched!
+    for (const char* rn : {"r1", "r2", "r3", "r4"}) {
+        EXPECT_NE(block_->findInst(rn), nullptr);
+    }
+    for (int i = 0; i < 36; ++i) {
+        const char* exp_net = (i < 12) ? "n1" : (i < 24 ? "n2" : "n3");
+        EXPECT_EQ(block_->findInst(("s" + std::to_string(i)).c_str())
+                      ->findITerm("A")
+                      ->getNet(),
+                  block_->findNet(exp_net));
+    }
+    // Critical leaves s36..s39 must now be bypassed off n4 with exact polarity!
+    for (int i = 36; i < 40; ++i) {
+        EXPECT_NE(block_->findInst(("s" + std::to_string(i)).c_str())
+                      ->findITerm("A")
+                      ->getNet(),
+                  block_->findNet("n4"));
+    }
+    auto post_tree = ecc::RepeaterTreeOpt::extractTree(
+        block_->findNet("n0"), sta_.get(), analysis, runtime_.constraints);
+    ASSERT_TRUE(post_tree.has_value());
+    EXPECT_EQ(post_tree->leaves.size(), 40u);
+    for (const auto& lf : post_tree->leaves) {
+        EXPECT_FALSE(lf.inverted);
+    }
+    EXPECT_TRUE(abacus.verifyLegal());
+    EXPECT_NO_THROW(dp_.checkPlacement(false));
+    EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
+    db_network_->checkAxioms();
+}
+
+// Verify EcoTransaction::preserveNetPinOrder restores exact dbNet ITerm
+// linked-list order on rollback after OpenDB disconnect/connect mutations
+// (preventing FastRoute/FLUTE pin-order tie-breaking drift on rejected trials).
+TEST_F(SensitivitySizerTest, EcoTransactionPreservesNetPinOrderOnRollback) {
+    const std::string verilog = R"(
+module top(input clk, input d_in, output y0, output y1, output y2, output y3);
+  wire n0;
+  DFF_X2 u_ff (.D(d_in), .CK(clk), .Q(n0));
+  BUF_X2 s0 (.A(n0), .Z(y0));
+  BUF_X2 s1 (.A(n0), .Z(y1));
+  BUF_X2 s2 (.A(n0), .Z(y2));
+  BUF_X2 s3 (.A(n0), .Z(y3));
+endmodule
+)";
+    readInlineVerilog("eco_pin_order_rollback", verilog);
+    auto* n0 = block_->findNet("n0");
+    ASSERT_NE(n0, nullptr);
+
+    std::vector<odb::dbITerm*> before;
+    for (auto* it : n0->getITerms()) {
+        before.push_back(it);
+    }
+    ASSERT_EQ(before.size(), 5u);
+
+    {
+        ecc::EcoTransaction tx(block_);
+        tx.preserveNetPinOrder(n0);
+        // Disconnect and reconnect loads onto a temporary net, mimicking
+        // buffer insertion / pin-rewire trials that get rolled back.
+        auto* tmp_net = odb::dbNet::create(block_, "tmp_rollback_net");
+        for (const char* nm : {"s0", "s1", "s2"}) {
+            auto* pin = block_->findInst(nm)->findITerm("A");
+            pin->disconnect();
+            pin->connect(tmp_net);
+        }
+        tx.rollback();
+    }
+
+    std::vector<odb::dbITerm*> after;
+    for (auto* it : n0->getITerms()) {
+        after.push_back(it);
+    }
+    EXPECT_EQ(after, before);
+    EXPECT_EQ(block_->findNet("tmp_rollback_net"), nullptr);
     EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
     db_network_->checkAxioms();
 }
