@@ -40,11 +40,17 @@ struct RepeaterTreeOptOptions {
     float min_local_gain_gr_mode = -1.0f;
     float min_gr_gain = -1.0f;
     unsigned max_gr_rollbacks = 4;
-    int max_net_buffer_growth_per_tree = 4;
-    int max_net_buffer_growth_depth1 = 0;
-    int max_net_buffer_growth_depth2 = 0;
-    int max_total_net_buffer_growth = 10;
-    double time_budget_sec = 45.0;
+    int max_net_buffer_growth_per_tree = 12;
+    int max_net_buffer_growth_depth1 = 8;
+    int max_net_buffer_growth_depth2 = 8;
+    // < 0 => physically governed by local placement density & gain/ROI gates
+    // (no arbitrary global repeater-count quota).
+    int max_total_net_buffer_growth = -1;
+    // Deterministic stagnation stop after sweeping the primary WNS band
+    // (0 => disabled; wall-clock budgets are disabled by default for 100%
+    // load-independent reproducibility).
+    unsigned max_consecutive_misses = 28;
+    double time_budget_sec = 0.0;
     bool enable_dissolve = true;
     bool enable_inplace_polarity_swap = true;
     bool enable_parallel_single = true;

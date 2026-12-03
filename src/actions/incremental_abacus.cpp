@@ -1313,6 +1313,31 @@ double IncrementalAbacus::averageSubrowUtilization() const {
     return cap > 0 ? double(used) / double(cap) : 0.0;
 }
 
+double IncrementalAbacus::quantileSubrowUtilization(double quantile) const {
+    if (!active_ || subrows_.empty()) {
+        return 0.0;
+    }
+    std::vector<double> utils;
+    utils.reserve(subrows_.size());
+    for (const auto& sr : subrows_) {
+        const int cap = sr.sx_max - sr.sx_min;
+        if (cap >= 8) {
+            utils.push_back(
+                std::clamp(double(sr.used_sites) / double(cap), 0.0, 1.0));
+        }
+    }
+    if (utils.empty()) {
+        return averageSubrowUtilization();
+    }
+    const double q = std::clamp(quantile, 0.0, 1.0);
+    const size_t idx = std::min<size_t>(
+        utils.size() - 1,
+        static_cast<size_t>(std::floor(q * double(utils.size() - 1) + 0.5)));
+    std::nth_element(utils.begin(), utils.begin() + static_cast<ptrdiff_t>(idx),
+                     utils.end());
+    return utils[idx];
+}
+
 double IncrementalAbacus::localDensityAt(int x_dbu, int y_dbu, int half_w_dbu,
                                          int half_h_rows) const {
     if (!active_ || site_w_ <= 0 || site_h_ <= 0 || num_rows_ <= 0) {
@@ -1474,6 +1499,39 @@ bool IncrementalAbacus::findLowDensityTarget(int target_x_dbu, int target_y_dbu,
         }
     }
     return found;
+}
+
+IncrementalAbacus::PlacementFeasibility
+IncrementalAbacus::queryBufferSite(int x_dbu, int y_dbu, int cell_w_dbu,
+                                   int search_radius_dbu,
+                                   double max_local_density) const {
+    PlacementFeasibility res;
+    res.wire_pass_ok = true;
+    res.snapped_x = x_dbu;
+    res.snapped_y = y_dbu;
+    if (!active_ || site_w_ <= 0 || site_h_ <= 0 || num_rows_ <= 0) {
+        res.place_buf_ok = true;
+        return res;
+    }
+    const int eff_w = std::max(site_w_, cell_w_dbu);
+    const int dens_hw = std::max(3 * site_h_, 4 * eff_w);
+    const double raw_d = localDensityAt(x_dbu, y_dbu, dens_hw, 2);
+    res.local_density = raw_d;
+
+    int sx = x_dbu;
+    int sy = y_dbu;
+    const int eff_rad = std::max(2 * site_h_, search_radius_dbu);
+    if (!findLowDensityTarget(x_dbu, y_dbu, eff_w, eff_rad, max_local_density,
+                              sx, sy)) {
+        res.place_buf_ok = false;
+        return res;
+    }
+    const double snapped_d = localDensityAt(sx, sy, dens_hw, 2);
+    res.snapped_x = sx;
+    res.snapped_y = sy;
+    res.local_density = snapped_d;
+    res.place_buf_ok = (snapped_d <= max_local_density);
+    return res;
 }
 
 } // namespace ecc

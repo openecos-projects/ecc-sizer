@@ -7,6 +7,7 @@
 #include "actions/netlist.h"
 #include <span>
 
+#include <functional>
 #include <limits>
 #include <string>
 #include <vector>
@@ -38,6 +39,10 @@ struct DualPolarityLoad {
     float required_slack = 0.0f;
     float required_rise = std::numeric_limits<float>::quiet_NaN();
     float required_fall = std::numeric_limits<float>::quiet_NaN();
+    // Downstream 1-hop NLDM delay recovery unlocked once at least one repeater
+    // shields this load from an overloaded high-slew root net (credited once).
+    float buffered_slew_bonus_rise = 0.0f;
+    float buffered_slew_bonus_fall = 0.0f;
     bool inverted = false;
 };
 
@@ -99,6 +104,11 @@ struct DualPolarityVgInput {
     int max_wire_step_dbu = 0;
     // < 0 => auto-derived as 1.5 * ref_input_cap.
     float min_exposed_cap_margin = -1.0f;
+    // Optional dual-state spatial feasibility callback: returns true and fills
+    // (out_x, out_y) when a repeater may legally be placed near (x, y); returns
+    // false in dense hotspots while still allowing wire-only DP states through.
+    std::function<bool(int x, int y, int& out_x, int& out_y)>
+        resolve_buffer_site;
     std::vector<DualPolarityLoad> loads;
     std::vector<DualPolarityRepeater> repeaters;
 };

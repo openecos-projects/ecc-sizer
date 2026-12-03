@@ -516,6 +516,397 @@ LocalConeMetrics LocalConeEvaluator::measureCone(
     return m;
 }
 
+FrozenConeBoundary LocalConeEvaluator::snapshotConeBoundary(
+    const std::vector<odb::dbITerm*>& watched_iterms,
+    const std::vector<odb::dbBTerm*>& watched_bterms,
+    const std::vector<odb::dbNet*>& fanin_orig_nets,
+    bool ensure_requireds, odb::dbInst* root_exclude_inst) const {
+    FrozenConeBoundary out;
+    if (!sta_ || !sta_->graph()) {
+        return out;
+    }
+    if (ensure_requireds) {
+        sta_->updateTiming(false);
+        sta_->findRequireds();
+    }
+    out.ref_global_wns = float(sta_->worstSlack(sta::MinMax::max()));
+    out.ref_global_tns = float(sta_->totalNegativeSlack(sta::MinMax::max()));
+    out.ref_global_hold_wns = float(sta_->worstSlack(sta::MinMax::min()));
+
+    auto* network = sta_->getDbNetwork();
+    auto* graph = sta_->graph();
+    const auto& scenes = sta_->scenes();
+    const sta::Scene* cmd_scene = sta_->cmdScene();
+    const size_t ap_max =
+        cmd_scene ? cmd_scene->dcalcAnalysisPtIndex(sta::MinMax::max()) : 0u;
+
+    std::unordered_set<sta::Vertex*> seen_v;
+    seen_v.reserve(watched_iterms.size() + watched_bterms.size() + 16);
+
+    auto buildPinReq = [&](sta::Vertex* cand_v)
+        -> std::optional<FrozenConeBoundary::PinReq> {
+        if (!cand_v) {
+            return std::nullopt;
+        }
+        FrozenConeBoundary::PinReq pr;
+        pr.vertex = cand_v;
+        const float smax_r = float(sta_->slack(
+            cand_v, sta::RiseFallBoth::rise(), scenes, sta::MinMax::max()));
+        const float smax_f = float(sta_->slack(
+            cand_v, sta::RiseFallBoth::fall(), scenes, sta::MinMax::max()));
+        const float amax_r = float(sta_->arrival(
+            cand_v, sta::RiseFallBoth::rise(), scenes, sta::MinMax::max()));
+        const float amax_f = float(sta_->arrival(
+            cand_v, sta::RiseFallBoth::fall(), scenes, sta::MinMax::max()));
+        if (std::isfinite(smax_r) && std::abs(smax_r) < 1.0e18f &&
+            std::isfinite(amax_r) && std::abs(amax_r) < 1.0e18f) {
+            pr.orig_slk_max_r = smax_r;
+            pr.orig_arr_max_r = amax_r;
+        }
+        if (std::isfinite(smax_f) && std::abs(smax_f) < 1.0e18f &&
+            std::isfinite(amax_f) && std::abs(amax_f) < 1.0e18f) {
+            pr.orig_slk_max_f = smax_f;
+            pr.orig_arr_max_f = amax_f;
+        }
+
+        const float smin_r = float(sta_->slack(
+            cand_v, sta::RiseFallBoth::rise(), scenes, sta::MinMax::min()));
+        const float smin_f = float(sta_->slack(
+            cand_v, sta::RiseFallBoth::fall(), scenes, sta::MinMax::min()));
+        const float amin_r = float(sta_->arrival(
+            cand_v, sta::RiseFallBoth::rise(), scenes, sta::MinMax::min()));
+        const float amin_f = float(sta_->arrival(
+            cand_v, sta::RiseFallBoth::fall(), scenes, sta::MinMax::min()));
+        if (std::isfinite(smin_r) && std::abs(smin_r) < 1.0e18f &&
+            std::isfinite(amin_r) && std::abs(amin_r) < 1.0e18f) {
+            pr.orig_slk_min_r = smin_r;
+            pr.orig_arr_min_r = amin_r;
+        }
+        if (std::isfinite(smin_f) && std::abs(smin_f) < 1.0e18f &&
+            std::isfinite(amin_f) && std::abs(amin_f) < 1.0e18f) {
+            pr.orig_slk_min_f = smin_f;
+            pr.orig_arr_min_f = amin_f;
+        }
+        if (!std::isfinite(pr.orig_slk_max_r) &&
+            !std::isfinite(pr.orig_slk_max_f) &&
+            !std::isfinite(pr.orig_slk_min_r) &&
+            !std::isfinite(pr.orig_slk_min_f)) {
+            return std::nullopt;
+        }
+
+        // Capture the worst outgoing combinational gate arc from cand_v per
+        // input transition so measureFrozenCone captures exact 1-hop NLDM
+        // slew-to-delay propagation AT cand_v without multi-input masking!
+        if (cmd_scene) {
+            float best_to_slk_r = std::numeric_limits<float>::infinity();
+            float best_to_slk_f = std::numeric_limits<float>::infinity();
+            sta::VertexOutEdgeIterator e_it(cand_v, graph);
+            while (e_it.hasNext()) {
+                sta::Edge* edge = e_it.next();
+                if (!edge || edge->isWire() || edge->role()->isTimingCheck()) {
+                    continue;
+                }
+                sta::Vertex* to_v = edge->to(graph);
+                const auto* aset = edge->timingArcSet();
+                if (!to_v || !aset) {
+                    continue;
+                }
+                for (const auto* arc : aset->arcs()) {
+                    if (!arc || !arc->fromEdge() || !arc->toEdge()) {
+                        continue;
+                    }
+                    const auto* in_rf = arc->fromEdge()->asRiseFall();
+                    const auto* out_rf = arc->toEdge()->asRiseFall();
+                    if (!in_rf || !out_rf) {
+                        continue;
+                    }
+                    const float d0 =
+                        float(graph->arcDelay(edge, arc, ap_max));
+                    if (!std::isfinite(d0)) {
+                        continue;
+                    }
+                    const float to_slk = float(sta_->slack(
+                        to_v, out_rf->asRiseFallBoth(), scenes,
+                        sta::MinMax::max()));
+                    if (!std::isfinite(to_slk) || std::abs(to_slk) > 1.0e18f) {
+                        continue;
+                    }
+                    if (in_rf == sta::RiseFall::rise()) {
+                        if (to_slk < best_to_slk_r) {
+                            best_to_slk_r = to_slk;
+                            pr.crit_out_r = {edge, arc, to_v, ap_max, d0};
+                        }
+                    } else {
+                        if (to_slk < best_to_slk_f) {
+                            best_to_slk_f = to_slk;
+                            pr.crit_out_f = {edge, arc, to_v, ap_max, d0};
+                        }
+                    }
+                }
+            }
+        }
+        return pr;
+    };
+
+    auto appendPin = [&](const sta::Pin* pin,
+                         std::vector<FrozenConeBoundary::PinReq>& dst) {
+        if (!pin) {
+            return;
+        }
+        sta::Vertex *v = nullptr, *bv = nullptr;
+        graph->pinVertices(pin, v, bv);
+        for (sta::Vertex* cand_v : {v, bv}) {
+            if (!cand_v || !seen_v.insert(cand_v).second) {
+                continue;
+            }
+            if (auto pr = buildPinReq(cand_v)) {
+                dst.push_back(*pr);
+            }
+        }
+    };
+
+    for (auto* it : watched_iterms) {
+        if (it && !it->getSigType().isSupply() &&
+            it->getSigType() != odb::dbSigType::CLOCK) {
+            appendPin(network->dbToSta(it), out.pins);
+        }
+    }
+    for (auto* bt : watched_bterms) {
+        if (bt) {
+            appendPin(network->dbToSta(bt), out.pins);
+        }
+    }
+
+    // Track true upstream fanin siblings in a SEPARATE guard list so sibling
+    // slacks never mask cone_worst_slack (d_cone = 0), while still protecting
+    // global_wns if root upsizing overloads a critical fanin net!
+    unsigned fanin_sibs = 0;
+    for (auto* fn : fanin_orig_nets) {
+        if (!fn || !isManagedSignalNet(fn) || fanin_sibs >= 16u) {
+            continue;
+        }
+        for (auto* fit : fn->getITerms()) {
+            if (fit && fit->getIoType() == odb::dbIoType::INPUT &&
+                fit->getInst() != root_exclude_inst) {
+                appendPin(network->dbToSta(fit), out.fanin_guards);
+                if (++fanin_sibs >= 16u) {
+                    break;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+LocalConeMetrics LocalConeEvaluator::measureFrozenCone(
+    const FrozenConeBoundary& boundary,
+    const std::vector<odb::dbNet*>& local_nets) const {
+    LocalConeMetrics m;
+    if (!sta_ || !sta_->graph()) {
+        return m;
+    }
+    m.global_wns = boundary.ref_global_wns;
+    m.global_tns = boundary.ref_global_tns;
+    m.global_hold_wns = boundary.ref_global_hold_wns;
+
+    auto* graph = sta_->graph();
+    const auto& scenes = sta_->scenes();
+
+    auto evalSetupPin = [&](const FrozenConeBoundary::PinReq& pr) -> float {
+        float setup_s = std::numeric_limits<float>::infinity();
+        if (std::isfinite(pr.orig_slk_max_r)) {
+            const float ar = float(sta_->arrival(
+                pr.vertex, sta::RiseFallBoth::rise(), scenes,
+                sta::MinMax::max()));
+            if (std::isfinite(ar) && std::abs(ar) < 1.0e18f) {
+                float d_sink_delta = 0.0f;
+                if (pr.crit_out_r.edge && pr.crit_out_r.arc &&
+                    pr.crit_out_r.to_vertex) {
+                    // Trigger level-bounded forward arrival through to_vertex
+                    // so graph->arcDelay reflects pr.vertex's live slew!
+                    (void)sta_->arrival(
+                        pr.crit_out_r.to_vertex,
+                        sta::RiseFallBoth::riseFall(), scenes,
+                        sta::MinMax::max());
+                    const float d_live = float(graph->arcDelay(
+                        pr.crit_out_r.edge, pr.crit_out_r.arc,
+                        pr.crit_out_r.ap_index));
+                    if (std::isfinite(d_live)) {
+                        d_sink_delta = pr.crit_out_r.orig_delay - d_live;
+                    }
+                }
+                setup_s = std::min(
+                    setup_s,
+                    pr.orig_slk_max_r + (pr.orig_arr_max_r - ar) +
+                        d_sink_delta);
+            }
+        }
+        if (std::isfinite(pr.orig_slk_max_f)) {
+            const float af = float(sta_->arrival(
+                pr.vertex, sta::RiseFallBoth::fall(), scenes,
+                sta::MinMax::max()));
+            if (std::isfinite(af) && std::abs(af) < 1.0e18f) {
+                float d_sink_delta = 0.0f;
+                if (pr.crit_out_f.edge && pr.crit_out_f.arc &&
+                    pr.crit_out_f.to_vertex) {
+                    (void)sta_->arrival(
+                        pr.crit_out_f.to_vertex,
+                        sta::RiseFallBoth::riseFall(), scenes,
+                        sta::MinMax::max());
+                    const float d_live = float(graph->arcDelay(
+                        pr.crit_out_f.edge, pr.crit_out_f.arc,
+                        pr.crit_out_f.ap_index));
+                    if (std::isfinite(d_live)) {
+                        d_sink_delta = pr.crit_out_f.orig_delay - d_live;
+                    }
+                }
+                setup_s = std::min(
+                    setup_s,
+                    pr.orig_slk_max_f + (pr.orig_arr_max_f - af) +
+                        d_sink_delta);
+            }
+        }
+        return setup_s;
+    };
+
+    float cone_hold_worst = std::numeric_limits<float>::infinity();
+    for (const auto& pr : boundary.pins) {
+        if (!pr.vertex) {
+            continue;
+        }
+        const float setup_s = evalSetupPin(pr);
+        if (std::isfinite(setup_s)) {
+            m.cone_worst_slack = std::min(m.cone_worst_slack, setup_s);
+            if (setup_s < 0.0f) {
+                m.cone_tns += setup_s;
+            }
+        }
+        if (std::isfinite(pr.orig_slk_min_r)) {
+            const float ar_min = float(sta_->arrival(
+                pr.vertex, sta::RiseFallBoth::rise(), scenes,
+                sta::MinMax::min()));
+            if (std::isfinite(ar_min) && std::abs(ar_min) < 1.0e18f) {
+                cone_hold_worst = std::min(
+                    cone_hold_worst,
+                    pr.orig_slk_min_r + (ar_min - pr.orig_arr_min_r));
+            }
+        }
+        if (std::isfinite(pr.orig_slk_min_f)) {
+            const float af_min = float(sta_->arrival(
+                pr.vertex, sta::RiseFallBoth::fall(), scenes,
+                sta::MinMax::min()));
+            if (std::isfinite(af_min) && std::abs(af_min) < 1.0e18f) {
+                cone_hold_worst = std::min(
+                    cone_hold_worst,
+                    pr.orig_slk_min_f + (af_min - pr.orig_arr_min_f));
+            }
+        }
+    }
+    if (!std::isfinite(m.cone_worst_slack)) {
+        m.cone_worst_slack = boundary.ref_global_wns;
+    }
+    if (std::isfinite(m.cone_worst_slack)) {
+        m.global_wns = std::min(boundary.ref_global_wns, m.cone_worst_slack);
+    }
+    for (const auto& fg : boundary.fanin_guards) {
+        if (fg.vertex) {
+            const float fg_s = evalSetupPin(fg);
+            if (std::isfinite(fg_s)) {
+                m.global_wns = std::min(m.global_wns, fg_s);
+            }
+        }
+    }
+    if (std::isfinite(cone_hold_worst)) {
+        m.global_hold_wns =
+            std::min(boundary.ref_global_hold_wns, cone_hold_worst);
+    }
+
+    auto* network = sta_->getDbNetwork();
+    const float max_fanout_opt =
+        (common_ && common_->max_fanout > 0) ? float(common_->max_fanout)
+                                             : 20.0f;
+    std::unordered_set<odb::dbNet*> seen_nets;
+    for (auto* net : local_nets) {
+        if (!isManagedSignalNet(net) || !seen_nets.insert(net).second) {
+            continue;
+        }
+        auto check_pin_slew = [&](const sta::Pin* pin) {
+            if (!pin) {
+                return;
+            }
+            sta::Slew slew;
+            const sta::RiseFall* rf = nullptr;
+            const sta::Scene* scene = nullptr;
+            float limit = 0.0f;
+            float slack = 0.0f;
+            sta_->checkSlew(pin, scenes, sta::MinMax::max(), false, slew, limit,
+                            slack, rf, scene);
+            if (scene && limit > 0.0f && std::isfinite(limit)) {
+                m.worst_slew_ratio =
+                    std::max(m.worst_slew_ratio, float(slew) / limit);
+                if (slack < 0.0f) {
+                    ++m.local_slew_vios;
+                }
+            }
+        };
+
+        auto* driver_iterm = findNetDriverITerm(net);
+        unsigned load_count = 0;
+        for (auto* iterm : net->getITerms()) {
+            if (iterm == driver_iterm) {
+                continue;
+            }
+            if (iterm->getIoType() == odb::dbIoType::INPUT ||
+                iterm->getIoType() == odb::dbIoType::INOUT) {
+                ++load_count;
+                check_pin_slew(network->dbToSta(iterm));
+            }
+        }
+        for (auto* bterm : net->getBTerms()) {
+            if (bterm->getIoType() == odb::dbIoType::OUTPUT ||
+                bterm->getIoType() == odb::dbIoType::INOUT) {
+                ++load_count;
+                check_pin_slew(network->dbToSta(bterm));
+            }
+        }
+
+        if (driver_iterm) {
+            auto* drvr_pin = network->dbToSta(driver_iterm);
+            check_pin_slew(drvr_pin);
+
+            const sta::RiseFall* rf = nullptr;
+            const sta::Scene* scene = nullptr;
+            float cap = 0.0f;
+            float cap_limit = 0.0f;
+            float cap_slack = 0.0f;
+            sta_->checkCapacitance(drvr_pin, scenes, sta::MinMax::max(), cap,
+                                   cap_limit, cap_slack, rf, scene);
+            if (scene && cap_limit > 0.0f && std::isfinite(cap_limit)) {
+                m.worst_cap_ratio =
+                    std::max(m.worst_cap_ratio, cap / cap_limit);
+                if (sta::fuzzyLess(cap_slack, 0.0f)) {
+                    ++m.local_cap_vios;
+                }
+            }
+
+            float fo = 0.0f;
+            float fo_limit = 0.0f;
+            float fo_slack = 0.0f;
+            sta_->checkFanout(drvr_pin, sta_->cmdMode(), sta::MinMax::max(), fo,
+                              fo_limit, fo_slack);
+            float fo_ratio = float(load_count) / max_fanout_opt;
+            if (fo_limit > 0.0f && std::isfinite(fo_limit)) {
+                fo_ratio = std::max(fo_ratio, fo / fo_limit);
+            }
+            m.worst_fanout_ratio = std::max(m.worst_fanout_ratio, fo_ratio);
+            if (fo_ratio > 1.0f || fo_slack < 0.0f) {
+                ++m.local_fanout_vios;
+            }
+        }
+    }
+    return m;
+}
+
 LocalConeEvaluator::TrialScope::TrialScope(
     LocalConeEvaluator& eval, const std::vector<odb::dbNet*>& initial_orig_nets,
     bool pause_gr_observers)
@@ -637,6 +1028,13 @@ LocalConeMetrics LocalConeEvaluator::TrialScope::measure(
     const std::vector<odb::dbNet*>& extra_nets) const {
     return eval_.measureCone(watched_iterms, watched_bterms,
                              collectLiveTrackedNets(extra_nets));
+}
+
+LocalConeMetrics LocalConeEvaluator::TrialScope::measureFrozen(
+    const FrozenConeBoundary& boundary,
+    const std::vector<odb::dbNet*>& extra_nets) const {
+    return eval_.measureFrozenCone(boundary,
+                                   collectLiveTrackedNets(extra_nets));
 }
 
 LocalTuneStats LocalConeEvaluator::TrialScope::tuneNeighborhood(

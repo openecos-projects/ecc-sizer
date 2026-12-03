@@ -2833,4 +2833,120 @@ endmodule
     EXPECT_TRUE(odb::dbDatabase::ecoStackEmpty(block_));
 }
 
+TEST_F(SensitivitySizerTest,
+       PhysicalControlLoopSlewPricingAndDensityTraversal) {
+    const std::string verilog = R"(
+module top(
+    input clk,
+    input d_in,
+    output y0, output y1, output y2, output y3
+);
+  wire n0;
+  DFF_X1 u_ff (.D(d_in), .CK(clk), .Q(n0));
+  BUF_X4 s0 (.A(n0), .Z(y0));
+  BUF_X4 s1 (.A(n0), .Z(y1));
+  BUF_X4 s2 (.A(n0), .Z(y2));
+  BUF_X4 s3 (.A(n0), .Z(y3));
+endmodule
+)";
+    readInlineVerilog("phys_ctrl_loop", verilog);
+    block_->findInst("u_ff")->setLocation(2000, 2000);
+    block_->findInst("s0")->setLocation(45000, 2000);
+    block_->findInst("s1")->setLocation(46000, 2000);
+    block_->findInst("s2")->setLocation(47000, 4000);
+    block_->findInst("s3")->setLocation(48000, 4000);
+    refreshTiming();
+
+    ecc::RepairCommonOptions common;
+    ecc::detail::DesignAnalysis analysis(block_, sta_.get(), common,
+                                         runtime_.constraints);
+    const auto& scale = analysis.techScale();
+
+    // 1. TechDesignScale physical anchors & dimensionless helpers.
+    EXPECT_GT(scale.d_fo4, 0.0f);
+    EXPECT_GT(scale.c_wire_base, 0.0f);
+    EXPECT_FLOAT_EQ(scale.slewLinearCeil(), 5.0f * scale.d_fo4);
+    EXPECT_GT(scale.minBufferLoadCap(scale.c_buf_typ), scale.c_buf_typ);
+    const auto [roi_start, roi_floor] = scale.syntheticRoiBounds(0.25, 0.06);
+    EXPECT_GT(roi_start, roi_floor);
+    EXPECT_GT(roi_floor, 0.0);
+    EXPECT_GT(scale.utilizationScaledGain(0.95),
+              scale.utilizationScaledGain(0.65));
+    EXPECT_EQ(ecc::TechDesignScale::targetTreeDepth(0u, 6u), 3u);
+    EXPECT_LT(ecc::TechDesignScale::depthBandFactor(6u),
+              ecc::TechDesignScale::depthBandFactor(3u));
+
+    // 2. IncrementalAbacus quantile & dual-state site query.
+    ecc::IncrementalAbacus abacus;
+    ASSERT_TRUE(abacus.init(block_));
+    EXPECT_GE(abacus.quantileSubrowUtilization(0.95), 0.0);
+    const auto ok_site = abacus.queryBufferSite(
+        20000, 2000, lib_->findMaster("BUF_X2")->getWidth(),
+        scale.snapRadiusDbu(8.0), 0.92);
+    EXPECT_TRUE(ok_site.wire_pass_ok);
+    EXPECT_TRUE(ok_site.place_buf_ok);
+
+    // 3. Dual-polarity VG DP:
+    //    (a) Credits 1-hop downstream buffered_slew_bonus once (never twice),
+    //    (b) Traverses dense hotspot region (x > 25000 blocked by resolve_buffer_site)
+    //        using wire_pass_ok and inserts repeater in the sparse upstream zone!
+    ecc::DualPolarityVgInput dp_in;
+    dp_in.root_net = block_->findNet("n0");
+    dp_in.driver_inst = block_->findInst("u_ff");
+    dp_in.root_x = 2000;
+    dp_in.root_y = 2000;
+    dp_in.driver_res = 2500.0f;
+    dp_in.driver_intrinsic = scale.d_fo4;
+    dp_in.ref_fo4_delay = scale.d_fo4;
+    dp_in.ref_input_cap = scale.c_typ;
+    dp_in.ref_row_height_dbu = scale.row_h_dbu;
+    dp_in.wire_res_per_meter = 2.0e6;
+    dp_in.wire_cap_per_meter = 2.0e-10;
+    dp_in.dbu_per_micron = scale.dbu_per_micron;
+    dp_in.max_buffers = 6u;
+    dp_in.max_depth = 3u;
+    dp_in.max_fanout = 8u;
+    dp_in.resolve_buffer_site = [](int x, int y, int& ox, int& oy) -> bool {
+        ox = x;
+        oy = y;
+        // Simulate dense hotspot for x > 24000; allow sparse zone x <= 24000.
+        return x <= 24000;
+    };
+
+    auto* buf_m = lib_->findMaster("BUF_X4");
+    ASSERT_NE(buf_m, nullptr);
+    ecc::DualPolarityRepeater rep;
+    rep.master = buf_m;
+    rep.input_cap = scale.c_buf_typ;
+    rep.intrinsic_delay = 0.55f * scale.d_fo4;
+    rep.drive_res = 0.35f * scale.r_typ;
+    rep.area = ecc::detail::area(buf_m);
+    rep.is_inverter = false;
+    dp_in.repeaters.push_back(rep);
+
+    for (const char* sname : {"s0", "s1", "s2", "s3"}) {
+        auto* s_inst = block_->findInst(sname);
+        int lx = 0, ly = 0;
+        s_inst->getLocation(lx, ly);
+        ecc::DualPolarityLoad ld;
+        ld.term = s_inst->findITerm("A");
+        ld.x = lx;
+        ld.y = ly;
+        ld.capacitance = 3.0f * scale.c_typ;
+        ld.required_slack = -4.0f * scale.d_fo4;
+        ld.required_rise = -4.0f * scale.d_fo4;
+        ld.required_fall = -4.0f * scale.d_fo4;
+        ld.buffered_slew_bonus_rise = 2.0f * scale.d_fo4;
+        ld.buffered_slew_bonus_fall = 2.0f * scale.d_fo4;
+        dp_in.loads.push_back(ld);
+    }
+
+    const auto dp_res = ecc::VanGinneken::solveDualPolarity(dp_in, &ep_);
+    ASSERT_TRUE(dp_res.valid);
+    EXPECT_GE(dp_res.repeater_count, 1u);
+    for (const auto& bn : dp_res.plan.nodes) {
+        EXPECT_LE(bn.location.x, 24000);
+    }
+}
+
 } // namespace

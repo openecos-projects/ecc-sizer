@@ -849,6 +849,8 @@ struct DpState {
     double req = -std::numeric_limits<double>::infinity();
     double req_r = -std::numeric_limits<double>::infinity();
     double req_f = -std::numeric_limits<double>::infinity();
+    double sh_req_r = -std::numeric_limits<double>::infinity();
+    double sh_req_f = -std::numeric_limits<double>::infinity();
     double area = 0.0;
     double stage_weight = 0.0; // BUF counts as 1.0 stage, INV as 0.5 stage
     uint16_t buf_count = 0;
@@ -1450,11 +1452,16 @@ void pruneDualPolarityFrontier(std::vector<int>& frontier,
     double best_req = -std::numeric_limits<double>::infinity();
     uint16_t best_loads = std::numeric_limits<uint16_t>::max();
     double best_stage_w = std::numeric_limits<double>::infinity();
-    const double keep_stage_slack_band =
+    const double base_stage_band =
         std::max(0.033 * ref_fo4_delay, 2.5 * std::max(0.0, stage_cost_sec));
     for (int id : frontier) {
         const auto& s = pool[id];
         const double cr = cappedReq(s);
+        // Power-law depth envelope g(d) = 10 / (1 + sqrt(max(d - 3, 0))) normalized
+        // to 1.0 at d <= 3 so deeper trees tighten pruning automatically.
+        const double depth_decay =
+            TechDesignScale::depthBandFactor(s.depth) * 0.10;
+        const double keep_stage_slack_band = base_stage_band * depth_decay;
         const bool beats_req = cr > best_req + 1e-18;
         const bool beats_loads = s.direct_loads < best_loads;
         const bool beats_stages =
@@ -1501,16 +1508,26 @@ struct DecodedSubtree {
 DecodedSubtree decodeDualPolarityState(int state_id,
                                        const std::vector<DpState>& pool,
                                        const std::vector<DpTreeNode>& nodes,
+                                       const std::vector<int>& snapped_x,
+                                       const std::vector<int>& snapped_y,
                                        const DualPolarityVgInput& input,
                                        BufferTreePlan& plan) {
     const auto& st = pool[state_id];
     const auto& tn = nodes[st.tree_node];
     if (st.repeater_idx >= 0) {
-        DecodedSubtree sub = decodeDualPolarityState(st.left_state, pool, nodes,
-                                                     input, plan);
+        DecodedSubtree sub = decodeDualPolarityState(
+            st.left_state, pool, nodes, snapped_x, snapped_y, input, plan);
         BufferTreeNode btn;
         btn.master = input.repeaters[st.repeater_idx].master;
-        btn.location = {tn.x, tn.y};
+        const int bx = (st.tree_node >= 0 &&
+                        st.tree_node < static_cast<int>(snapped_x.size()))
+                           ? snapped_x[st.tree_node]
+                           : tn.x;
+        const int by = (st.tree_node >= 0 &&
+                        st.tree_node < static_cast<int>(snapped_y.size()))
+                           ? snapped_y[st.tree_node]
+                           : tn.y;
+        btn.location = {bx, by};
         btn.loads = std::move(sub.loads);
         btn.children = std::move(sub.children);
         plan.nodes.push_back(std::move(btn));
@@ -1520,12 +1537,13 @@ DecodedSubtree decodeDualPolarityState(int state_id,
         return {{input.loads[tn.load_idx].term}, {}};
     }
     if (tn.kind == DpTreeNode::Kind::Wire) {
-        return decodeDualPolarityState(st.left_state, pool, nodes, input, plan);
+        return decodeDualPolarityState(st.left_state, pool, nodes, snapped_x,
+                                       snapped_y, input, plan);
     }
-    auto left =
-        decodeDualPolarityState(st.left_state, pool, nodes, input, plan);
-    auto right =
-        decodeDualPolarityState(st.right_state, pool, nodes, input, plan);
+    auto left = decodeDualPolarityState(st.left_state, pool, nodes, snapped_x,
+                                        snapped_y, input, plan);
+    auto right = decodeDualPolarityState(st.right_state, pool, nodes, snapped_x,
+                                         snapped_y, input, plan);
     left.loads.insert(left.loads.end(), right.loads.begin(), right.loads.end());
     left.children.insert(left.children.end(), right.children.begin(),
                          right.children.end());
@@ -1720,6 +1738,28 @@ VanGinneken::solveDualPolarity(const DualPolarityVgInput& input,
         root_idx = subdivideWires(root_idx, /*is_root_adjacent=*/true,
                                   eff_wire_step_dbu, min_wire_step_dbu, nodes);
 
+        // Precompute dual-state spatial feasibility per tree node:
+        //   node_place_ok[u] == false blocks repeater insertion at dense hotspot u
+        //   while keeping wire-only DP states flowing through u!
+        std::vector<uint8_t> node_place_ok(nodes.size(), 1u);
+        std::vector<int> node_snap_x(nodes.size(), 0);
+        std::vector<int> node_snap_y(nodes.size(), 0);
+        for (size_t ni = 0; ni < nodes.size(); ++ni) {
+            node_snap_x[ni] = nodes[ni].x;
+            node_snap_y[ni] = nodes[ni].y;
+            if (input.resolve_buffer_site) {
+                int sx = nodes[ni].x;
+                int sy = nodes[ni].y;
+                if (input.resolve_buffer_site(nodes[ni].x, nodes[ni].y, sx,
+                                              sy)) {
+                    node_snap_x[ni] = sx;
+                    node_snap_y[ni] = sy;
+                } else {
+                    node_place_ok[ni] = 0u;
+                }
+            }
+        }
+
         std::vector<DpState> pool;
         pool.reserve(nodes.size() * 32 + 256);
 
@@ -1731,6 +1771,11 @@ VanGinneken::solveDualPolarity(const DualPolarityVgInput& input,
 
         auto tryInsertRepeaters =
             [&](int node_idx, std::array<std::vector<int>, 2>& frontiers) {
+                if (node_idx < 0 ||
+                    node_idx >= static_cast<int>(node_place_ok.size()) ||
+                    node_place_ok[node_idx] == 0u) {
+                    return;
+                }
                 std::array<std::vector<int>, 2> added;
                 for (int p = 0; p < 2; ++p) {
                     for (int sid : frontiers[p]) {
@@ -1808,14 +1853,24 @@ VanGinneken::solveDualPolarity(const DualPolarityVgInput& input,
                                 double(rep.max_cap));
                             DpState ns;
                             ns.cap = double(rep.input_cap);
+                            const double eff_base_r =
+                                std::isfinite(base.sh_req_r) ? base.sh_req_r
+                                                             : base.req_r;
+                            const double eff_base_f =
+                                std::isfinite(base.sh_req_f) ? base.sh_req_f
+                                                             : base.req_f;
                             if (rep.is_inverter) {
                                 // Negative unate: cross-swap rise/fall reqs.
-                                ns.req_r = base.req_f - d_f - slew_pen;
-                                ns.req_f = base.req_r - d_r - slew_pen;
+                                ns.req_r = eff_base_f - d_f - slew_pen;
+                                ns.req_f = eff_base_r - d_r - slew_pen;
                             } else {
-                                ns.req_r = base.req_r - d_r - slew_pen;
-                                ns.req_f = base.req_f - d_f - slew_pen;
+                                ns.req_r = eff_base_r - d_r - slew_pen;
+                                ns.req_f = eff_base_f - d_f - slew_pen;
                             }
+                            // Shielded bonus is already realized by this repeater;
+                            // upstream repeaters must not double-count it.
+                            ns.sh_req_r = ns.req_r;
+                            ns.sh_req_f = ns.req_f;
                             ns.req = std::min(ns.req_r, ns.req_f);
                             ns.area = base.area + rep.area;
                             ns.stage_weight =
@@ -1863,6 +1918,16 @@ VanGinneken::solveDualPolarity(const DualPolarityVgInput& input,
                 st.req_f = std::isfinite(ld.required_fall)
                                ? double(ld.required_fall)
                                : double(ld.required_slack);
+                const double bonus_r =
+                    std::isfinite(ld.buffered_slew_bonus_rise)
+                        ? std::max(0.0, double(ld.buffered_slew_bonus_rise))
+                        : 0.0;
+                const double bonus_f =
+                    std::isfinite(ld.buffered_slew_bonus_fall)
+                        ? std::max(0.0, double(ld.buffered_slew_bonus_fall))
+                        : 0.0;
+                st.sh_req_r = st.req_r + bonus_r;
+                st.sh_req_f = st.req_f + bonus_f;
                 st.req = std::min(st.req_r, st.req_f);
                 st.area = 0.0;
                 st.stage_weight = 0.0;
@@ -1896,6 +1961,8 @@ VanGinneken::solveDualPolarity(const DualPolarityVgInput& input,
                         ws.cap = cs.cap + w_cap;
                         ws.req_r = cs.req_r - elmore;
                         ws.req_f = cs.req_f - elmore;
+                        ws.sh_req_r = cs.sh_req_r - elmore;
+                        ws.sh_req_f = cs.sh_req_f - elmore;
                         ws.req = std::min(ws.req_r, ws.req_f);
                         ws.area = cs.area;
                         ws.stage_weight = cs.stage_weight;
@@ -1939,6 +2006,8 @@ VanGinneken::solveDualPolarity(const DualPolarityVgInput& input,
                         js.cap = ls.cap + rs.cap;
                         js.req_r = std::min(ls.req_r, rs.req_r);
                         js.req_f = std::min(ls.req_f, rs.req_f);
+                        js.sh_req_r = std::min(ls.sh_req_r, rs.sh_req_r);
+                        js.sh_req_f = std::min(ls.sh_req_f, rs.sh_req_f);
                         js.req = std::min(js.req_r, js.req_f);
                         js.area = ls.area + rs.area;
                         js.stage_weight = ls.stage_weight + rs.stage_weight;
@@ -2037,7 +2106,8 @@ VanGinneken::solveDualPolarity(const DualPolarityVgInput& input,
             cand.plan.driver_replacement = CellReplacement{
                 input.driver_inst, drv_cands[best_drv].master};
         }
-        decodeDualPolarityState(best_sid, pool, nodes, input, cand.plan);
+        decodeDualPolarityState(best_sid, pool, nodes, node_snap_x, node_snap_y,
+                                input, cand.plan);
         out = std::move(cand);
     };
 

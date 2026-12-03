@@ -28,6 +28,9 @@ class dbNet;
 
 namespace sta {
 class dbSta;
+class Edge;
+class TimingArc;
+class Vertex;
 } // namespace sta
 
 namespace ecc {
@@ -49,6 +52,40 @@ struct LocalConeMetrics {
     unsigned totalLocalDrv() const {
         return local_slew_vios + local_cap_vios + local_fanout_vios;
     }
+};
+
+// Frozen 2-hop cone boundary required-time snapshot:
+// Captures pre-trial setup & hold required times at the invariant downstream
+// boundary of a cone (1-hop combinational sink outputs + sequential/port
+// endpoints) so speculative trials can evaluate exact 2-hop NLDM slew-to-delay
+// slack & DRV in <0.4ms via incremental forward findArrivals(level) WITHOUT
+// triggering O(N_chip) full-graph findRequireds() traversals.
+struct FrozenConeBoundary {
+    struct OutArcRef {
+        sta::Edge* edge = nullptr;
+        const sta::TimingArc* arc = nullptr;
+        sta::Vertex* to_vertex = nullptr;
+        size_t ap_index = 0;
+        float orig_delay = 0.0f;
+    };
+    struct PinReq {
+        sta::Vertex* vertex = nullptr;
+        float orig_slk_max_r = std::numeric_limits<float>::infinity();
+        float orig_slk_max_f = std::numeric_limits<float>::infinity();
+        float orig_arr_max_r = 0.0f;
+        float orig_arr_max_f = 0.0f;
+        float orig_slk_min_r = std::numeric_limits<float>::infinity();
+        float orig_slk_min_f = std::numeric_limits<float>::infinity();
+        float orig_arr_min_r = 0.0f;
+        float orig_arr_min_f = 0.0f;
+        OutArcRef crit_out_r{};
+        OutArcRef crit_out_f{};
+    };
+    std::vector<PinReq> pins;
+    std::vector<PinReq> fanin_guards;
+    float ref_global_wns = 0.0f;
+    float ref_global_tns = 0.0f;
+    float ref_global_hold_wns = 0.0f;
 };
 
 struct LocalTuneOptions {
@@ -125,6 +162,22 @@ class LocalConeEvaluator {
                 const std::vector<odb::dbBTerm*>& watched_bterms,
                 const std::vector<odb::dbNet*>& local_nets) const;
 
+    // Snapshot invariant 2-hop cone boundary required times while STA requireds
+    // are clean (advances combinational input pins 1 hop to their gate outputs,
+    // and excludes root_exclude_inst when guarding upstream fanin siblings).
+    FrozenConeBoundary
+    snapshotConeBoundary(const std::vector<odb::dbITerm*>& watched_iterms,
+                         const std::vector<odb::dbBTerm*>& watched_bterms,
+                         const std::vector<odb::dbNet*>& fanin_orig_nets = {},
+                         bool ensure_requireds = true,
+                         odb::dbInst* root_exclude_inst = nullptr) const;
+
+    // Fast O(cone) forward-arrival + local-DRV measurement against a frozen
+    // boundary snapshot (never calls full-chip findRequireds()).
+    LocalConeMetrics
+    measureFrozenCone(const FrozenConeBoundary& boundary,
+                      const std::vector<odb::dbNet*>& local_nets) const;
+
     // Helper: delete OpenSTA parasitic network & reduced PiElmore for a net.
     void deleteNetParasitics(odb::dbNet* net) const;
 
@@ -198,6 +251,11 @@ class LocalConeEvaluator::TrialScope {
     measure(const std::vector<odb::dbITerm*>& watched_iterms,
             const std::vector<odb::dbBTerm*>& watched_bterms,
             const std::vector<odb::dbNet*>& extra_nets = {}) const;
+
+    // Fast O(cone) measurement against a frozen 2-hop boundary snapshot.
+    LocalConeMetrics
+    measureFrozen(const FrozenConeBoundary& boundary,
+                  const std::vector<odb::dbNet*>& extra_nets = {}) const;
 
     // Run 2-pass exact-STA 1-hop coordinate sizing (Pass 1: local DRV/slew
     // clearance; Pass 2: iterative upsize/VT/sibling-downsize timing polish)

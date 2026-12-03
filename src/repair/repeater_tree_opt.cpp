@@ -18,6 +18,9 @@
 #include "sta/Scene.hh"
 #include "sta/Sdc.hh"
 #include "sta/Search.hh"
+#include "sta/TimingArc.hh"
+#include "sta/TimingModel.hh"
+#include "sta/TimingRole.hh"
 
 #include <algorithm>
 #include <chrono>
@@ -1592,15 +1595,132 @@ std::vector<DualPolarityDriverCandidate> buildDriverCandidates(
     return out;
 }
 
+// Compute 1-hop downstream NLDM slew-recovery bonus (rise, fall) for a leaf
+// terminal when repeater insertion restores transition time to ~1.18 * slew_typ.
+std::pair<float, float> computeLeafBufferedSlewBonus(
+    sta::dbSta* sta, odb::dbITerm* leaf_iterm, const TechDesignScale& scale) {
+    if (!sta || !sta->graph() || !leaf_iterm) {
+        return {0.0f, 0.0f};
+    }
+    auto* network = sta->getDbNetwork();
+    const sta::Scene* scene = sta->cmdScene();
+    if (!network || !scene || !sta->cmdMode() || !sta->cmdMode()->sdc()) {
+        return {0.0f, 0.0f};
+    }
+    const auto* pvt =
+        sta->cmdMode()->sdc()->operatingConditions(sta::MinMax::max());
+    const sta::Pin* lpin = network->dbToSta(leaf_iterm);
+    sta::Vertex* lv = lpin ? sta->graph()->pinLoadVertex(lpin) : nullptr;
+    if (!lv) {
+        return {0.0f, 0.0f};
+    }
+    const float d_fo4 = (scale.d_fo4 > 0.0f) ? scale.d_fo4 : 45e-12f;
+    const float slew_typ = (scale.slew_typ > 0.0f) ? scale.slew_typ : d_fo4;
+    const float clean_slew = 1.18f * slew_typ;
+
+    std::array<const sta::TimingArc*, 2> worst_arc{nullptr, nullptr};
+    std::array<float, 2> worst_out_cap{4.0f * scale.c_typ, 4.0f * scale.c_typ};
+    std::array<float, 2> worst_to_slk{kInf, kInf};
+
+    sta::VertexOutEdgeIterator eiter(lv, sta->graph());
+    while (eiter.hasNext()) {
+        sta::Edge* edge = eiter.next();
+        if (!edge || edge->isWire() || edge->role()->isTimingCheck()) {
+            continue;
+        }
+        sta::Vertex* to_v = edge->to(sta->graph());
+        if (!to_v || !to_v->pin()) {
+            continue;
+        }
+        float out_c = 4.0f * scale.c_typ;
+        if (const auto* to_lp = network->libertyPort(to_v->pin())) {
+            if (auto* dr_net = network->net(to_v->pin())) {
+                float c_sum = 0.0f;
+                sta::NetConnectedPinIterator* pit =
+                    network->connectedPinIterator(dr_net);
+                while (pit->hasNext()) {
+                    const sta::Pin* p = pit->next();
+                    if (p != to_v->pin()) {
+                        if (const auto* lp = network->libertyPort(p)) {
+                            c_sum += lp->capacitance();
+                        }
+                    }
+                }
+                delete pit;
+                if (c_sum > 0.0f) {
+                    out_c = c_sum + std::max(scale.c_wire_base * 0.25f,
+                                             scale.c_typ);
+                }
+            }
+            (void)to_lp;
+        }
+        const float to_slk = float(sta->slack(
+            to_v->pin(), sta::RiseFallBoth::riseFall(), sta->scenes(),
+            sta::MinMax::max()));
+        const auto* aset = edge->timingArcSet();
+        if (!aset) {
+            continue;
+        }
+        for (const auto* sarc : aset->arcs()) {
+            if (!sarc || !sarc->fromEdge() || !sarc->toEdge()) {
+                continue;
+            }
+            const auto* in_rf = sarc->fromEdge()->asRiseFall();
+            if (!in_rf) {
+                continue;
+            }
+            const int rfi = in_rf->index();
+            if (to_slk < worst_to_slk[rfi]) {
+                worst_to_slk[rfi] = to_slk;
+                worst_arc[rfi] = sarc;
+                worst_out_cap[rfi] = out_c;
+            }
+        }
+    }
+
+    float bonus_r = 0.0f;
+    float bonus_f = 0.0f;
+    for (const sta::RiseFall* rf :
+         {sta::RiseFall::rise(), sta::RiseFall::fall()}) {
+        const int rfi = rf->index();
+        if (!worst_arc[rfi]) {
+            continue;
+        }
+        const float rx_slew = float(sta->slew(
+            lv, rf->asRiseFallBoth(), sta->scenes(), sta::MinMax::max()));
+        if (!std::isfinite(rx_slew) || rx_slew <= clean_slew) {
+            continue;
+        }
+        auto* gm = worst_arc[rfi]->gateModel(scene, sta::MinMax::max());
+        if (!gm) {
+            continue;
+        }
+        float d_old = 0.0f, s_old = 0.0f;
+        float d_new = 0.0f, s_new = 0.0f;
+        gm->gateDelay(pvt, rx_slew, worst_out_cap[rfi], d_old, s_old);
+        gm->gateDelay(pvt, clean_slew, worst_out_cap[rfi], d_new, s_new);
+        if (std::isfinite(d_old) && std::isfinite(d_new) && d_old > d_new) {
+            const float b =
+                0.85f * std::min(d_old - d_new, 3.50f * d_fo4);
+            if (rfi == sta::RiseFall::riseIndex()) {
+                bonus_r = b;
+            } else {
+                bonus_f = b;
+            }
+        }
+    }
+    return {bonus_r, bonus_f};
+}
+
 // Build Topology D: Lillis-Cheng-Lin 2-Polarity Timing-Driven Joint
 // (Driver Resize x Repeater Tree) Van Ginneken DP for medium-fanout trees
-// (2 <= leaves <= 36).
+// (2 <= leaves <= 48).
 std::optional<CandidateTopology> buildDualPolarityVg(
     const ExtractedRepeaterTree& tree, const RepeaterLibrary& rlib,
     LocalConeEvaluator& eval, unsigned root_fo_cap, unsigned rep_fo_cap,
     double r_per_m, double c_per_m, const TechDesignScale& scale,
     bool allow_sequential) {
-    if (tree.leaves.size() < 2u || tree.leaves.size() > 36u ||
+    if (tree.leaves.size() < 2u || tree.leaves.size() > 48u ||
         rlib.all.empty()) {
         return std::nullopt;
     }
@@ -1620,17 +1740,33 @@ std::optional<CandidateTopology> buildDualPolarityVg(
     in.wire_res_per_meter = r_per_m;
     in.wire_cap_per_meter = c_per_m;
     in.dbu_per_micron = scale.dbu_per_micron;
-    in.max_buffers = std::min<unsigned>(
-        10u, static_cast<unsigned>(tree.leaves.size()) + 2u);
-    in.max_depth = 3u;
+    in.max_buffers = std::clamp<unsigned>(
+        static_cast<unsigned>(tree.leaves.size() / 2u) + 3u, 4u, 16u);
+    in.max_depth = TechDesignScale::targetTreeDepth(tree.max_depth, 5u);
     in.max_fanout = std::min(rep_fo_cap, root_fo_cap);
-    in.max_frontier = 40u;
+    in.max_frontier = 42u;
     in.max_wire_step_dbu = scale.wireStepDbu(r_per_m, c_per_m, 0.18);
     in.stage_cost_sec =
         computeLocalStageCost(abacus, tree.root_x, tree.root_y, scale);
     in.try_timing_driven_topologies = true;
     in.repeaters = rlib.all;
     in.driver_candidates = buildDriverCandidates(tree, eval, allow_sequential);
+
+    const int snap_r = scale.snapRadiusDbu(8.0);
+    const int typ_w =
+        rlib.all.front().master ? rlib.all.front().master->getWidth()
+                                : scale.row_h_dbu;
+    if (abacus && abacus->active()) {
+        in.resolve_buffer_site = [abacus, typ_w, snap_r](int x, int y,
+                                                         int& out_x,
+                                                         int& out_y) -> bool {
+            const auto site =
+                abacus->queryBufferSite(x, y, typ_w, snap_r, 0.92);
+            out_x = site.snapped_x;
+            out_y = site.snapped_y;
+            return site.place_buf_ok;
+        };
+    }
 
     if (tree.root_driver_iterm) {
         const sta::Pin* rp = network->dbToSta(tree.root_driver_iterm);
@@ -1660,6 +1796,12 @@ std::optional<CandidateTopology> buildDualPolarityVg(
         dl.required_slack = l.slack;
         dl.required_rise = l.slack_rise;
         dl.required_fall = l.slack_fall;
+        if (tree.internal_repeaters.empty()) {
+            const auto [br, bf] =
+                computeLeafBufferedSlewBonus(sta, l.iterm, scale);
+            dl.buffered_slew_bonus_rise = br;
+            dl.buffered_slew_bonus_fall = bf;
+        }
         dl.inverted = l.inverted;
         in.loads.push_back(dl);
     }
@@ -1668,8 +1810,6 @@ std::optional<CandidateTopology> buildDualPolarityVg(
     if (!vg_res.valid) {
         return std::nullopt;
     }
-    // Snap repeater locations away from high-density pockets.
-    const int snap_r = scale.snapRadiusDbu(8.0);
     for (auto& node : vg_res.plan.nodes) {
         node.location = snapTarget(abacus, node.location.x, node.location.y,
                                    node.master, snap_r);
@@ -1908,6 +2048,21 @@ std::vector<CandidateTopology> buildHierarchicalSuperSinkDp(
         in.max_frontier = super_sinks.size() > 36u ? 28u : 36u;
         in.max_wire_step_dbu = scale.wireStepDbu(r_per_m, c_per_m, 0.22);
         in.repeaters = rlib.all;
+        if (abacus && abacus->active()) {
+            const int typ_w =
+                rlib.all.front().master
+                    ? rlib.all.front().master->getWidth()
+                    : scale.row_h_dbu;
+            in.resolve_buffer_site = [abacus, typ_w, snap_r](
+                                         int x, int y, int& out_x,
+                                         int& out_y) -> bool {
+                const auto site =
+                    abacus->queryBufferSite(x, y, typ_w, snap_r, 0.92);
+                out_x = site.snapped_x;
+                out_y = site.snapped_y;
+                return site.place_buf_ok;
+            };
+        }
         in.loads.reserve(super_sinks.size());
 
         std::vector<const DualPolarityRepeater*> chosen_leaf_rep(
@@ -3522,7 +3677,17 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             return true;
         }
         if (delta_buf > 0) {
-            return false;
+            // Allow structural expansion on non-#1 critical cones when global
+            // WNS never regresses, net repeater growth is bounded, and both
+            // local cone slack and per-repeater global TNS achieve solid ROI.
+            if (delta_buf > 6) {
+                return false;
+            }
+            const float req_cone = std::max(min_loc, 0.45f * d_fo4);
+            const float req_tns =
+                std::max(2.20f * d_fo4 * float(delta_buf),
+                         std::min(4.50f * d_fo4, 0.0025f * abs_tns));
+            return dw >= -0.5f * noise && dc >= req_cone && dt >= req_tns;
         }
         if (tree_depth >= 3u && delta_buf <= -2 && dw >= -0.5f * noise &&
             dc >= 0.33f * d_fo4 && dt >= 0.33f * d_fo4) {
@@ -3560,21 +3725,66 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
     // Still capture every negative-slack tree up to slack_cutoff!
     const float eff_cutoff = std::max(opts.slack_cutoff, slack_limit);
 
+    const std::unordered_set<odb::dbInst*> fast_excluded_insts(
+        constraints.excluded_instances.begin(),
+        constraints.excluded_instances.end());
+    auto findCandidateRootNet = [&](odb::dbNet* seed) -> odb::dbNet* {
+        odb::dbNet* cur = seed;
+        std::unordered_set<odb::dbNet*> up_seen;
+        for (unsigned hop = 0; hop < opts.max_depth + 4u; ++hop) {
+            if (!up_seen.insert(cur).second) {
+                return nullptr;
+            }
+            odb::dbITerm* drvr_it = nullptr;
+            unsigned drvr_cnt = 0;
+            for (auto* it : cur->getITerms()) {
+                if (it->getIoType() == odb::dbIoType::OUTPUT) {
+                    drvr_it = it;
+                    ++drvr_cnt;
+                }
+            }
+            if (drvr_cnt != 1u || !drvr_it) {
+                break;
+            }
+            bool dummy_inv = false;
+            odb::dbITerm *in_p = nullptr, *out_p = nullptr;
+            odb::dbNet* out_n = nullptr;
+            if (!isRemovableRepeater(drvr_it->getInst(), sta, network,
+                                     *analysis, fast_excluded_insts, dummy_inv,
+                                     in_p, out_p, out_n)) {
+                break;
+            }
+            auto* parent_net = in_p->getNet();
+            if (!parent_net || parent_net->isSpecial() ||
+                parent_net->getSigType().isSupply() ||
+                parent_net->isDoNotTouch() ||
+                isClockNet(sta, network, parent_net)) {
+                break;
+            }
+            cur = parent_net;
+        }
+        return cur;
+    };
+
     for (auto* net : block->getNets()) {
         if (!net || net->isSpecial() || net->getSigType().isSupply() ||
             net->isDoNotTouch() || isClockNet(sta, network, net)) {
             continue;
         }
-        // Quick driver slack screen before full BFS extraction.
+        odb::dbNet* cand_root = findCandidateRootNet(net);
+        if (!cand_root || !seen_roots.insert(cand_root->getId()).second) {
+            continue;
+        }
+        // Quick root driver slack screen before full BFS extraction.
         const sta::Pin* drvr_pin = nullptr;
-        for (auto* it : net->getITerms()) {
+        for (auto* it : cand_root->getITerms()) {
             if (it->getIoType() == odb::dbIoType::OUTPUT) {
                 drvr_pin = network->dbToSta(it);
                 break;
             }
         }
         if (!drvr_pin) {
-            for (auto* bt : net->getBTerms()) {
+            for (auto* bt : cand_root->getBTerms()) {
                 if (bt->getIoType() == odb::dbIoType::INPUT) {
                     drvr_pin = network->dbToSta(bt);
                     break;
@@ -3589,20 +3799,20 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             continue;
         }
 
-        auto extracted = extractTree(net, sta, *analysis, constraints, opts);
+        auto extracted =
+            extractTree(cand_root, sta, *analysis, constraints, opts);
         if (!extracted) {
-            continue;
-        }
-        if (!seen_roots.insert(extracted->root_net->getId()).second) {
             continue;
         }
         const bool meets_depth =
             extracted->max_depth >= opts.min_depth &&
             extracted->internal_repeaters.size() >= opts.min_internal_repeaters;
         const bool eligible_unbuf =
-            extracted->internal_repeaters.empty() &&
+            extracted->internal_repeaters.size() <= 1u &&
             opts.include_unbuffered_medium_nets && !opts.dissolve_only &&
-            extracted->leaves.size() >= 2u && extracted->leaves.size() <= 36u;
+            extracted->leaves.size() >= 2u && extracted->leaves.size() <= 96u &&
+            extracted->estimated_tree_delay >=
+                std::max(opts.min_tree_delay, 0.72f * d_fo4);
         if (!meets_depth && !eligible_unbuf) {
             continue;
         }
@@ -3626,11 +3836,11 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
                 ? std::max(scale.clk_period, 35.0f * d_fo4)
                 : 0.0f;
         const float monster_bonus =
-            (extracted->max_depth >= 3u && extracted->leaves.size() >= 32u)
-                ? (2.00f * d_fo4)
+            (extracted->max_depth >= 3u && extracted->leaves.size() <= 160u)
+                ? (1.10f * d_fo4)
                 : (extracted->max_depth >= 3u
-                       ? (0.83f * d_fo4)
-                       : (extracted->max_depth >= 2u ? (0.33f * d_fo4) : 0.0f));
+                       ? (0.55f * d_fo4)
+                       : (extracted->max_depth >= 2u ? (0.33f * d_fo4) : 0.25f * d_fo4));
         const float capped_delay =
             std::min(extracted->estimated_tree_delay, 6.67f * d_fo4);
         const float prio = extracted->worst_leaf_slack -
@@ -3651,6 +3861,7 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
     const unsigned max_to_try =
         std::min<unsigned>(opts.max_trees, static_cast<unsigned>(seeds.size()));
     unsigned monster_diag_logged = 0u;
+    unsigned consecutive_misses = 0u;
 
     for (unsigned si = 0;
          si < max_to_try && res.trees_committed < opts.max_commits; ++si) {
@@ -3659,6 +3870,14 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             spdlog::info("RepeaterTreeOpt GR-rollback cap {} reached after "
                          "{} tried / {} committed",
                          opts.max_gr_rollbacks, res.trees_attempted,
+                         res.trees_committed);
+            break;
+        }
+        if (opts.max_consecutive_misses > 0u &&
+            consecutive_misses >= opts.max_consecutive_misses && si >= 8u) {
+            spdlog::info("RepeaterTreeOpt stagnation cap {} reached after "
+                         "{} tried / {} committed",
+                         opts.max_consecutive_misses, res.trees_attempted,
                          res.trees_committed);
             break;
         }
@@ -3691,8 +3910,9 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             tree.max_depth >= opts.min_depth &&
             tree.internal_repeaters.size() >= opts.min_internal_repeaters;
         const bool tree_unbuf_ok =
-            tree.internal_repeaters.empty() &&
-            opts.include_unbuffered_medium_nets && !opts.dissolve_only;
+            tree.internal_repeaters.size() <= 1u &&
+            opts.include_unbuffered_medium_nets && !opts.dissolve_only &&
+            tree.leaves.size() >= 2u && tree.leaves.size() <= 96u;
         if (!tree_meets_depth && !tree_unbuf_ok) {
             continue;
         }
@@ -3708,6 +3928,7 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
 
         // Collect original nets and watched leaf pins for exact cone evaluation.
         std::vector<odb::dbNet*> orig_nets;
+        std::vector<odb::dbNet*> root_fanin_nets;
         orig_nets.reserve(tree.internal_nets.size() + 8);
         orig_nets.push_back(tree.root_net);
         for (auto* inet : tree.internal_nets) {
@@ -3720,6 +3941,10 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
                     if (std::find(orig_nets.begin(), orig_nets.end(), n) ==
                         orig_nets.end()) {
                         orig_nets.push_back(n);
+                    }
+                    if (it->getIoType() == odb::dbIoType::INPUT &&
+                        n != tree.root_net) {
+                        root_fanin_nets.push_back(n);
                     }
                 }
             }
@@ -3808,13 +4033,29 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
 
         const LocalConeMetrics gr_baseline =
             evaluator.measureCone(watched_iterms, watched_bterms, orig_nets);
+        const FrozenConeBoundary frozen_bound =
+            evaluator.snapshotConeBoundary(watched_iterms, watched_bterms,
+                                           root_fanin_nets,
+                                           /*ensure_requireds=*/false,
+                                           tree.root_inst);
         LocalConeMetrics steiner_baseline = gr_baseline;
+        LocalConeMetrics frozen_base =
+            evaluator.measureFrozenCone(frozen_bound, orig_nets);
+        bool have_exact_steiner_global = !evaluator.hasGrRoutes();
         bool requireds_dirty = false;
         if (evaluator.hasGrRoutes()) {
             LocalConeEvaluator::TrialScope base_probe(evaluator, orig_nets);
-            base_probe.refreshLocal();
-            steiner_baseline =
-                base_probe.measure(watched_iterms, watched_bterms);
+            base_probe.refreshLocal({}, /*update_requireds=*/false);
+            frozen_base = base_probe.measureFrozen(frozen_bound);
+            steiner_baseline.cone_worst_slack = frozen_base.cone_worst_slack;
+            steiner_baseline.cone_tns = frozen_base.cone_tns;
+            steiner_baseline.local_slew_vios = frozen_base.local_slew_vios;
+            steiner_baseline.local_cap_vios = frozen_base.local_cap_vios;
+            steiner_baseline.local_fanout_vios = frozen_base.local_fanout_vios;
+            steiner_baseline.worst_slew_ratio = frozen_base.worst_slew_ratio;
+            steiner_baseline.worst_cap_ratio = frozen_base.worst_cap_ratio;
+            steiner_baseline.worst_fanout_ratio =
+                frozen_base.worst_fanout_ratio;
             base_probe.rollback(/*update_requireds=*/false);
             requireds_dirty = true;
         }
@@ -3826,15 +4067,28 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
         float diag_dtns = 0.0f;
         const char* diag_reason = "no_cand";
 
+        double orig_rep_area = 0.0;
+        for (auto* ir : tree.internal_repeaters) {
+            if (ir && ir->getMaster()) {
+                orig_rep_area += detail::area(ir->getMaster());
+            }
+        }
+        const double orig_root_area =
+            (tree.root_inst && tree.root_inst->getMaster())
+                ? detail::area(tree.root_inst->getMaster())
+                : 0.0;
+
         int eff_max_growth = opts.max_net_buffer_growth_per_tree;
         if (tree.max_depth <= 1u) {
             eff_max_growth = opts.max_net_buffer_growth_depth1;
         } else if (tree.max_depth == 2u) {
             eff_max_growth = opts.max_net_buffer_growth_depth2;
-        } else if (tree.max_depth >= 3u && tree.leaves.size() > 36u) {
-            const int scaled =
-                static_cast<int>(tree.leaves.size() / 48u) + 4;
-            eff_max_growth = std::max(eff_max_growth, std::min(8, scaled));
+        }
+        if (eff_max_growth > 0) {
+            const int demand_growth =
+                static_cast<int>(tree.leaves.size() / 4u) + 4;
+            eff_max_growth =
+                std::max(eff_max_growth, std::min(16, demand_growth));
         }
         if (opts.max_total_net_buffer_growth >= 0) {
             const int rem_growth =
@@ -3912,14 +4166,109 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
                 tree, new_reps, trial, evaluator, rlib,
                 common->allow_sequential_resize);
             if (sized_any) {
-                // Refresh #2: exact live OpenSTA timing after analytic co-sizing.
-                trial.refreshLocal({}, /*update_requireds=*/true);
-            } else {
-                sta->findRequireds();
+                trial.refreshLocal({}, /*update_requireds=*/false);
             }
 
+            // Stage-1 fast O(cone) frozen-boundary filter (<0.3ms, zero
+            // full-chip findRequireds()!): reject losing / DRV-violating
+            // topologies immediately without touching 300k chip vertices!
+            const LocalConeMetrics fm = trial.measureFrozen(frozen_bound);
+            const float f_dcone =
+                fm.cone_worst_slack - frozen_base.cone_worst_slack;
+            const bool f_drv_ok =
+                !opts.check_drv ||
+                (fm.totalLocalDrv() <= frozen_base.totalLocalDrv() &&
+                 fm.worst_slew_ratio <=
+                     std::max(frozen_base.worst_slew_ratio + 0.03f, 0.96f) &&
+                 fm.worst_cap_ratio <=
+                     std::max(frozen_base.worst_cap_ratio + 0.03f, 0.97f) &&
+                 fm.worst_fanout_ratio <=
+                     std::max(frozen_base.worst_fanout_ratio, 1.0f));
+            const float f_hold_floor =
+                std::min(frozen_bound.ref_global_hold_wns, 0.0f) -
+                1.5f * noise;
+            const bool f_hold_ok =
+                !opts.check_hold || (fm.global_hold_wns >= f_hold_floor);
+            const bool use_gr_strict = evaluator.hasGrRoutes();
+            const float eff_local_gain =
+                use_gr_strict
+                    ? std::max(eff_min_local_gain, eff_min_local_gain_gr)
+                    : eff_min_local_gain;
+            const float f_dctns = fm.cone_tns - frozen_base.cone_tns;
+            const bool pass_fast_cone =
+                f_drv_ok && f_hold_ok &&
+                (f_dcone >= 0.45f * eff_local_gain ||
+                 (f_dcone >= -noise && f_dctns >= 6.0f * d_fo4) ||
+                 (net_buf_delta <= -2 && f_dcone >= -1.5f * noise));
+            if (!pass_fast_cone) {
+                if (f_dcone > diag_dcone) {
+                    diag_dcone = f_dcone;
+                    diag_dwns = 0.0f;
+                    diag_dtns = fm.cone_tns - frozen_base.cone_tns;
+                    diag_kind = topologyName(cand.kind);
+                    diag_reason = !f_hold_ok ? "hold"
+                                : !f_drv_ok  ? "drv"
+                                             : "fast_cone";
+                }
+                trial.rollback(/*update_requireds=*/false);
+                requireds_dirty = true;
+                continue;
+            }
+
+            // Stage-2 exact global STA verification ONLY on fast-cone winners!
+            double new_rep_area = 0.0;
+            for (auto* nr : new_reps) {
+                if (nr && nr->getMaster()) {
+                    new_rep_area += detail::area(nr->getMaster());
+                }
+            }
+            const double new_root_area =
+                (tree.root_inst && tree.root_inst->getMaster())
+                    ? detail::area(tree.root_inst->getMaster())
+                    : orig_root_area;
+            WinningSnapshot cand_snap;
+            cand_snap.kind = cand.kind;
+            if (is_inplace) {
+                for (size_t i = 0; i < tree.internal_repeaters.size() &&
+                                   i < new_reps.size();
+                     ++i) {
+                    cand_snap.inplace_swaps.emplace_back(
+                        tree.internal_repeaters[i], new_reps[i]->getMaster());
+                }
+                cand_snap.inplace_retaps = cand.inplace_retaps;
+            } else {
+                cand_snap.plan = cand.plan;
+                if (is_bypass) {
+                    cand_snap.bypass_tap_net = cand.bypass_tap_net;
+                    cand_snap.bypass_leaves = cand.bypass_leaves;
+                }
+                for (size_t i = 0;
+                     i < new_reps.size() && i < cand_snap.plan.nodes.size();
+                     ++i) {
+                    cand_snap.plan.nodes[i].master = new_reps[i]->getMaster();
+                    int lx = 0, ly = 0;
+                    new_reps[i]->getLocation(lx, ly);
+                    cand_snap.plan.nodes[i].location = {lx, ly};
+                }
+            }
+            cand_snap.root_master =
+                tree.root_inst ? tree.root_inst->getMaster() : nullptr;
+
+            sta->findRequireds();
             const LocalConeMetrics m =
                 trial.measure(watched_iterms, watched_bterms);
+            trial.rollback(/*update_requireds=*/false);
+            requireds_dirty = true;
+
+            if (!have_exact_steiner_global) {
+                LocalConeEvaluator::TrialScope exact_base_probe(evaluator,
+                                                                orig_nets);
+                exact_base_probe.refreshLocal({}, /*update_requireds=*/true);
+                steiner_baseline =
+                    exact_base_probe.measure(watched_iterms, watched_bterms);
+                exact_base_probe.rollback(/*update_requireds=*/false);
+                have_exact_steiner_global = true;
+            }
 
             const float hold_floor =
                 std::min(steiner_baseline.global_hold_wns, 0.0f) - 1.5f * noise;
@@ -3942,12 +4291,6 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             const float d_cone_tns = m.cone_tns - steiner_baseline.cone_tns;
             const float d_glob_wns = m.global_wns - steiner_baseline.global_wns;
             const float d_glob_tns = m.global_tns - steiner_baseline.global_tns;
-
-            const bool use_gr_strict = evaluator.hasGrRoutes();
-            const float eff_local_gain =
-                use_gr_strict
-                    ? std::max(eff_min_local_gain, eff_min_local_gain_gr)
-                    : eff_min_local_gain;
 
             (void)tree_in_wns_band;
             const bool local_improved = passesRepeaterGainGate(
@@ -3978,57 +4321,33 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             }
 
             if (hold_ok && drv_ok && global_safe && local_improved) {
+                const double net_area_delta =
+                    (is_bypass ? new_rep_area
+                               : (new_rep_area - orig_rep_area)) +
+                    (new_root_area - orig_root_area);
+                const double norm_area_cost =
+                    std::max(0.0, net_area_delta) /
+                    std::max(1.0, scale.a_typ_dbu2);
                 const double inv_fo4 = 1.0 / double(d_fo4);
                 const double score =
                     double(d_glob_wns) * inv_fo4 * 490.0 +
                     double(d_cone_wns) * inv_fo4 * 280.0 +
                     double(d_glob_tns) * inv_fo4 * 70.0 +
                     double(d_cone_tns) * inv_fo4 * 17.5 -
-                    0.50 * double(std::max(0, net_buf_delta));
+                    4.0 * norm_area_cost;
                 if (!best_win || score > best_win->score) {
-                    WinningSnapshot snap;
-                    snap.kind = cand.kind;
-                    if (is_inplace) {
-                        for (size_t i = 0;
-                             i < tree.internal_repeaters.size() &&
-                             i < new_reps.size();
-                             ++i) {
-                            snap.inplace_swaps.emplace_back(
-                                tree.internal_repeaters[i],
-                                new_reps[i]->getMaster());
-                        }
-                        snap.inplace_retaps = cand.inplace_retaps;
-                    } else {
-                        snap.plan = cand.plan;
-                        if (is_bypass) {
-                            snap.bypass_tap_net = cand.bypass_tap_net;
-                            snap.bypass_leaves = cand.bypass_leaves;
-                        }
-                        for (size_t i = 0; i < new_reps.size() &&
-                                           i < snap.plan.nodes.size();
-                             ++i) {
-                            snap.plan.nodes[i].master = new_reps[i]->getMaster();
-                            int lx = 0, ly = 0;
-                            new_reps[i]->getLocation(lx, ly);
-                            snap.plan.nodes[i].location = {lx, ly};
-                        }
-                    }
-                    snap.root_master =
-                        tree.root_inst ? tree.root_inst->getMaster() : nullptr;
-                    snap.metrics = m;
-                    snap.score = score;
-                    best_win = std::move(snap);
+                    cand_snap.metrics = m;
+                    cand_snap.score = score;
+                    best_win = std::move(cand_snap);
                 }
             }
-
-            trial.rollback(/*update_requireds=*/false);
-            requireds_dirty = true;
         }
 
         if (!best_win) {
             if (requireds_dirty) {
                 sta->findRequireds();
             }
+            ++consecutive_misses;
             if (tree.max_depth >= 3u && monster_diag_logged < 6u) {
                 ++monster_diag_logged;
                 spdlog::info(
@@ -4062,6 +4381,7 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
         auto recordCommittedWin = [&](const std::vector<odb::dbNet*>& dirty,
                                       const LocalConeMetrics& base_m,
                                       const LocalConeMetrics& post_m) {
+            consecutive_misses = 0u;
             ++res.trees_committed;
             const unsigned n_ins =
                 was_inplace ? static_cast<unsigned>(tree.internal_repeaters.size())

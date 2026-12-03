@@ -193,6 +193,7 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/repair/buffer.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/repair/drv.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/design_analysis.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/lef_layer_rc.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/algorithms/vt_groups.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/algorithms/cell_candidates.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/algorithms/delay_penalty.cpp

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "design_analysis.h"
 #include "algorithms/delay_penalty.h"
+#include "lef_layer_rc.h"
 #include "spdlog/spdlog.h"
 #include "sta/Clock.hh"
 #include "sta/EquivCells.hh"
@@ -460,15 +461,60 @@ DesignAnalysis::DesignAnalysis(odb::dbBlock* block, sta::dbSta* sta,
             tech_scale_.l_typ_w = std::max(1e-18, medianOf(inst_leaks));
         }
 
+        // 5. Reference interconnect RC over 20 standard-cell row heights from
+        // technology LEF signal routing layers (fallback to cell electrical scale).
+        {
+            double max_c_per_m = 0.0;
+            std::vector<double> layer_r_per_m;
+            if (block_ && block_->getDataBase() &&
+                block_->getDataBase()->getTech()) {
+                auto* tech = block_->getDataBase()->getTech();
+                const double tech_dbu =
+                    std::max(1, tech->getDbUnitsPerMicron());
+                for (auto* layer : tech->getLayers()) {
+                    if (!layer ||
+                        layer->getType() != odb::dbTechLayerType::ROUTING) {
+                        continue;
+                    }
+                    const auto rc = lefLayerRC(
+                        double(layer->getWidth()) / tech_dbu,
+                        layer->getResistance(), layer->getCapacitance(),
+                        layer->getEdgeCapacitance());
+                    if (rc && std::isfinite(rc->capacitance_per_meter) &&
+                        rc->capacitance_per_meter > 0.0) {
+                        max_c_per_m =
+                            std::max(max_c_per_m, rc->capacitance_per_meter);
+                    }
+                    if (rc && std::isfinite(rc->resistance_per_meter) &&
+                        rc->resistance_per_meter > 0.0) {
+                        layer_r_per_m.push_back(rc->resistance_per_meter);
+                    }
+                }
+            }
+            const double ref_len_m =
+                20.0 * double(tech_scale_.row_h_dbu) * 1.0e-6 /
+                double(std::max(1, tech_scale_.dbu_per_micron));
+            if (max_c_per_m > 0.0 && ref_len_m > 0.0) {
+                tech_scale_.c_wire_base =
+                    static_cast<float>(ref_len_m * max_c_per_m);
+            } else {
+                tech_scale_.c_wire_base = 5.0f * tech_scale_.c_typ;
+            }
+            if (!layer_r_per_m.empty() && ref_len_m > 0.0) {
+                tech_scale_.r_wire_base =
+                    static_cast<float>(ref_len_m * medianOf(layer_r_per_m));
+            }
+        }
+
         spdlog::debug(
             "tech-scale: d_fo4={:.2f}ps slew_typ={:.2f}ps c_typ={:.2f}fF "
-            "c_buf={:.2f}fF r_typ={:.1f}Ohm max_cap={:.1f}fF row_h={}dbu "
-            "clk_T={:.3f}ns noise={:.2f}ps",
+            "c_buf={:.2f}fF c_wire20h={:.2f}fF r_typ={:.1f}Ohm "
+            "max_cap={:.1f}fF row_h={}dbu clk_T={:.3f}ns noise={:.2f}ps",
             tech_scale_.d_fo4 * 1e12f, tech_scale_.slew_typ * 1e12f,
             tech_scale_.c_typ * 1e15f, tech_scale_.c_buf_typ * 1e15f,
-            tech_scale_.r_typ, tech_scale_.max_cap_typ * 1e15f,
-            tech_scale_.row_h_dbu, tech_scale_.clk_period * 1e9f,
-            tech_scale_.noiseFloor() * 1e12f);
+            tech_scale_.c_wire_base * 1e15f, tech_scale_.r_typ,
+            tech_scale_.max_cap_typ * 1e15f, tech_scale_.row_h_dbu,
+            tech_scale_.clk_period * 1e9f, tech_scale_.noiseFloor() * 1e12f);
     }
 }
 

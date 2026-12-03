@@ -65,6 +65,9 @@ class IncrementalAbacus {
     // Diagnostics & density-awareness queries for AreaRecovery / Clone / Move.
     double subrowUtilization(odb::dbInst* inst);
     double averageSubrowUtilization() const;
+    // Upper-quantile (e.g. P95) subrow utilization across non-trivial subrows,
+    // exposing localized placement hotspots even when chip-average util is ~70%.
+    double quantileSubrowUtilization(double quantile = 0.95) const;
     // Exact site-level local utilization in [0, 1] around (x_dbu, y_dbu) within
     // +/- half_w_dbu and +/- half_h_rows (returns 1.0 if blocked by macros).
     double localDensityAt(int x_dbu, int y_dbu, int half_w_dbu,
@@ -75,6 +78,21 @@ class IncrementalAbacus {
                               int cell_w_dbu, int search_radius_dbu,
                               double max_util, int& out_x_dbu,
                               int& out_y_dbu) const;
+
+    // Dual-state spatial feasibility check for repeater/clone insertion:
+    //   - wire_pass_ok : always true (wire-only DP states may cross dense bins)
+    //   - place_buf_ok : true iff a legal low-density pocket (<= max_local_density)
+    //                    exists within search_radius_dbu around (x_dbu, y_dbu)
+    struct PlacementFeasibility {
+        bool wire_pass_ok = true;
+        bool place_buf_ok = true;
+        int snapped_x = 0;
+        int snapped_y = 0;
+        double local_density = 0.0;
+    };
+    PlacementFeasibility queryBufferSite(int x_dbu, int y_dbu, int cell_w_dbu,
+                                         int search_radius_dbu,
+                                         double max_local_density = 0.92) const;
     unsigned totalMovedCells() const { return total_moved_cells_; }
     double maxDisplacementDbu() const { return max_disp_dbu_; }
 
