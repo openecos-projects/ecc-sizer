@@ -134,6 +134,7 @@ class IncrementalAbacus {
         std::unordered_map<int, CellRec> saved_cells;
         std::vector<std::pair<odb::dbInst*, int>> saved_inst_map;
         std::vector<std::pair<int, std::string>> removed_cells;
+        std::vector<int> saved_pending_cells;
         size_t orig_num_cells = 0;
         bool saved_overflow_failed = false;
     };

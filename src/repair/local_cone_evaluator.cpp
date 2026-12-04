@@ -297,7 +297,7 @@ void LocalConeEvaluator::refreshLocalNets(
 void LocalConeEvaluator::refreshLocalSizing(
     const std::vector<odb::dbNet*>& geom_changed_nets,
     const std::vector<odb::dbNet*>& pin_cap_only_nets,
-    bool update_requireds) const {
+    bool update_requireds, bool run_find_all_arrivals) const {
     if (!sta_) {
         return;
     }
@@ -331,7 +331,9 @@ void LocalConeEvaluator::refreshLocalSizing(
         fallback_refresh_();
         return;
     }
-    sta_->updateTiming(false);
+    if (run_find_all_arrivals || update_requireds) {
+        sta_->updateTiming(false);
+    }
     if (update_requireds) {
         sta_->findRequireds();
     }
@@ -441,6 +443,16 @@ LocalConeMetrics LocalConeEvaluator::measureCone(
         auto check_pin_slew = [&](const sta::Pin* pin) {
             if (!pin) {
                 return;
+            }
+            if (auto* g = sta_->graph()) {
+                sta::Vertex *pv = nullptr, *pbv = nullptr;
+                g->pinVertices(pin, pv, pbv);
+                if (pv) {
+                    sta_->findDelays(pv);
+                }
+                if (pbv) {
+                    sta_->findDelays(pbv);
+                }
             }
             sta::Slew slew;
             const sta::RiseFall* rf = nullptr;
@@ -634,16 +646,66 @@ FrozenConeBoundary LocalConeEvaluator::snapshotConeBoundary(
                     if (in_rf == sta::RiseFall::rise()) {
                         if (to_slk < best_to_slk_r) {
                             best_to_slk_r = to_slk;
-                            pr.crit_out_r = {edge, arc, to_v, ap_max, d0};
+                            pr.crit_out_r = {to_v,
+                                             static_cast<int>(in_rf->index()),
+                                             static_cast<int>(out_rf->index()),
+                                             ap_max, d0};
                         }
                     } else {
                         if (to_slk < best_to_slk_f) {
                             best_to_slk_f = to_slk;
-                            pr.crit_out_f = {edge, arc, to_v, ap_max, d0};
+                            pr.crit_out_f = {to_v,
+                                             static_cast<int>(in_rf->index()),
+                                             static_cast<int>(out_rf->index()),
+                                             ap_max, d0};
                         }
                     }
                 }
             }
+            // Align snapshot orig_delay with evalLiveOutArcDelay's exact max
+            // reduction across all matching (to_v, in_rf, out_rf) conditional
+            // arcs so a no-op evaluation guarantees orig_delay - d_live == 0.
+            auto alignMaxArcDelay = [&](FrozenConeBoundary::OutArcRef& ref) {
+                if (!ref.to_vertex || ref.in_rf_idx < 0 || ref.out_rf_idx < 0) {
+                    return;
+                }
+                float max_d = -std::numeric_limits<float>::infinity();
+                sta::VertexOutEdgeIterator a_it(cand_v, graph);
+                while (a_it.hasNext()) {
+                    sta::Edge* edge = a_it.next();
+                    if (!edge || edge->isWire() ||
+                        edge->role()->isTimingCheck() ||
+                        edge->to(graph) != ref.to_vertex) {
+                        continue;
+                    }
+                    const auto* aset = edge->timingArcSet();
+                    if (!aset) {
+                        continue;
+                    }
+                    for (const auto* arc : aset->arcs()) {
+                        if (!arc || !arc->fromEdge() || !arc->toEdge()) {
+                            continue;
+                        }
+                        const auto* frf = arc->fromEdge()->asRiseFall();
+                        const auto* trf = arc->toEdge()->asRiseFall();
+                        if (!frf || !trf ||
+                            static_cast<int>(frf->index()) != ref.in_rf_idx ||
+                            static_cast<int>(trf->index()) != ref.out_rf_idx) {
+                            continue;
+                        }
+                        const float d =
+                            float(graph->arcDelay(edge, arc, ref.ap_index));
+                        if (std::isfinite(d) && d > max_d) {
+                            max_d = d;
+                        }
+                    }
+                }
+                if (std::isfinite(max_d)) {
+                    ref.orig_delay = max_d;
+                }
+            };
+            alignMaxArcDelay(pr.crit_out_r);
+            alignMaxArcDelay(pr.crit_out_f);
         }
         return pr;
     };
@@ -679,7 +741,7 @@ FrozenConeBoundary LocalConeEvaluator::snapshotConeBoundary(
 
     // Track true upstream fanin siblings in a SEPARATE guard list so sibling
     // slacks never mask cone_worst_slack (d_cone = 0), while still protecting
-    // global_wns if root upsizing overloads a critical fanin net!
+    // global_wns if root or downstream polish overloads a critical fanin net!
     unsigned fanin_sibs = 0;
     for (auto* fn : fanin_orig_nets) {
         if (!fn || !isManagedSignalNet(fn) || fanin_sibs >= 16u) {
@@ -712,6 +774,49 @@ LocalConeMetrics LocalConeEvaluator::measureFrozenCone(
     auto* graph = sta_->graph();
     const auto& scenes = sta_->scenes();
 
+    auto evalLiveOutArcDelay =
+        [&](sta::Vertex* from_v,
+            const FrozenConeBoundary::OutArcRef& ref) -> float {
+        if (!from_v || !ref.to_vertex || ref.in_rf_idx < 0 ||
+            ref.out_rf_idx < 0) {
+            return std::numeric_limits<float>::quiet_NaN();
+        }
+        // Trigger level-bounded forward arrival through to_vertex so
+        // graph->arcDelay reflects from_v's live slew and any cell swap.
+        (void)sta_->arrival(ref.to_vertex, sta::RiseFallBoth::riseFall(),
+                            scenes, sta::MinMax::max());
+        float d_live = -std::numeric_limits<float>::infinity();
+        sta::VertexOutEdgeIterator e_it(from_v, graph);
+        while (e_it.hasNext()) {
+            sta::Edge* edge = e_it.next();
+            if (!edge || edge->isWire() || edge->role()->isTimingCheck() ||
+                edge->to(graph) != ref.to_vertex) {
+                continue;
+            }
+            const auto* aset = edge->timingArcSet();
+            if (!aset) {
+                continue;
+            }
+            for (const auto* arc : aset->arcs()) {
+                if (!arc || !arc->fromEdge() || !arc->toEdge()) {
+                    continue;
+                }
+                const auto* frf = arc->fromEdge()->asRiseFall();
+                const auto* trf = arc->toEdge()->asRiseFall();
+                if (!frf || !trf || frf->index() != ref.in_rf_idx ||
+                    trf->index() != ref.out_rf_idx) {
+                    continue;
+                }
+                const float d = float(graph->arcDelay(edge, arc, ref.ap_index));
+                if (std::isfinite(d) && d > d_live) {
+                    d_live = d;
+                }
+            }
+        }
+        return std::isfinite(d_live) ? d_live
+                                     : std::numeric_limits<float>::quiet_NaN();
+    };
+
     auto evalSetupPin = [&](const FrozenConeBoundary::PinReq& pr) -> float {
         float setup_s = std::numeric_limits<float>::infinity();
         if (std::isfinite(pr.orig_slk_max_r)) {
@@ -720,20 +825,10 @@ LocalConeMetrics LocalConeEvaluator::measureFrozenCone(
                 sta::MinMax::max()));
             if (std::isfinite(ar) && std::abs(ar) < 1.0e18f) {
                 float d_sink_delta = 0.0f;
-                if (pr.crit_out_r.edge && pr.crit_out_r.arc &&
-                    pr.crit_out_r.to_vertex) {
-                    // Trigger level-bounded forward arrival through to_vertex
-                    // so graph->arcDelay reflects pr.vertex's live slew!
-                    (void)sta_->arrival(
-                        pr.crit_out_r.to_vertex,
-                        sta::RiseFallBoth::riseFall(), scenes,
-                        sta::MinMax::max());
-                    const float d_live = float(graph->arcDelay(
-                        pr.crit_out_r.edge, pr.crit_out_r.arc,
-                        pr.crit_out_r.ap_index));
-                    if (std::isfinite(d_live)) {
-                        d_sink_delta = pr.crit_out_r.orig_delay - d_live;
-                    }
+                const float d_live =
+                    evalLiveOutArcDelay(pr.vertex, pr.crit_out_r);
+                if (std::isfinite(d_live)) {
+                    d_sink_delta = pr.crit_out_r.orig_delay - d_live;
                 }
                 setup_s = std::min(
                     setup_s,
@@ -747,18 +842,10 @@ LocalConeMetrics LocalConeEvaluator::measureFrozenCone(
                 sta::MinMax::max()));
             if (std::isfinite(af) && std::abs(af) < 1.0e18f) {
                 float d_sink_delta = 0.0f;
-                if (pr.crit_out_f.edge && pr.crit_out_f.arc &&
-                    pr.crit_out_f.to_vertex) {
-                    (void)sta_->arrival(
-                        pr.crit_out_f.to_vertex,
-                        sta::RiseFallBoth::riseFall(), scenes,
-                        sta::MinMax::max());
-                    const float d_live = float(graph->arcDelay(
-                        pr.crit_out_f.edge, pr.crit_out_f.arc,
-                        pr.crit_out_f.ap_index));
-                    if (std::isfinite(d_live)) {
-                        d_sink_delta = pr.crit_out_f.orig_delay - d_live;
-                    }
+                const float d_live =
+                    evalLiveOutArcDelay(pr.vertex, pr.crit_out_f);
+                if (std::isfinite(d_live)) {
+                    d_sink_delta = pr.crit_out_f.orig_delay - d_live;
                 }
                 setup_s = std::min(
                     setup_s,
@@ -833,6 +920,16 @@ LocalConeMetrics LocalConeEvaluator::measureFrozenCone(
         auto check_pin_slew = [&](const sta::Pin* pin) {
             if (!pin) {
                 return;
+            }
+            if (auto* g = sta_->graph()) {
+                sta::Vertex *pv = nullptr, *pbv = nullptr;
+                g->pinVertices(pin, pv, pbv);
+                if (pv) {
+                    sta_->findDelays(pv);
+                }
+                if (pbv) {
+                    sta_->findDelays(pbv);
+                }
             }
             sta::Slew slew;
             const sta::RiseFall* rf = nullptr;
@@ -1476,6 +1573,10 @@ LocalTuneStats LocalConeEvaluator::TrialScope::tuneNeighborhood(
                     for (auto* mi : moved) {
                         for (auto* mn :
                              incidentSignalNets(eval_.sta_, network, mi)) {
+                            // Register displaced neighbor nets BEFORE Steiner RC
+                            // overwrites their GR parasitics so TrialScope
+                            // rollback restores exact original GR RC!
+                            trackOriginalNet(mn);
                             if (std::find(geom_nets.begin(), geom_nets.end(),
                                           mn) == geom_nets.end()) {
                                 geom_nets.push_back(mn);
@@ -1572,6 +1673,9 @@ LocalTuneStats LocalConeEvaluator::TrialScope::tuneNeighborhood(
                         for (auto* mi : moved) {
                             for (auto* mn :
                                  incidentSignalNets(eval_.sta_, network, mi)) {
+                                // Register displaced neighbor nets BEFORE
+                                // Steiner RC overwrites their GR parasitics!
+                                trackOriginalNet(mn);
                                 if (std::find(geom_nets.begin(),
                                               geom_nets.end(),
                                               mn) == geom_nets.end()) {
@@ -1623,7 +1727,8 @@ LocalTuneStats LocalConeEvaluator::TrialScope::tuneNeighborhood(
                     eval_.abacus_->rollbackTx();
                 }
                 eval_.refreshLocalSizing(geom_nets, inst_nets,
-                                         /*update_requireds=*/false);
+                                         /*update_requireds=*/false,
+                                         /*run_find_all_arrivals=*/false);
             }
 
             if (best_master) {
@@ -1648,6 +1753,349 @@ LocalTuneStats LocalConeEvaluator::TrialScope::tuneNeighborhood(
     // TrialScope::measure() sees exact global WNS/TNS/hold.
     eval_.sta_->updateTiming(false);
     eval_.sta_->findRequireds();
+    return stats;
+}
+
+LocalTuneStats LocalConeEvaluator::TrialScope::polishFrozenCone(
+    const std::vector<odb::dbInst*>& focus_insts,
+    const FrozenConeBoundary& boundary, const LocalTuneOptions& opts,
+    std::vector<std::pair<odb::dbInst*, odb::dbMaster*>>* out_applied_swaps) {
+    LocalTuneStats stats;
+    if (!active_ || !eval_.cells_ || !eval_.analysis_ || !eval_.sta_ ||
+        boundary.pins.empty()) {
+        return stats;
+    }
+    auto* network = eval_.sta_->getDbNetwork();
+    const auto& scale = eval_.analysis_->techScale();
+    const float d_fo4 = scale.d_fo4;
+    const float noise = scale.noiseFloor();
+    const double norm_area = std::max(1.0, scale.a_typ_dbu2);
+    const float eff_min_gain =
+        (opts.min_slack_gain >= 0.0f) ? opts.min_slack_gain : (0.5f * noise);
+
+    std::vector<odb::dbInst*> insts;
+    insts.reserve(std::min<size_t>(focus_insts.size(), opts.max_insts));
+    std::unordered_set<odb::dbInst*> seen;
+    std::unordered_map<odb::dbInst*, odb::dbMaster*> orig_masters;
+    for (auto* inst : focus_insts) {
+        if (!inst || !seen.insert(inst).second) {
+            continue;
+        }
+        if (!isEligibleForLocalSizing(inst, eval_.sta_, network, eval_.analysis_,
+                                      eval_.common_, opts)) {
+            continue;
+        }
+        insts.push_back(inst);
+        orig_masters.emplace(inst, inst->getMaster());
+        trackIncidentOriginalNets(inst);
+        if (insts.size() >= opts.max_insts) {
+            break;
+        }
+    }
+    if (insts.empty()) {
+        return stats;
+    }
+
+    auto collectShortlist = [&](odb::dbInst* inst,
+                                bool drv_pressure) -> std::vector<odb::dbMaster*> {
+        std::vector<odb::dbMaster*> chosen;
+        auto* cur_m = inst->getMaster();
+        const auto* cur_lc = network->libertyCell(inst);
+        const auto* fam = eval_.analysis_->equivalentFamilyIndices(cur_m);
+        if (!cur_lc || !fam || fam->empty()) {
+            return chosen;
+        }
+        const double cur_area = detail::area(cur_m);
+        const int cur_vt = eval_.analysis_->vtRank(cur_lc);
+        const bool has_vt = eval_.analysis_->hasVtGroups();
+        const auto cur_drv = eval_.analysis_->driveKey(cur_m);
+        const auto& choices = eval_.analysis_->cellChoices();
+
+        std::vector<const detail::CellModel*> vt_same;
+        std::vector<const detail::CellModel*> ups;
+        std::vector<const detail::CellModel*> downs;
+        for (size_t idx : *fam) {
+            const auto& cm = choices[idx];
+            if (!cm.master || !cm.cell || cm.master == cur_m) {
+                continue;
+            }
+            if (has_vt && eval_.analysis_->vtRank(cm.cell) < cur_vt) {
+                continue;
+            }
+            if (opts.zero_displacement_only &&
+                (cm.master->getWidth() > cur_m->getWidth() ||
+                 cm.master->getHeight() != cur_m->getHeight() ||
+                 cm.master->getSite() != cur_m->getSite())) {
+                continue;
+            }
+            const double ca = detail::area(cm.master);
+            const auto cd = eval_.analysis_->driveKey(cm.master);
+            const bool same_drv =
+                (cur_drv && cd)
+                    ? (*cur_drv == *cd)
+                    : eval_.analysis_->isVtSwap(cur_m, cm.master);
+            if (same_drv && ca <= cur_area + 1e-6 &&
+                (!has_vt || eval_.analysis_->vtRank(cm.cell) > cur_vt)) {
+                vt_same.push_back(&cm);
+            } else if (ca > cur_area + 1e-6) {
+                ups.push_back(&cm);
+            } else if (opts.allow_downsize && ca < cur_area - 1e-6 &&
+                       !drv_pressure) {
+                downs.push_back(&cm);
+            }
+        }
+        auto sortByAreaFastVt = [&](std::vector<const detail::CellModel*>& v) {
+            std::sort(v.begin(), v.end(),
+                      [&](const detail::CellModel* a,
+                          const detail::CellModel* b) {
+                          const double aa = detail::area(a->master);
+                          const double ab = detail::area(b->master);
+                          if (std::abs(aa - ab) > 1e-6) {
+                              return aa < ab;
+                          }
+                          return eval_.analysis_->vtRank(a->cell) >
+                                 eval_.analysis_->vtRank(b->cell);
+                      });
+        };
+        sortByAreaFastVt(vt_same);
+        sortByAreaFastVt(ups);
+        sortByAreaFastVt(downs);
+
+        const unsigned cap_cands = std::max(2u, opts.max_candidates_per_inst);
+        auto pushU = [&](odb::dbMaster* m) {
+            if (m && chosen.size() < cap_cands &&
+                std::find(chosen.begin(), chosen.end(), m) == chosen.end()) {
+                chosen.push_back(m);
+            }
+        };
+        if (!vt_same.empty()) {
+            pushU(vt_same.front()->master);
+        }
+        std::vector<const detail::CellModel*> dedup_ups;
+        for (const auto* cm : ups) {
+            if (dedup_ups.empty() ||
+                std::abs(detail::area(cm->master) -
+                         detail::area(dedup_ups.back()->master)) > 1e-6) {
+                dedup_ups.push_back(cm);
+            }
+        }
+        if (!dedup_ups.empty()) {
+            pushU(dedup_ups[0]->master);
+            if (dedup_ups.size() > 2u) {
+                pushU(dedup_ups[dedup_ups.size() / 2u]->master);
+            }
+            if (dedup_ups.size() > 1u) {
+                pushU(dedup_ups.back()->master);
+            }
+        }
+        if (!downs.empty() && chosen.size() < cap_cands) {
+            pushU(downs.back()->master);
+        }
+        return chosen;
+    };
+
+    auto applySwapZeroReq = [&](odb::dbInst* inst,
+                                odb::dbMaster* cand_master) -> bool {
+        if (!inst || !cand_master || inst->getMaster() == cand_master) {
+            return false;
+        }
+        const auto inst_nets = incidentSignalNets(eval_.sta_, network, inst);
+        const int prev_w = static_cast<int>(inst->getMaster()->getWidth());
+        const int new_w = static_cast<int>(cand_master->getWidth());
+
+        EcoTransaction apply_tx(eval_.block_);
+        bool apply_abacus = false;
+        if (eval_.abacus_ && eval_.abacus_->active()) {
+            eval_.abacus_->beginTx();
+            apply_abacus = true;
+        }
+        bool ok = replaceCell({inst, cand_master});
+        std::vector<odb::dbNet*> geom_nets;
+        if (ok && apply_abacus && new_w != prev_w) {
+            ok = eval_.abacus_->resizeCell(inst, new_w);
+            if (ok) {
+                geom_nets = inst_nets;
+                std::vector<odb::dbInst*> moved;
+                eval_.abacus_->applyPendingToDb(&moved);
+                for (auto* mi : moved) {
+                    trackIncidentOriginalNets(mi);
+                    for (auto* mn : incidentSignalNets(eval_.sta_, network, mi)) {
+                        if (std::find(geom_nets.begin(), geom_nets.end(), mn) ==
+                            geom_nets.end()) {
+                            geom_nets.push_back(mn);
+                        }
+                    }
+                }
+            }
+        }
+        if (!ok) {
+            apply_tx.rollback();
+            if (apply_abacus) {
+                eval_.abacus_->rollbackTx();
+            }
+            eval_.refreshLocalSizing(geom_nets, inst_nets,
+                                     /*update_requireds=*/false,
+                                     /*run_find_all_arrivals=*/false);
+            return false;
+        }
+        apply_tx.commit();
+        if (apply_abacus) {
+            eval_.abacus_->commitTx();
+        }
+        eval_.refreshLocalSizing(geom_nets, inst_nets,
+                                 /*update_requireds=*/false,
+                                 /*run_find_all_arrivals=*/false);
+        return true;
+    };
+
+    LocalConeMetrics cur_m = measureFrozen(boundary);
+    const float hold_floor =
+        std::min(boundary.ref_global_hold_wns, 0.0f) - 1.5f * noise;
+
+    for (unsigned round = 0; round < opts.max_rounds; ++round) {
+        bool round_improved = false;
+        for (auto* inst : insts) {
+            const auto inst_nets = incidentSignalNets(eval_.sta_, network, inst);
+            if (inst_nets.empty()) {
+                continue;
+            }
+            const bool drv_pressure =
+                cur_m.totalLocalDrv() > 0u ||
+                cur_m.worst_slew_ratio > opts.slew_repair_ratio ||
+                cur_m.worst_cap_ratio > opts.cap_repair_ratio;
+            const auto cands = collectShortlist(inst, drv_pressure);
+            if (cands.empty()) {
+                continue;
+            }
+
+            odb::dbMaster* best_master = nullptr;
+            double best_score = -1e30;
+            LocalConeMetrics best_m = cur_m;
+            const double cur_area = detail::area(inst->getMaster());
+            const int prev_w = static_cast<int>(inst->getMaster()->getWidth());
+
+            for (auto* cand : cands) {
+                const int new_w = static_cast<int>(cand->getWidth());
+                EcoTransaction probe_tx(eval_.block_);
+                bool probe_abacus = false;
+                if (eval_.abacus_ && eval_.abacus_->active()) {
+                    eval_.abacus_->beginTx();
+                    probe_abacus = true;
+                }
+                ++stats.evaluated_candidates;
+                bool ok = replaceCell({inst, cand});
+                std::vector<odb::dbNet*> geom_nets;
+                if (ok && probe_abacus && new_w != prev_w) {
+                    ok = eval_.abacus_->resizeCell(inst, new_w);
+                    if (ok) {
+                        geom_nets = inst_nets;
+                        std::vector<odb::dbInst*> moved;
+                        eval_.abacus_->applyPendingToDb(&moved);
+                        for (auto* mi : moved) {
+                            for (auto* mn :
+                                 incidentSignalNets(eval_.sta_, network, mi)) {
+                                // Register displaced neighbor nets BEFORE
+                                // Steiner RC overwrites their GR parasitics!
+                                trackOriginalNet(mn);
+                                if (std::find(geom_nets.begin(),
+                                              geom_nets.end(),
+                                              mn) == geom_nets.end()) {
+                                    geom_nets.push_back(mn);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (ok) {
+                    eval_.refreshLocalSizing(geom_nets, inst_nets,
+                                             /*update_requireds=*/false,
+                                             /*run_find_all_arrivals=*/false);
+                    const LocalConeMetrics m = measureFrozen(boundary, geom_nets);
+                    const bool hold_ok =
+                        !opts.check_hold || (m.global_hold_wns >= hold_floor);
+                    const bool drv_ok =
+                        m.totalLocalDrv() <= cur_m.totalLocalDrv() &&
+                        m.worst_slew_ratio <=
+                            std::max(cur_m.worst_slew_ratio + 0.02f, 0.94f) &&
+                        m.worst_cap_ratio <=
+                            std::max(cur_m.worst_cap_ratio + 0.02f, 0.96f);
+                    const bool drv_fixed =
+                        (m.totalLocalDrv() < cur_m.totalLocalDrv()) ||
+                        (cur_m.worst_slew_ratio > opts.slew_repair_ratio &&
+                         m.worst_slew_ratio < cur_m.worst_slew_ratio - 0.04f) ||
+                        (cur_m.worst_cap_ratio > opts.cap_repair_ratio &&
+                         m.worst_cap_ratio < cur_m.worst_cap_ratio - 0.04f);
+                    const float d_wns = m.global_wns - cur_m.global_wns;
+                    const float d_cone =
+                        m.cone_worst_slack - cur_m.cone_worst_slack;
+                    const float d_tns = m.cone_tns - cur_m.cone_tns;
+                    const bool is_width_growing = (new_w > prev_w);
+                    const float req_cone_gain =
+                        is_width_growing
+                            ? std::max(eff_min_gain, 0.06f * d_fo4)
+                            : eff_min_gain;
+                    const bool global_safe = d_wns >= -noise;
+                    const bool timing_gain =
+                        (d_cone > req_cone_gain && d_tns >= -2.0f * noise) ||
+                        (!is_width_growing && d_cone >= -0.5f * noise &&
+                         d_tns > 3.0f * eff_min_gain);
+                    const bool drv_gain =
+                        drv_fixed && d_cone >= -1.5f * noise;
+
+                    if (hold_ok && drv_ok && global_safe &&
+                        (timing_gain || drv_gain)) {
+                        const double d_area = detail::area(cand) - cur_area;
+                        const double score =
+                            (drv_fixed ? 25.0 : 0.0) +
+                            double(d_cone) / double(d_fo4) * 350.0 +
+                            double(d_tns) / double(d_fo4) * 45.0 -
+                            std::max(0.0, d_area) / norm_area * 0.15;
+                        if (score > best_score) {
+                            best_score = score;
+                            best_master = cand;
+                            best_m = m;
+                        }
+                    }
+                }
+                probe_tx.rollback();
+                if (probe_abacus) {
+                    eval_.abacus_->rollbackTx();
+                }
+                eval_.refreshLocalSizing(geom_nets, inst_nets,
+                                         /*update_requireds=*/false,
+                                         /*run_find_all_arrivals=*/false);
+            }
+
+            if (best_master) {
+                const bool was_down =
+                    detail::area(best_master) < cur_area - 1e-6;
+                const bool was_drv = best_m.totalLocalDrv() < cur_m.totalLocalDrv();
+                if (applySwapZeroReq(inst, best_master)) {
+                    cur_m = measureFrozen(boundary);
+                    round_improved = true;
+                    if (was_drv) {
+                        ++stats.drv_fixes;
+                    } else if (was_down) {
+                        ++stats.downsizes;
+                    } else {
+                        ++stats.upsizes;
+                    }
+                }
+            }
+        }
+        if (!round_improved) {
+            break;
+        }
+    }
+
+    if (out_applied_swaps) {
+        out_applied_swaps->clear();
+        for (auto* inst : insts) {
+            if (inst && inst->getMaster() != orig_masters[inst]) {
+                out_applied_swaps->emplace_back(inst, inst->getMaster());
+            }
+        }
+    }
     return stats;
 }
 

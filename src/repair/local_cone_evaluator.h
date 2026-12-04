@@ -62,9 +62,9 @@ struct LocalConeMetrics {
 // triggering O(N_chip) full-graph findRequireds() traversals.
 struct FrozenConeBoundary {
     struct OutArcRef {
-        sta::Edge* edge = nullptr;
-        const sta::TimingArc* arc = nullptr;
         sta::Vertex* to_vertex = nullptr;
+        int in_rf_idx = -1;
+        int out_rf_idx = -1;
         size_t ap_index = 0;
         float orig_delay = 0.0f;
     };
@@ -146,10 +146,12 @@ class LocalConeEvaluator {
     // Fast sizing-only incremental update: re-estimates Steiner RC ONLY on
     // geometry-changed nets (when width changed or neighbors shifted), marks
     // pin-cap-only nets delay-invalid in O(1), skips Network::clear(), and
-    // optionally skips backward required propagation for upstream-only probes.
+    // optionally skips backward required propagation and full-chip
+    // findAllArrivals() when callers evaluate lazily against a FrozenConeBoundary.
     void refreshLocalSizing(const std::vector<odb::dbNet*>& geom_changed_nets,
                             const std::vector<odb::dbNet*>& pin_cap_only_nets,
-                            bool update_requireds = true) const;
+                            bool update_requireds = true,
+                            bool run_find_all_arrivals = true) const;
 
     // Restore original GR (or Steiner) parasitics on the supplied live nets
     // and run live incremental OpenSTA.
@@ -265,6 +267,17 @@ class LocalConeEvaluator::TrialScope {
                      const std::vector<odb::dbITerm*>& watched_iterms,
                      const std::vector<odb::dbBTerm*>& watched_bterms,
                      const LocalTuneOptions& opts = {});
+
+    // Zero-findRequireds() 1-hop coordinate sizing polish evaluated strictly
+    // against a frozen 2-hop boundary snapshot (~1-2ms/candidate).
+    // Optionally populates `out_applied_swaps` with every (inst, final_master)
+    // whose master changed relative to entry.
+    LocalTuneStats polishFrozenCone(
+        const std::vector<odb::dbInst*>& focus_insts,
+        const FrozenConeBoundary& boundary,
+        const LocalTuneOptions& opts = {},
+        std::vector<std::pair<odb::dbInst*, odb::dbMaster*>>*
+            out_applied_swaps = nullptr);
 
     // Commit this trial into OpenDB + IncrementalAbacus, unpause GR observers,
     // and mark all live dirty nets for incremental global routing.

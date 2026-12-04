@@ -479,6 +479,7 @@ void IncrementalAbacus::beginTx() {
     TxFrame frame;
     frame.orig_num_cells = cells_.size();
     frame.saved_overflow_failed = overflow_failed_;
+    frame.saved_pending_cells = pending_cells_;
     tx_stack_.push_back(std::move(frame));
 }
 
@@ -541,7 +542,7 @@ void IncrementalAbacus::rollbackTx() {
         }
     }
     overflow_failed_ = frame.saved_overflow_failed;
-    pending_cells_.clear();
+    pending_cells_ = std::move(frame.saved_pending_cells);
 }
 
 void IncrementalAbacus::collapseSubrowCells(int sr_id, bool record_pending) {
