@@ -34,6 +34,7 @@
 #include "db_sta/dbNetwork.hh"
 #include "db_sta/dbSta.hh"
 #include "est/EstimateParasitics.h"
+#include "grt/GlobalRouter.h"
 #include "odb/db.h"
 #include "rsz/Resizer.hh"
 #include "spdlog/spdlog.h"
@@ -43,6 +44,8 @@
 #include "sta/GraphClass.hh"
 #include "sta/Liberty.hh"
 #include "sta/MinMax.hh"
+#include "sta/PathEnd.hh"
+#include "sta/PathExpanded.hh"
 #include "sta/Mode.hh"
 #include "sta/NetworkClass.hh"
 #include "sta/Path.hh"
@@ -1086,6 +1089,7 @@ struct UnifiedMoveProposal {
     std::vector<odb::dbInst*> extra_locked_insts;
     std::vector<odb::dbNet*> extra_locked_nets;
     std::vector<std::pair<odb::dbNet*, float>> upstream_cap_deltas;
+    std::vector<std::pair<odb::dbInst*, odb::dbMaster*>> polish_resizes;
 };
 
 enum class ConePhaseKind : uint8_t {
@@ -1375,13 +1379,14 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             }
         };
         const auto resizeInAbacus = [&](odb::dbInst* inst, odb::dbMaster* old_m,
-                                        odb::dbMaster* new_m) {
+                                        odb::dbMaster* new_m) -> bool {
             if (!inc_abacus.active() || !inst || !old_m || !new_m ||
                 old_m->getWidth() == new_m->getWidth()) {
-                return;
+                return true;
             }
             ScopedTimer ltimer{result.legalize_ms};
-            inc_abacus.resizeCell(inst, static_cast<int>(new_m->getWidth()));
+            return inc_abacus.resizeCell(inst,
+                                         static_cast<int>(new_m->getWidth()));
         };
         const auto removeInAbacus = [&](odb::dbInst* inst) {
             if (!inc_abacus.active() || !inst) {
@@ -1395,8 +1400,13 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 return;
             }
             ScopedTimer ltimer{result.legalize_ms};
+            // Always record Abacus placement writes inside a child
+            // EcoTransaction merged into the active outer transaction so
+            // earlier child commit/rollback calls cannot leave journal_ null.
+            EcoTransaction leg_tx(block);
             std::vector<odb::dbInst*> moved;
             inc_abacus.applyPendingToDb(&moved);
+            leg_tx.commit();
             for (auto* mi : moved) {
                 markInstDirty(mi);
             }
@@ -1844,8 +1854,29 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     };
 
                     std::optional<UnifiedMoveProposal> best_move;
+                    const bool multi_cand_topo =
+                        (cfg.row == ConeWaveKind::TopoBreakthrough &&
+                         local_eval.canUseLocalSteinerRc());
+                    // In TopoBreakthrough, retain up to Top-2 distinct op-class
+                    // proposals per net so the frozen-cone sandbox picks the
+                    // real STA winner instead of relying on analytical proxies.
+                    std::vector<UnifiedMoveProposal> topo_cands;
                     // Strict ROI comparator (TopoBreakthrough / StarFlatten):
                     auto considerStrictRoi = [&](UnifiedMoveProposal&& cand) {
+                        if (multi_cand_topo) {
+                            for (auto& ex : topo_cands) {
+                                if (ex.op_class == cand.op_class) {
+                                    if (cand.weighted_roi > ex.weighted_roi ||
+                                        (cand.weighted_roi == ex.weighted_roi &&
+                                         cand.clamped_gain > ex.clamped_gain)) {
+                                        ex = std::move(cand);
+                                    }
+                                    return;
+                                }
+                            }
+                            topo_cands.push_back(std::move(cand));
+                            return;
+                        }
                         if (!best_move ||
                             cand.weighted_roi > best_move->weighted_roi ||
                             (cand.weighted_roi == best_move->weighted_roi &&
@@ -2128,6 +2159,13 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                         : ConeOpClass::DriverResize;
                                 std::string akey = makeSwapActionKey(
                                     dnode.net, cls, sm.inst, sm.master);
+                                for (const auto& [ci, cm] : sm.companion_swaps) {
+                                    if (ci && cm) {
+                                        akey += "+" +
+                                                std::to_string(ci->getId()) +
+                                                "->" + cm->getName();
+                                    }
+                                }
                                 if (isFailed(cls, akey)) {
                                     continue;
                                 }
@@ -2158,6 +2196,12 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                 prop.is_vt = sm.is_vt;
                                 prop.upstream_cap_deltas =
                                     std::move(sm.upstream_cap_deltas);
+                                for (const auto& [ci, cm] : sm.companion_swaps) {
+                                    if (ci && cm) {
+                                        prop.extra_locked_insts.push_back(ci);
+                                        prop.polish_resizes.emplace_back(ci, cm);
+                                    }
+                                }
                                 considerTieredRoi(std::move(prop));
                             }
                         }
@@ -2861,8 +2905,40 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         }
                     }
 
-                    // Immediately notify VirtualSlackGraph (incremental AT/RT reduction):
-                    if (best_move && best_move->weighted_roi >= cfg.roi_cutoff) {
+                    if (multi_cand_topo) {
+                        // Sort distinct op-class candidates by ROI, notify
+                        // probe_graph ONCE with the top candidate's gain so
+                        // correlated upstream/downstream nets stay properly
+                        // attenuated (avoiding floor collisions), and emit
+                        // Top-2 distinct op-classes only for critical bucket 0/1!
+                        std::stable_sort(
+                            topo_cands.begin(), topo_cands.end(),
+                            [](const UnifiedMoveProposal& a,
+                               const UnifiedMoveProposal& b) {
+                                if (a.weighted_roi != b.weighted_roi) {
+                                    return a.weighted_roi > b.weighted_roi;
+                                }
+                                return a.clamped_gain > b.clamped_gain;
+                            });
+                        const size_t max_emit =
+                            (slackBucketOf(dnode.orig_slack) <= 1) ? 2u : 1u;
+                        size_t pushed = 0;
+                        for (auto& tc : topo_cands) {
+                            if (tc.weighted_roi < cfg.roi_cutoff) {
+                                continue;
+                            }
+                            if (pushed == 0u) {
+                                probe_graph.notifyDeltaSlack(
+                                    dnode.cone_idx, float(tc.clamped_gain));
+                            }
+                            proposals.push_back(std::move(tc));
+                            if (++pushed >= max_emit) {
+                                break;
+                            }
+                        }
+                    } else if (best_move &&
+                               best_move->weighted_roi >= cfg.roi_cutoff) {
+                        // Immediately notify VirtualSlackGraph (incremental AT/RT reduction):
                         probe_graph.notifyDeltaSlack(
                             dnode.cone_idx, float(best_move->clamped_gain));
                         proposals.push_back(std::move(*best_move));
@@ -2925,13 +3001,16 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             if (cfg.row == ConeWaveKind::TopoBreakthrough &&
                 local_eval.canUseLocalSteinerRc()) {
                 ScopedTimer sb_timer{result.probe_ms};
+                auto* network = sta->getDbNetwork();
                 const size_t sb_limit = std::min<size_t>(
                     proposals.size(),
                     std::max<size_t>(16u, size_t(cfg.batch_limit) * 2u));
 
                 struct SbSpec {
                     bool active = false;
+                    odb::dbInst* root_drv_inst = nullptr;
                     std::vector<odb::dbNet*> orig_nets;
+                    std::vector<odb::dbInst*> pre_focus_insts;
                     FrozenConeBoundary boundary;
                 };
                 std::vector<SbSpec> sb_specs(sb_limit);
@@ -3011,6 +3090,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     if (watched_iterms.empty() && watched_bterms.empty()) {
                         continue;
                     }
+                    spec.root_drv_inst = root_drv_inst;
                     spec.boundary = local_eval.snapshotConeBoundary(
                         watched_iterms, watched_bterms, fanin_nets,
                         /*ensure_requireds=*/!ensured_req_once, root_drv_inst);
@@ -3050,6 +3130,11 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         local_eval, spec.orig_nets,
                         /*pause_gr_observers=*/true);
                     bool applied_sb = false;
+                    std::vector<odb::dbInst*> sb_created_bufs;
+                    odb::dbInst* sb_clone_inst = nullptr;
+                    odb::dbMaster* pre_root_master =
+                        spec.root_drv_inst ? spec.root_drv_inst->getMaster()
+                                           : nullptr;
                     if (p.buffer_plan) {
                         odb::dbInst* dr_inst =
                             p.buffer_plan->driver_replacement
@@ -3081,11 +3166,13 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                     dr_inst,
                                     static_cast<int>(dr_new_m->getWidth()));
                             }
+                            sb_created_bufs.reserve(edit_res.insertions.size());
                             for (const auto& ins : edit_res.insertions) {
                                 // Only output_net is newly created; input_net
                                 // is p.driver_net (an existing original net).
                                 sb.trackCreatedNet(ins.output_net);
                                 sb.trackCreatedInst(ins.buffer);
+                                sb_created_bufs.push_back(ins.buffer);
                                 if (ins.buffer && inc_abacus.active()) {
                                     int lx = 0, ly = 0;
                                     ins.buffer->getLocation(lx, ly);
@@ -3110,6 +3197,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         if (odb::dbInst* c_inst = setup_ops::applyCloneGate(
                                 sta, *p.clone_plan, cname, nname)) {
                             sb.trackCreatedInst(c_inst);
+                            sb_clone_inst = c_inst;
                             for (auto* cp : c_inst->getITerms()) {
                                 if (cp->getIoType() == odb::dbIoType::OUTPUT &&
                                     cp->getNet()) {
@@ -3141,8 +3229,183 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     }
 
                     sb.refreshLocal({}, /*update_requireds=*/false);
-                    const LocalConeMetrics post_m =
+                    const LocalConeMetrics pre_polish_m =
                         sb.measureFrozen(spec.boundary);
+                    const float pre_d_cone =
+                        pre_polish_m.cone_worst_slack - base_m.cone_worst_slack;
+
+                    // Sandbox-embedded zero-findRequireds() 1-hop co-polish:
+                    // only spend polish budget on plausible topologies
+                    // (pre_d_cone >= -0.75 * d_std), jointly refining newly
+                    // inserted buffers/clones, the root driver, critical 1-hop
+                    // fanin drivers, and weak 1-hop downstream gates!
+                    std::unordered_map<odb::dbInst*, odb::dbMaster*>
+                        post_apply_masters;
+                    std::vector<odb::dbInst*> focus_insts;
+                    focus_insts.reserve(8);
+                    auto addFocus = [&](odb::dbInst* fi) {
+                        if (fi && !post_apply_masters.contains(fi)) {
+                            post_apply_masters.emplace(fi, fi->getMaster());
+                            focus_insts.push_back(fi);
+                        }
+                    };
+                    for (auto* cb : sb_created_bufs) {
+                        addFocus(cb);
+                    }
+                    if (sb_clone_inst) {
+                        addFocus(sb_clone_inst);
+                    }
+                    if (spec.root_drv_inst) {
+                        addFocus(spec.root_drv_inst);
+                    }
+                    for (auto* pfi : spec.pre_focus_insts) {
+                        addFocus(pfi);
+                    }
+
+                    std::vector<std::pair<odb::dbInst*, odb::dbMaster*>>
+                        polished_swaps;
+                    // Sandbox-embedded 1-hop co-polish: strictly gated to
+                    // WnsFocusPass on non-regressing topologies (or DRV fixes),
+                    // polishing ONLY boundary-complete newly created buffers,
+                    // clones, and root_drv_inst so WideBandPass/TnsBandPass
+                    // parallel waves stay completely undisturbed!
+                    const bool want_sb_polish =
+                        cfg.phase == ConePhaseKind::WnsFocusPass &&
+                        options.common.actions.resize && !focus_insts.empty() &&
+                        pi < 8u &&
+                        (pre_d_cone >= -noise ||
+                         pre_polish_m.totalLocalDrv() < base_m.totalLocalDrv());
+                    if (want_sb_polish) {
+                        LocalTuneOptions pt_opts;
+                        pt_opts.max_rounds = 1;
+                        pt_opts.max_insts = 4;
+                        pt_opts.max_candidates_per_inst = 3;
+                        pt_opts.allow_downsize = true;
+                        pt_opts.allow_sequential =
+                            options.common.allow_sequential_resize;
+                        pt_opts.check_hold = options.common.tolerances.check_hold;
+                        pt_opts.zero_displacement_only =
+                            cfg.zero_displacement_only || !allow_area_expansion;
+                        sb.polishFrozenCone(focus_insts, spec.boundary, pt_opts,
+                                            &polished_swaps);
+                    }
+
+                    const LocalConeMetrics post_m =
+                        polished_swaps.empty()
+                            ? pre_polish_m
+                            : sb.measureFrozen(spec.boundary);
+
+                    // Pack polished masters into the proposal BEFORE rollback
+                    // destroys temporary sandbox instances!
+                    double polish_area_delta = 0.0;
+                    double polish_leak_delta = 0.0;
+                    std::unordered_set<odb::dbInst*> created_set(
+                        sb_created_bufs.begin(), sb_created_bufs.end());
+                    if (sb_clone_inst) {
+                        created_set.insert(sb_clone_inst);
+                    }
+                    std::vector<odb::dbMaster*> new_buf_node_masters;
+                    if (p.buffer_plan &&
+                        sb_created_bufs.size() == p.buffer_plan->nodes.size()) {
+                        new_buf_node_masters.resize(sb_created_bufs.size(),
+                                                    nullptr);
+                        for (size_t bi = 0; bi < sb_created_bufs.size(); ++bi) {
+                            auto* cb = sb_created_bufs[bi];
+                            if (cb && cb->getMaster() &&
+                                cb->getMaster() != post_apply_masters[cb]) {
+                                new_buf_node_masters[bi] = cb->getMaster();
+                                polish_area_delta +=
+                                    detail::area(cb->getMaster()) -
+                                    detail::area(post_apply_masters[cb]);
+                                polish_leak_delta +=
+                                    DesignAnalysis::cellLeakage(
+                                        network->libertyCell(
+                                            network->dbToSta(cb->getMaster()))) -
+                                    DesignAnalysis::cellLeakage(
+                                        network->libertyCell(network->dbToSta(
+                                            post_apply_masters[cb])));
+                            }
+                        }
+                    }
+                    odb::dbMaster* polished_clone_m = nullptr;
+                    odb::dbMaster* polished_orig_clone_m = nullptr;
+                    if (p.clone_plan && sb_clone_inst) {
+                        if (sb_clone_inst->getMaster() !=
+                            post_apply_masters[sb_clone_inst]) {
+                            polished_clone_m = sb_clone_inst->getMaster();
+                            polish_area_delta +=
+                                detail::area(polished_clone_m) -
+                                detail::area(post_apply_masters[sb_clone_inst]);
+                            polish_leak_delta +=
+                                DesignAnalysis::cellLeakage(
+                                    network->libertyCell(
+                                        network->dbToSta(polished_clone_m))) -
+                                DesignAnalysis::cellLeakage(
+                                    network->libertyCell(network->dbToSta(
+                                        post_apply_masters[sb_clone_inst])));
+                        }
+                        if (p.clone_plan->orig_inst &&
+                            p.clone_plan->orig_inst->getMaster() !=
+                                post_apply_masters[p.clone_plan->orig_inst]) {
+                            polished_orig_clone_m =
+                                p.clone_plan->orig_inst->getMaster();
+                            polish_area_delta +=
+                                detail::area(polished_orig_clone_m) -
+                                detail::area(
+                                    post_apply_masters[p.clone_plan->orig_inst]);
+                            polish_leak_delta +=
+                                DesignAnalysis::cellLeakage(
+                                    network->libertyCell(network->dbToSta(
+                                        polished_orig_clone_m))) -
+                                DesignAnalysis::cellLeakage(
+                                    network->libertyCell(network->dbToSta(
+                                        post_apply_masters
+                                            [p.clone_plan->orig_inst])));
+                        }
+                    }
+                    odb::dbMaster* polished_root_drv_m = nullptr;
+                    if (p.buffer_plan && spec.root_drv_inst &&
+                        spec.root_drv_inst->getMaster() !=
+                            post_apply_masters[spec.root_drv_inst]) {
+                        polished_root_drv_m = spec.root_drv_inst->getMaster();
+                        polish_area_delta +=
+                            detail::area(polished_root_drv_m) -
+                            detail::area(
+                                post_apply_masters[spec.root_drv_inst]);
+                        polish_leak_delta +=
+                            DesignAnalysis::cellLeakage(network->libertyCell(
+                                network->dbToSta(polished_root_drv_m))) -
+                            DesignAnalysis::cellLeakage(network->libertyCell(
+                                network->dbToSta(
+                                    post_apply_masters[spec.root_drv_inst])));
+                    }
+                    std::vector<std::pair<odb::dbInst*, odb::dbMaster*>>
+                        extra_polish;
+                    for (const auto& [pi_inst, pi_m] : polished_swaps) {
+                        if (!pi_inst || !pi_m || created_set.contains(pi_inst)) {
+                            continue;
+                        }
+                        if (p.buffer_plan && pi_inst == spec.root_drv_inst) {
+                            continue;
+                        }
+                        if (p.clone_plan &&
+                            pi_inst == p.clone_plan->orig_inst) {
+                            continue;
+                        }
+                        auto* pm0 = post_apply_masters[pi_inst];
+                        if (!pm0 || pm0 == pi_m) {
+                            continue;
+                        }
+                        extra_polish.emplace_back(pi_inst, pi_m);
+                        polish_area_delta +=
+                            detail::area(pi_m) - detail::area(pm0);
+                        polish_leak_delta +=
+                            DesignAnalysis::cellLeakage(network->libertyCell(
+                                network->dbToSta(pi_m))) -
+                            DesignAnalysis::cellLeakage(network->libertyCell(
+                                network->dbToSta(pm0)));
+                    }
+
                     sb.rollback(/*update_requireds=*/false);
                     any_sb_ran = true;
 
@@ -3163,7 +3426,124 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     const bool gain_ok =
                         (d_wns >= -2.0f * noise) &&
                         (d_cone >= std::max(0.50f * cfg.min_gain, 1.5f * noise));
-                    if (!drv_ok || !hold_ok || !gain_ok) {
+                    const bool area_ok =
+                        (result.after.area + p.added_area + polish_area_delta <=
+                         area_limit);
+                    if (!drv_ok || !hold_ok || !gain_ok || !area_ok) {
+                        failed_by_net[p.driver_net->getId()].insert(
+                            p.action_key);
+                        continue;
+                    }
+
+                    // Commit polished masters into the surviving proposal!
+                    if (p.buffer_plan) {
+                        for (size_t bi = 0; bi < new_buf_node_masters.size();
+                             ++bi) {
+                            if (new_buf_node_masters[bi]) {
+                                p.buffer_plan->nodes[bi].master =
+                                    new_buf_node_masters[bi];
+                            }
+                        }
+                        if (polished_root_drv_m && spec.root_drv_inst) {
+                            if (polished_root_drv_m == pre_root_master) {
+                                p.buffer_plan->driver_replacement.reset();
+                            } else {
+                                p.buffer_plan->driver_replacement =
+                                    CellReplacement{spec.root_drv_inst,
+                                                    polished_root_drv_m};
+                            }
+                        }
+                    } else if (p.clone_plan) {
+                        if (polished_clone_m) {
+                            p.clone_plan->clone_master = polished_clone_m;
+                        }
+                        if (polished_orig_clone_m) {
+                            p.clone_plan->orig_master = polished_orig_clone_m;
+                        }
+                    }
+                    for (const auto& [pi_inst, pi_m] : extra_polish) {
+                        p.polish_resizes.emplace_back(pi_inst, pi_m);
+                        p.extra_locked_insts.push_back(pi_inst);
+                    }
+                    p.added_area += polish_area_delta;
+                    p.added_leakage += polish_leak_delta;
+
+                    // Rebuild p.upstream_cap_deltas per odb::dbNet* from the
+                    // final polished masters so CapLedger & upstream DRV guards
+                    // reflect the exact post-polish connectivity!
+                    {
+                        std::unordered_map<odb::dbNet*, float> net_dc;
+                        auto addInstCapDelta = [&](odb::dbInst* inst,
+                                                   odb::dbMaster* new_m) {
+                            if (!inst || !new_m ||
+                                inst->getMaster() == new_m) {
+                                return;
+                            }
+                            const auto* new_lc = network->libertyCell(
+                                network->dbToSta(new_m));
+                            if (!new_lc) {
+                                return;
+                            }
+                            const bool is_seq = new_lc->hasSequentials();
+                            for (auto* pin : inst->getITerms()) {
+                                if (pin->getIoType() != odb::dbIoType::INPUT ||
+                                    pin->getSigType().isSupply() ||
+                                    !pin->getNet()) {
+                                    continue;
+                                }
+                                const auto* op = network->libertyPort(
+                                    network->dbToSta(pin));
+                                const auto* np = new_lc->findLibertyPort(
+                                    pin->getMTerm()->getConstName());
+                                if (!op || !np || (is_seq && op->isClock())) {
+                                    continue;
+                                }
+                                net_dc[pin->getNet()] +=
+                                    np->capacitance(sta::MinMax::max()) -
+                                    op->capacitance(sta::MinMax::max());
+                            }
+                        };
+                        if (p.buffer_plan &&
+                            p.buffer_plan->driver_replacement) {
+                            addInstCapDelta(
+                                p.buffer_plan->driver_replacement->instance,
+                                p.buffer_plan->driver_replacement->master);
+                        } else if (p.clone_plan && p.clone_plan->orig_inst) {
+                            addInstCapDelta(p.clone_plan->orig_inst,
+                                            p.clone_plan->orig_master);
+                            if (const auto* cl_lc = network->libertyCell(
+                                    network->dbToSta(
+                                        p.clone_plan->clone_master))) {
+                                const bool cl_seq = cl_lc->hasSequentials();
+                                for (auto* pin :
+                                     p.clone_plan->orig_inst->getITerms()) {
+                                    if (pin->getIoType() !=
+                                            odb::dbIoType::INPUT ||
+                                        pin->getSigType().isSupply() ||
+                                        !pin->getNet()) {
+                                        continue;
+                                    }
+                                    const auto* np = cl_lc->findLibertyPort(
+                                        pin->getMTerm()->getConstName());
+                                    if (!np || (cl_seq && np->isClock())) {
+                                        continue;
+                                    }
+                                    net_dc[pin->getNet()] +=
+                                        np->capacitance(sta::MinMax::max());
+                                }
+                            }
+                        }
+                        for (const auto& [pi_inst, pi_m] : p.polish_resizes) {
+                            addInstCapDelta(pi_inst, pi_m);
+                        }
+                        p.upstream_cap_deltas.clear();
+                        for (const auto& [un, dc] : net_dc) {
+                            if (dc > 0.0f) {
+                                p.upstream_cap_deltas.emplace_back(un, dc);
+                            }
+                        }
+                    }
+                    if (wouldCreateUpstreamDrv(p.upstream_cap_deltas)) {
                         failed_by_net[p.driver_net->getId()].insert(
                             p.action_key);
                         continue;
@@ -3188,12 +3568,11 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 if (any_sb_ran) {
                     sta->findRequireds();
                 }
-                proposals = std::move(verified_props);
-                if (proposals.empty()) {
-                    return false;
-                }
+                // Deduplicate multi-candidate proposals per driver_net AFTER
+                // sandbox verification so the real STA-verified winner per net
+                // survives into batching!
                 std::stable_sort(
-                    proposals.begin(), proposals.end(),
+                    verified_props.begin(), verified_props.end(),
                     [&](const UnifiedMoveProposal& a,
                         const UnifiedMoveProposal& b) {
                         if (cfg.slack_ordering &&
@@ -3211,7 +3590,28 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         }
                         return a.action_key < b.action_key;
                     });
+                {
+                    std::unordered_set<uint32_t> seen_verified_net;
+                    std::vector<UnifiedMoveProposal> deduped;
+                    deduped.reserve(verified_props.size());
+                    for (auto& vp : verified_props) {
+                        if (!vp.driver_net ||
+                            seen_verified_net.insert(vp.driver_net->getId())
+                                .second) {
+                            deduped.push_back(std::move(vp));
+                        }
+                    }
+                    proposals = std::move(deduped);
+                }
+                if (proposals.empty()) {
+                    return false;
+                }
             }
+
+            // Wave-local exclusion set populated by WNS-path culprit pruning
+            // so 1 bad move in a 40-move batch is dropped surgically without
+            // throwing away the other 39 winning moves!
+            std::unordered_set<size_t> wave_excluded_props;
 
             // Select non-overlapping subset using fresh commit-side VirtualSlackGraph
             // with both pre-overlap over-fix gates:
@@ -3222,6 +3622,14 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 [&](size_t lo, size_t hi) -> std::vector<size_t> {
                 std::vector<size_t> sel;
                 if (lo >= proposals.size()) {
+                    return sel;
+                }
+                size_t first_i = lo;
+                while (first_i < hi && first_i < proposals.size() &&
+                       wave_excluded_props.contains(first_i)) {
+                    ++first_i;
+                }
+                if (first_i >= hi || first_i >= proposals.size()) {
                     return sel;
                 }
                 VirtualSlackGraph commit_graph = cone.makeSlackGraph();
@@ -3248,18 +3656,24 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                            cls == ConeOpClass::CloneGate ||
                            cls == ConeOpClass::Unbuffer ||
                            cls == ConeOpClass::InverterPair ||
-                           cls == ConeOpClass::LogicRestructure;
+                           cls == ConeOpClass::LogicRestructure ||
+                           cls == ConeOpClass::GateMove;
                 };
                 bool batch_structural =
-                    is_topo_row && isPureStructuralTopo(proposals[lo].op_class);
+                    is_topo_row &&
+                    isPureStructuralTopo(proposals[first_i].op_class);
                 // In TopoBreakthrough, never let multi-gate sizing (CompoundPair
                 // / ChainResize) starve structural moves (vgrebuf / TreeRebuffer
                 // / Unbuffer / Clone / Restructure) sitting in the same or
                 // adjacent critical slack group!
                 if (cfg.row == ConeWaveKind::TopoBreakthrough &&
                     !batch_structural) {
-                    const int lead_sg = proposals[lo].slack_bucket;
-                    for (size_t i = lo; i < hi && i < proposals.size(); ++i) {
+                    const int lead_sg = proposals[first_i].slack_bucket;
+                    for (size_t i = first_i; i < hi && i < proposals.size();
+                         ++i) {
+                        if (wave_excluded_props.contains(i)) {
+                            continue;
+                        }
                         if (proposals[i].slack_bucket > lead_sg + 1) {
                             break;
                         }
@@ -3270,7 +3684,10 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     }
                 }
 
-                for (size_t i = lo; i < hi && i < proposals.size(); ++i) {
+                for (size_t i = first_i; i < hi && i < proposals.size(); ++i) {
+                    if (wave_excluded_props.contains(i)) {
+                        continue;
+                    }
                     const auto& p = proposals[i];
                     if (is_topo_row &&
                         isPureStructuralTopo(p.op_class) != batch_structural) {
@@ -3341,6 +3758,12 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     }
                     if (p.swap_inst) {
                         prop_insts.push_back(p.swap_inst);
+                    }
+                    for (const auto& [pi_inst, pi_m] : p.polish_resizes) {
+                        (void)pi_m;
+                        if (pi_inst) {
+                            prop_insts.push_back(pi_inst);
+                        }
                     }
 
                     for (auto* inst : prop_insts) {
@@ -3437,9 +3860,11 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             size_t next_chunk = init_span;
             unsigned chunks_pushed = 1;
             unsigned halvings = 0;
+            unsigned culprit_prunes = 0;
             unsigned single_rejects = 0;
             const unsigned max_chunks = is_topo_wave ? 2u : 2u;
             constexpr unsigned kMaxHalvings = 4u;
+            constexpr unsigned kMaxCulpritPrunes = 1u;
             const unsigned max_single_rejects = is_topo_wave ? 3u : 4u;
 
             while (trialsAvailable() && single_rejects < max_single_rejects) {
@@ -3538,6 +3963,10 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     for (auto* inst : p.extra_locked_insts) {
                         addInst2Hop(inst);
                     }
+                    for (const auto& [pi_inst, pi_m] : p.polish_resizes) {
+                        (void)pi_m;
+                        addInst2Hop(pi_inst);
+                    }
                     for (auto* n : p.extra_locked_nets) {
                         if (n && !n->isSpecial()) {
                             neighborhood_nets.insert(n->getId());
@@ -3557,7 +3986,13 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     unsigned sub_idx = 0;
                     for (size_t idx_p : selected) {
                         const auto& p = proposals[idx_p];
-                        recordNeighborhood(p);
+                        // Paired Abacus/DB child transaction per proposal:
+                        // guarantees atomic primary+companion ECO application,
+                        // rolls back OpenDB BEFORE Abacus on failure, and
+                        // always leaves an active journal merged into tx.
+                        ScopedAbacusTx prop_atx(&inc_abacus);
+                        EcoTransaction prop_tx(block);
+                        const unsigned prev_edits = edits_done;
 
                         if (p.pin_swap_plan) {
                             if (!setup_ops::applyPinSwap(sta, *p.pin_swap_plan)) {
@@ -3756,21 +4191,48 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                 p.clone_plan->orig_inst
                                     ? p.clone_plan->orig_inst->getMaster()
                                     : nullptr;
+                            // Atomically apply clone + polish_resizes inside
+                            // the per-proposal DB/Abacus transaction!
                             odb::dbInst* c_inst = setup_ops::applyCloneGate(
                                 sta, *p.clone_plan, cname, nname);
-                            if (!c_inst) {
+                            bool compound_ok = (c_inst != nullptr);
+                            if (compound_ok &&
+                                !resizeInAbacus(p.clone_plan->orig_inst,
+                                                clone_orig_old_m,
+                                                p.clone_plan->orig_master)) {
+                                compound_ok = false;
+                            }
+                            if (compound_ok) {
+                                placeNewInAbacus(c_inst);
+                                for (const auto& [pr_inst, pr_master] :
+                                     p.polish_resizes) {
+                                    if (!pr_inst || !pr_master ||
+                                        pr_inst->getMaster() == pr_master) {
+                                        continue;
+                                    }
+                                    auto* pr_old = pr_inst->getMaster();
+                                    if (!replaceCell({pr_inst, pr_master}) ||
+                                        !resizeInAbacus(pr_inst, pr_old,
+                                                        pr_master)) {
+                                        compound_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!compound_ok) {
                                 continue;
                             }
-                            resizeInAbacus(p.clone_plan->orig_inst,
-                                           clone_orig_old_m,
-                                           p.clone_plan->orig_master);
-                            placeNewInAbacus(c_inst);
                             markInstDirty(c_inst);
                             markInstDirty(p.clone_plan->orig_inst);
                             for (auto* cp : c_inst->getITerms()) {
                                 if (cp->getNet() && !cp->getNet()->isSpecial()) {
                                     markNetDirty(cp->getNet());
                                 }
+                            }
+                            for (const auto& [pr_inst, pr_master] :
+                                 p.polish_resizes) {
+                                (void)pr_master;
+                                markInstDirty(pr_inst);
                             }
                             ++applied_clone;
                             applied_bufs += 1;
@@ -3900,17 +4362,40 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                 dr_new_m =
                                     p.buffer_plan->driver_replacement->master;
                             }
+                            // Atomically apply buffer_plan + polish_resizes!
                             const auto edit_res =
                                 applyBufferTree(*p.buffer_plan, naming);
-                            if (edit_res.insertions.empty()) {
-                                continue;
+                            bool compound_ok = !edit_res.insertions.empty();
+                            if (compound_ok && edit_res.driver_replaced &&
+                                !resizeInAbacus(dr_inst, dr_old_m, dr_new_m)) {
+                                compound_ok = false;
                             }
-                            if (edit_res.driver_replaced) {
-                                resizeInAbacus(dr_inst, dr_old_m, dr_new_m);
+                            if (compound_ok) {
+                                for (const auto& ins : edit_res.insertions) {
+                                    if (ins.buffer) {
+                                        placeNewInAbacus(ins.buffer);
+                                    }
+                                }
+                                for (const auto& [pr_inst, pr_master] :
+                                     p.polish_resizes) {
+                                    if (!pr_inst || !pr_master ||
+                                        pr_inst->getMaster() == pr_master) {
+                                        continue;
+                                    }
+                                    auto* pr_old = pr_inst->getMaster();
+                                    if (!replaceCell({pr_inst, pr_master}) ||
+                                        !resizeInAbacus(pr_inst, pr_old,
+                                                        pr_master)) {
+                                        compound_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!compound_ok) {
+                                continue;
                             }
                             for (const auto& ins : edit_res.insertions) {
                                 if (ins.buffer) {
-                                    placeNewInAbacus(ins.buffer);
                                     markInstDirty(ins.buffer);
                                 }
                                 if (ins.input_net) {
@@ -3922,6 +4407,11 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                 for (auto* an : ins.affected_nets) {
                                     markNetDirty(an);
                                 }
+                            }
+                            for (const auto& [pr_inst, pr_master] :
+                                 p.polish_resizes) {
+                                (void)pr_master;
+                                markInstDirty(pr_inst);
                             }
                             const auto n_ins = static_cast<unsigned>(
                                 edit_res.insertions.size());
@@ -3938,15 +4428,47 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             ++edits_done;
                         } else if (p.swap_inst && p.swap_master) {
                             auto* old_m = p.swap_inst->getMaster();
-                            if (!replaceCell({p.swap_inst, p.swap_master})) {
+                            bool compound_ok =
+                                replaceCell({p.swap_inst, p.swap_master}) &&
+                                resizeInAbacus(p.swap_inst, old_m,
+                                               p.swap_master);
+                            double da = 0.0;
+                            bool swap_zdisp = p.zero_displacement;
+                            if (compound_ok) {
+                                da = detail::area(p.swap_master) -
+                                     detail::area(old_m);
+                                for (const auto& [pr_inst, pr_master] :
+                                     p.polish_resizes) {
+                                    if (!pr_inst || !pr_master ||
+                                        pr_inst->getMaster() == pr_master) {
+                                        continue;
+                                    }
+                                    auto* pr_old = pr_inst->getMaster();
+                                    if (!replaceCell({pr_inst, pr_master}) ||
+                                        !resizeInAbacus(pr_inst, pr_old,
+                                                        pr_master)) {
+                                        compound_ok = false;
+                                        break;
+                                    }
+                                    da += detail::area(pr_master) -
+                                          detail::area(pr_old);
+                                    if (pr_master->getWidth() !=
+                                        pr_old->getWidth()) {
+                                        swap_zdisp = false;
+                                    }
+                                }
+                            }
+                            if (!compound_ok) {
                                 continue;
                             }
-                            resizeInAbacus(p.swap_inst, old_m, p.swap_master);
                             markInstDirty(p.swap_inst);
-                            const double da = detail::area(p.swap_master) -
-                                              detail::area(old_m);
+                            for (const auto& [pr_inst, pr_master] :
+                                 p.polish_resizes) {
+                                (void)pr_master;
+                                markInstDirty(pr_inst);
+                            }
                             batch_added_area += da;
-                            batch_zero_disp &= p.zero_displacement;
+                            batch_zero_disp &= swap_zdisp;
                             if (p.op_class == ConeOpClass::EndpointFF) {
                                 ++applied_ff;
                             } else if (p.op_class == ConeOpClass::ZeroAreaVt) {
@@ -3961,6 +4483,12 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                 }
                             }
                             ++edits_done;
+                        }
+
+                        if (edits_done > prev_edits) {
+                            prop_tx.commit();
+                            prop_atx.commit();
+                            recordNeighborhood(p);
                         }
                     }
 
@@ -4311,6 +4839,161 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         return true;
                     }
 
+                    // WNS-Path Culprit Pruning: BEFORE rolling back the batch,
+                    // inspect OpenSTA's live post-batch worst failing path(s)
+                    // to pinpoint the exact proposal(s) in `selected` that
+                    // regressed WNS (either directly or via upstream fanin
+                    // loading), so we drop only the 1..3 culprits instead of
+                    // rejecting all 30..50 winning moves in the batch!
+                    std::vector<size_t> culprit_indices;
+                    const bool wns_regressed_reject =
+                        (std::string_view(q_reason) == "wns" ||
+                         std::string_view(q_reason) == "floor" ||
+                         (inspected_this_trial &&
+                          double(measured_raw_wns) < wns_before - double(noise)));
+                    const double worst_post_wns =
+                        std::min(double(quick.setup_wns),
+                                 double(measured_raw_wns));
+                    if (selected.size() >= 2u &&
+                        culprit_prunes < kMaxCulpritPrunes &&
+                        wns_regressed_reject &&
+                        worst_post_wns < wns_before - 0.5 * double(noise)) {
+                        auto* netw = sta->getDbNetwork();
+                        sta::StringSeq groups;
+                        const auto ends = sta->findPathEnds(
+                            nullptr, nullptr, nullptr, false, sta->scenes(),
+                            sta::MinMaxAll::max(), /*group_path_count=*/2,
+                            /*endpoint_path_count=*/1, true, false,
+                            -detail::kInf, 0.0f, true, groups, true, false,
+                            false, false, false, false);
+                        std::unordered_set<uint32_t> path_inst_ids;
+                        std::unordered_set<uint32_t> path_net_ids;
+                        for (auto* end : ends) {
+                            if (!end) {
+                                continue;
+                            }
+                            const double es = double(end->slack(sta));
+                            if (!std::isfinite(es) ||
+                                es >= wns_before - 0.5 * double(noise)) {
+                                continue;
+                            }
+                            sta::PathExpanded expanded(end->path(), sta);
+                            for (size_t k = expanded.startIndex();
+                                 k < expanded.size(); ++k) {
+                                const auto* pin = expanded.path(k)->pin(sta);
+                                if (!pin) {
+                                    continue;
+                                }
+                                auto* obj = netw->staToDb(pin);
+                                if (!obj) {
+                                    continue;
+                                }
+                                if (obj->getObjectType() == odb::dbITermObj) {
+                                    auto* it = static_cast<odb::dbITerm*>(obj);
+                                    if (auto* inst = it->getInst()) {
+                                        path_inst_ids.insert(inst->getId());
+                                    }
+                                    if (auto* n = it->getNet();
+                                        n && !n->isSpecial()) {
+                                        path_net_ids.insert(n->getId());
+                                    }
+                                } else if (obj->getObjectType() ==
+                                           odb::dbBTermObj) {
+                                    if (auto* n =
+                                            static_cast<odb::dbBTerm*>(obj)
+                                                ->getNet();
+                                        n && !n->isSpecial()) {
+                                        path_net_ids.insert(n->getId());
+                                    }
+                                }
+                            }
+                        }
+                        if (!path_inst_ids.empty() || !path_net_ids.empty()) {
+                            auto touchesPath = [&](const UnifiedMoveProposal& fp)
+                                -> bool {
+                                if (fp.driver_net &&
+                                    path_net_ids.contains(
+                                        fp.driver_net->getId())) {
+                                    return true;
+                                }
+                                if (fp.swap_inst &&
+                                    path_inst_ids.contains(
+                                        fp.swap_inst->getId())) {
+                                    return true;
+                                }
+                                for (const auto& [un, dc] :
+                                     fp.upstream_cap_deltas) {
+                                    (void)dc;
+                                    if (un &&
+                                        path_net_ids.contains(un->getId())) {
+                                        return true;
+                                    }
+                                }
+                                for (auto* n : fp.extra_locked_nets) {
+                                    if (n &&
+                                        path_net_ids.contains(n->getId())) {
+                                        return true;
+                                    }
+                                }
+                                for (auto* inst : fp.extra_locked_insts) {
+                                    if (inst &&
+                                        path_inst_ids.contains(inst->getId())) {
+                                        return true;
+                                    }
+                                }
+                                for (const auto& [pi_inst, pi_m] :
+                                     fp.polish_resizes) {
+                                    (void)pi_m;
+                                    if (pi_inst &&
+                                        path_inst_ids.contains(
+                                            pi_inst->getId())) {
+                                        return true;
+                                    }
+                                }
+                                if (fp.pin_swap_plan &&
+                                    fp.pin_swap_plan->inst &&
+                                    path_inst_ids.contains(
+                                        fp.pin_swap_plan->inst->getId())) {
+                                    return true;
+                                }
+                                if (fp.gate_move_plan &&
+                                    fp.gate_move_plan->inst &&
+                                    path_inst_ids.contains(
+                                        fp.gate_move_plan->inst->getId())) {
+                                    return true;
+                                }
+                                if (fp.compound_pair_plan) {
+                                    if ((fp.compound_pair_plan->prev_inst &&
+                                         path_inst_ids.contains(
+                                             fp.compound_pair_plan->prev_inst
+                                                 ->getId())) ||
+                                        (fp.compound_pair_plan->cur_inst &&
+                                         path_inst_ids.contains(
+                                             fp.compound_pair_plan->cur_inst
+                                                 ->getId()))) {
+                                        return true;
+                                    }
+                                }
+                                if (fp.chain_resize_plan) {
+                                    for (const auto& rep :
+                                         fp.chain_resize_plan->replacements) {
+                                        if (rep.instance &&
+                                            path_inst_ids.contains(
+                                                rep.instance->getId())) {
+                                            return true;
+                                        }
+                                    }
+                                }
+                                return false;
+                            };
+                            for (size_t si : selected) {
+                                if (touchesPath(proposals[si])) {
+                                    culprit_indices.push_back(si);
+                                }
+                            }
+                        }
+                    }
+
                     tx.rollback();
                     atx.rollback();
                     // Immediately flush incremental GR/parasitics after undoEco
@@ -4360,6 +5043,27 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                 }
                             }
                         }
+                    } else if (!culprit_indices.empty() &&
+                               culprit_indices.size() < selected.size()) {
+                        ++culprit_prunes;
+                        const bool quarantine_globally =
+                            (culprit_indices.size() <= 4u);
+                        for (size_t ci : culprit_indices) {
+                            wave_excluded_props.insert(ci);
+                            if (quarantine_globally) {
+                                const auto& fp = proposals[ci];
+                                if (fp.driver_net) {
+                                    if (auto* vn = odb::dbNet::getValidNet(
+                                            block, fp.driver_net->getId())) {
+                                        failed_by_net[vn->getId()].insert(
+                                            fp.action_key);
+                                    }
+                                }
+                            }
+                        }
+                        // Retry the exact same slice with the 1..K culprits
+                        // surgically excluded, preserving all other winners!
+                        worklist.emplace_back(lo, hi);
                     } else if (selected.size() > 1 && halvings < kMaxHalvings) {
                         ++halvings;
                         // Bisect at the midpoint of the ACTUALLY SELECTED subset
@@ -5485,6 +6189,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             double roi_cut = synth_roi_start;
             const double roi_floor = synth_roi_floor;
             float global_best_wns = raw_wns;
+            unsigned wide_anneal_stage = 0u;
 
             for (unsigned iter = 0;
                  iter < 32u && raw_wns < 0.0f && trialsAvailable(); ++iter) {
@@ -5500,6 +6205,13 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                              raw_wns - 0.45f * d_std);
 
                 // Row A: Wide FastSize wave (never truncated by heavy topo!)
+                const unsigned base_wide_batch =
+                    large_design ? std::max(options.swap_batch_size, 96u)
+                                 : std::max(options.swap_batch_size, 72u);
+                const unsigned eff_wide_batch =
+                    (wide_anneal_stage == 0u)
+                        ? base_wide_batch
+                        : std::max(12u, base_wide_batch / 3u);
                 WaveConfig scfg;
                 scfg.phase = ConePhaseKind::WideBandPass;
                 scfg.row = ConeWaveKind::FastSize;
@@ -5512,9 +6224,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 scfg.min_gain =
                     std::max(options.min_improvement, util_min_g);
                 scfg.wns_guard_floor = guard;
-                scfg.batch_limit = large_design
-                                       ? std::max(options.swap_batch_size, 96u)
-                                       : std::max(options.swap_batch_size, 72u);
+                scfg.batch_limit = eff_wide_batch;
                 scfg.max_driver_probes = large_design ? 1536u : 1024u;
 
                 bool built = false;
@@ -5530,8 +6240,10 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     tcfg.max_delta = std::min(0.80f * d_std, 0.35f * bw);
                     tcfg.max_wave_gain = std::max(0.7f * d_std, 0.70f * bw);
                     tcfg.batch_limit =
-                        std::max(options.buffer_batch_size,
-                                 large_design ? 18u : 12u);
+                        (wide_anneal_stage == 0u)
+                            ? std::max(options.buffer_batch_size,
+                                       large_design ? 18u : 12u)
+                            : std::max(4u, options.buffer_batch_size / 2u);
                     tcfg.max_driver_probes = large_design ? 512u : 320u;
                     tcfg.max_buffer_probes = large_design ? 224u : 160u;
                     bool tbuilt = false;
@@ -5543,6 +6255,14 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     if (roi_cut > roi_floor + 1e-4 * double(noise)) {
                         // Geometric fast-anneal step (x0.25) toward synthetic floor:
                         roi_cut = std::max(roi_floor, roi_cut * 0.25);
+                        continue;
+                    }
+                    if (wide_anneal_stage == 0u) {
+                        // Batch-width annealing fallback before exiting
+                        // WideBandPass: avoids 1-strike premature exits on
+                        // coupled cones while keeping full convergence!
+                        wide_anneal_stage = 1u;
+                        clearAllFailedHistory();
                         continue;
                     }
                     break;
@@ -5706,7 +6426,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             rt_opts.max_net_buffer_growth_depth1 = 8;
             rt_opts.max_net_buffer_growth_depth2 = 8;
             rt_opts.max_total_net_buffer_growth = -1;
-            rt_opts.max_consecutive_misses = 14u;
+            rt_opts.max_consecutive_misses = 9u;
             rt_opts.time_budget_sec = 0.0;
             rt_opts.enable_critical_branch_bypass = true;
             rt_opts.check_hold = options.common.tolerances.check_hold;
@@ -5778,9 +6498,11 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             if (any_displacement_edits) {
                 std::optional<EcoTransaction> p1_leg_tx;
                 if (pass1_parent) {
-                    // Always bracket runAuthoritativeRefresh() inside p1_leg_tx
-                    // so its full dbGuide wipe/rebuild is journaled above
-                    // pass1_parent and can be cleanly undone before pass1_parent!
+                    // Only journal optional full-chip legalization inside
+                    // p1_leg_tx, then suspend BEFORE runAuthoritativeRefresh()
+                    // so global_route's dbGuide wipe/rebuild is never recorded
+                    // in any ECO journal (preventing stale dbGuide double-free
+                    // if incremental GR later modifies guides before rollback).
                     p1_leg_tx.emplace(block);
                 }
                 if (!abacus_legal_p1) {
@@ -5789,6 +6511,9 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         runtime.suspend_incremental_gr();
                     }
                     runtime.prepare();
+                }
+                if (p1_leg_tx) {
+                    p1_leg_tx->suspend();
                 }
                 runAuthoritativeRefresh(signoff_gr_iters);
                 inspect(result.after, &raw_wns);
@@ -5825,6 +6550,15 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             double(result.after.setup_tns) * 1e9);
                         if (runtime.suspend_incremental_gr) {
                             runtime.suspend_incremental_gr();
+                        }
+                        if (runtime.parasitics_estimator) {
+                            runtime.parasitics_estimator->clearParasitics();
+                            if (auto* grt = runtime.parasitics_estimator
+                                                ->getGlobalRouter()) {
+                                grt->clear();
+                            }
+                        } else {
+                            sta->deleteParasitics();
                         }
                         if (p1_leg_tx) {
                             p1_leg_tx->rollback();
@@ -5991,8 +6725,8 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             };
             const std::array<WnsSubBand, 3> sub_bands{{
                 {0.85f, 0.015, 16u, 8u, 14u, false, false},
-                {0.40f, 0.004, 6u, 5u, 16u, false, true},
-                {0.12f, 0.001, 2u, 2u, 16u, false, true},
+                {0.40f, 0.004, 6u, 5u, 16u, true, true},
+                {0.12f, 0.001, 2u, 2u, 16u, true, true},
             }};
 
             unsigned hill_episodes = 0;
@@ -6201,7 +6935,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 post_rt_opts.max_net_buffer_growth_depth1 = 6;
                 post_rt_opts.max_net_buffer_growth_depth2 = 6;
                 post_rt_opts.max_total_net_buffer_growth = -1;
-                post_rt_opts.max_consecutive_misses = 10u;
+                post_rt_opts.max_consecutive_misses = 6u;
                 post_rt_opts.time_budget_sec = 0.0;
                 post_rt_opts.dissolve_only = false;
                 post_rt_opts.enable_dissolve = false;
@@ -6304,6 +7038,11 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         }
                         runtime.prepare();
                     }
+                    // Suspend BEFORE runAuthoritativeRefresh() so full
+                    // global_route dbGuide creation is never journaled in
+                    // p2_leg_tx (avoiding stale dbGuide double-free on rollback
+                    // after runCleanDrvRepair triggers incremental GR!).
+                    p2_leg_tx.suspend();
                     runAuthoritativeRefresh(signoff_gr_iters);
                     inspect(result.after, &raw_wns);
                     result.final_legalized = true;
@@ -6373,6 +7112,15 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             double(result.after.setup_tns) * 1e9, post_p2_drv);
                         if (runtime.suspend_incremental_gr) {
                             runtime.suspend_incremental_gr();
+                        }
+                        if (runtime.parasitics_estimator) {
+                            runtime.parasitics_estimator->clearParasitics();
+                            if (auto* grt = runtime.parasitics_estimator
+                                                ->getGlobalRouter()) {
+                                grt->clear();
+                            }
+                        } else {
+                            sta->deleteParasitics();
                         }
                         p2_leg_tx.rollback();
                         p2_drv_atx.rollback();

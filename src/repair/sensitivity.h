@@ -177,6 +177,7 @@ struct DriverSizingMove {
     bool zero_displacement = false;
     bool is_vt = false;
     std::vector<std::pair<odb::dbNet*, float>> upstream_cap_deltas;
+    std::vector<std::pair<odb::dbInst*, odb::dbMaster*>> companion_swaps;
 };
 
 std::vector<DriverSizingMove> probeDriverSizingMoves(
