@@ -2949,4 +2949,185 @@ endmodule
     }
 }
 
+TEST_F(SensitivitySizerTest,
+       ArchInvariantsNestedAbacus2dParetoAndPathWindowDp) {
+    const std::string verilog = R"(
+module top(
+    input clk,
+    input d_in,
+    output y0, output y1, output y2, output y3
+);
+  wire n0, n1, n2, n3, n4, n5;
+  DFF_X1 u_ff (.D(d_in), .CK(clk), .Q(n0));
+  BUF_X1 g0 (.A(n0), .Z(n1));
+  BUF_X1 g1 (.A(n1), .Z(n2));
+  BUF_X1 g2 (.A(n2), .Z(n3));
+  BUF_X1 g3 (.A(n3), .Z(n4));
+  BUF_X1 g4 (.A(n4), .Z(n5));
+  BUF_X4 s0 (.A(n5), .Z(y0));
+  BUF_X4 s1 (.A(n5), .Z(y1));
+  BUF_X4 s2 (.A(n5), .Z(y2));
+  BUF_X4 s3 (.A(n5), .Z(y3));
+endmodule
+)";
+    readInlineVerilog("arch_invariants", verilog);
+    auto* g0 = block_->findInst("g0");
+    auto* g1 = block_->findInst("g1");
+    auto* g2 = block_->findInst("g2");
+    auto* g3 = block_->findInst("g3");
+    auto* g4 = block_->findInst("g4");
+    ASSERT_NE(g0, nullptr);
+    ASSERT_NE(g4, nullptr);
+    const int w1 = g0->getMaster()->getWidth();
+    block_->findInst("u_ff")->setLocation(2000, 2000);
+    // Pack g0 and g1 adjacent so widening g0 MUST displace g1!
+    g0->setLocation(6000, 2000);
+    g1->setLocation(6000 + w1, 2000);
+    g2->setLocation(12000, 2000);
+    g3->setLocation(18000, 2000);
+    g4->setLocation(24000, 2000);
+    block_->findInst("s0")->setLocation(50000, 2000);
+    block_->findInst("s1")->setLocation(52000, 2000);
+    block_->findInst("s2")->setLocation(50000, 4000);
+    block_->findInst("s3")->setLocation(52000, 4000);
+    refreshTiming();
+
+    // 1. IncrementalAbacus nested rollbackTx() must preserve parent pending_cells_.
+    {
+        ecc::IncrementalAbacus abacus;
+        ASSERT_TRUE(abacus.init(block_));
+        auto* wide_m = lib_->findMaster("BUF_X8");
+        ASSERT_NE(wide_m, nullptr);
+        const int wide_w = static_cast<int>(wide_m->getWidth());
+        ASSERT_GT(wide_w, w1);
+
+        ecc::EcoTransaction outer_tx(block_);
+        abacus.beginTx();
+        ASSERT_TRUE(abacus.resizeCell(g0, wide_w)); // Displaces adjacent g1!
+
+        abacus.beginTx();
+        ASSERT_TRUE(abacus.resizeCell(g2, wide_w));
+        abacus.rollbackTx(); // Must NOT wipe g1 from pending_cells_!
+
+        std::vector<odb::dbInst*> moved;
+        abacus.applyPendingToDb(&moved);
+        EXPECT_TRUE(abacus.verifyLegal());
+        EXPECT_NE(std::find(moved.begin(), moved.end(), g1), moved.end());
+
+        abacus.rollbackTx();
+        outer_tx.rollback();
+    }
+
+    // 2. FrozenConeBoundary no-op exactness (orig_delay - d_live == 0).
+    ecc::RepairCommonOptions common;
+    ecc::detail::DesignAnalysis analysis(block_, sta_.get(), common,
+                                         runtime_.constraints);
+    const auto& scale = analysis.techScale();
+    ecc::detail::CellCandidates cells(analysis, sta_.get(), common);
+    {
+        ecc::LocalConeEvaluator local_eval(
+            block_, sta_.get(), &analysis, &cells, nullptr, &ep_, &common,
+            [&]() { refreshTiming(); }, {}, {});
+        std::vector<odb::dbITerm*> watched;
+        std::vector<odb::dbNet*> orig_nets = {block_->findNet("n5")};
+        for (auto* it : block_->findNet("n5")->getITerms()) {
+            if (it->getIoType() == odb::dbIoType::INPUT) {
+                watched.push_back(it);
+            }
+        }
+        auto bnd = local_eval.snapshotConeBoundary(
+            watched, {}, {block_->findNet("n4")}, /*ensure_requireds=*/true,
+            g4);
+        ASSERT_FALSE(bnd.pins.empty());
+        const auto m0 = local_eval.measureFrozenCone(bnd, orig_nets);
+        const auto m1 = local_eval.measureFrozenCone(bnd, orig_nets);
+        EXPECT_NEAR(m0.cone_worst_slack, m1.cone_worst_slack, 1e-18f);
+    }
+
+    // 3. 5-stage Path-Window Joint Sizing DP (Scheme B) solves weak 5-gate chain.
+    {
+        ecc::DesignMetrics dm;
+        const auto states = analysis.analyze(dm, /*all_nets=*/true);
+        std::unordered_map<odb::dbNet*, const ecc::detail::NetState*> net_map;
+        std::unordered_map<odb::dbInst*, const ecc::detail::NetState*> drv_map;
+        for (const auto& st : states) {
+            net_map[st.net] = &st;
+            if (st.driver) {
+                drv_map[st.driver->getInst()] = &st;
+            }
+        }
+        const auto* st5 = net_map[block_->findNet("n5")];
+        ASSERT_NE(st5, nullptr);
+        const auto moves = ecc::setup_ops::probeChainResizeMoves(
+            analysis, cells, sta_.get(), *st5, net_map, drv_map, {}, common,
+            /*zero_displacement_only=*/false, -ecc::detail::kInf);
+        EXPECT_FALSE(moves.empty());
+        if (!moves.empty()) {
+            EXPECT_GE(moves.front().plan.replacements.size(), 2u);
+            EXPECT_GT(moves.front().active_slack_gain, 0.15 * double(scale.d_fo4));
+        }
+    }
+
+    // 4. Dual-polarity VG 2D (req_r, req_f) Pareto preservation with asymmetric RF.
+    {
+        ecc::DualPolarityVgInput dp_in;
+        dp_in.root_net = block_->findNet("n5");
+        dp_in.driver_inst = g4;
+        dp_in.root_x = 24000;
+        dp_in.root_y = 2000;
+        dp_in.driver_res = 2500.0f;
+        dp_in.driver_intrinsic = scale.d_fo4;
+        dp_in.ref_fo4_delay = scale.d_fo4;
+        dp_in.ref_input_cap = scale.c_typ;
+        dp_in.ref_row_height_dbu = scale.row_h_dbu;
+        dp_in.wire_res_per_meter = 2.0e6;
+        dp_in.wire_cap_per_meter = 2.0e-10;
+        dp_in.dbu_per_micron = scale.dbu_per_micron;
+        dp_in.max_buffers = 8u;
+        dp_in.max_depth = 4u;
+        dp_in.max_fanout = 8u;
+        if (auto* inv_m = lib_->findMaster("INV_X4")) {
+            ecc::DualPolarityRepeater ir;
+            ir.master = inv_m;
+            ir.input_cap = 0.8f * scale.c_buf_typ;
+            ir.intrinsic_delay = 0.30f * scale.d_fo4;
+            ir.intrinsic_rise = 0.38f * scale.d_fo4;
+            ir.intrinsic_fall = 0.22f * scale.d_fo4;
+            ir.drive_res = 0.30f * scale.r_typ;
+            ir.drive_res_rise = 0.40f * scale.r_typ;
+            ir.drive_res_fall = 0.22f * scale.r_typ;
+            ir.area = ecc::detail::area(inv_m);
+            ir.is_inverter = true;
+            dp_in.repeaters.push_back(ir);
+        }
+        if (auto* buf_m = lib_->findMaster("BUF_X4")) {
+            ecc::DualPolarityRepeater br;
+            br.master = buf_m;
+            br.input_cap = scale.c_buf_typ;
+            br.intrinsic_delay = 0.55f * scale.d_fo4;
+            br.drive_res = 0.35f * scale.r_typ;
+            br.area = ecc::detail::area(buf_m);
+            br.is_inverter = false;
+            dp_in.repeaters.push_back(br);
+        }
+        for (const char* sname : {"s0", "s1", "s2", "s3"}) {
+            auto* s_inst = block_->findInst(sname);
+            int lx = 0, ly = 0;
+            s_inst->getLocation(lx, ly);
+            ecc::DualPolarityLoad ld;
+            ld.term = s_inst->findITerm("A");
+            ld.x = lx;
+            ld.y = ly;
+            ld.capacitance = 3.0f * scale.c_typ;
+            ld.required_slack = -5.0f * scale.d_fo4;
+            ld.required_rise = -5.0f * scale.d_fo4;
+            ld.required_fall = -2.0f * scale.d_fo4; // Strongly asymmetric R/F!
+            dp_in.loads.push_back(ld);
+        }
+        const auto dp_res = ecc::VanGinneken::solveDualPolarity(dp_in, &ep_);
+        ASSERT_TRUE(dp_res.valid);
+        EXPECT_GE(dp_res.repeater_count, 1u);
+    }
+}
+
 } // namespace
