@@ -1513,6 +1513,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         unsigned buf_naming_seq = 0;
         unsigned phase_trial_used = 0;
         unsigned phase_trial_limit = 1000000u;
+        unsigned phase_trial_hard_limit = 1000000u;
         unsigned last_wave_edits = 0;
         bool ignore_global_trial_cap = false;
         bool any_displacement_edits = false;
@@ -4544,7 +4545,15 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
 
                     flushAbacusMoves();
                     ++result.attempted_batches;
-                    ++phase_trial_used;
+                    // Culprit-pruned surgical retries (up to 2 per wave) do not
+                    // double-charge phase trial budget so high-conflict cones
+                    // are not starved by isolated bad proposals.
+                    const bool charge_phase_trial =
+                        !(culprit_prunes > 0u && culprit_prunes <= 2u &&
+                          !wave_excluded_props.empty());
+                    if (charge_phase_trial) {
+                        ++phase_trial_used;
+                    }
                     runRefresh(/*restoring=*/false);
 
                     const auto quick = queryQuickTiming(sta);
@@ -5719,27 +5728,29 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
 
         const std::unordered_set<sta::Vertex*> empty_skip;
         const auto startPhaseBudget = [&](unsigned limit,
-                                          bool ignore_global = false) {
+                                          bool ignore_global = false,
+                                          unsigned hard_limit = 0u) {
             phase_trial_used = 0;
             phase_trial_limit = limit;
+            phase_trial_hard_limit =
+                (hard_limit >= limit) ? hard_limit : limit;
             ignore_global_trial_cap = ignore_global;
         };
+        const auto extendPhaseBudget = [&](unsigned bonus) {
+            if (bonus > 0u && phase_trial_limit < phase_trial_hard_limit) {
+                phase_trial_limit =
+                    std::min(phase_trial_hard_limit, phase_trial_limit + bonus);
+            }
+        };
 
-        const unsigned eff_banked_trials =
-            large_design ? std::min(options.zero_disp_max_trials, 24u)
-                         : options.zero_disp_max_trials;
-        const unsigned eff_global_trials =
-            large_design ? std::min(options.wide_band_max_trials, 75u)
-                         : options.wide_band_max_trials;
-        const unsigned eff_tns_trials =
-            large_design ? std::min(options.tns_band_max_trials, 85u)
-                         : options.tns_band_max_trials;
-        const unsigned eff_wns_trials =
-            large_design ? std::min(options.wns_focus_max_trials, 95u)
-                         : options.wns_focus_max_trials;
-        const unsigned eff_polish_trials =
-            large_design ? std::min(options.polish_max_trials, 24u)
-                         : options.polish_max_trials;
+        // Scale-consistent base trial budgets (no arbitrary 33% slash on
+        // >25k-gate blocks; actual runtime is governed by progress-earned
+        // extensions and convergence stopping criteria).
+        const unsigned eff_banked_trials = options.zero_disp_max_trials;
+        const unsigned eff_global_trials = options.wide_band_max_trials;
+        const unsigned eff_tns_trials = options.tns_band_max_trials;
+        const unsigned eff_wns_trials = options.wns_focus_max_trials;
+        const unsigned eff_polish_trials = options.polish_max_trials;
 
         // =====================================================================
         // Phase 0: Zero-Displacement Pre-Pass (Live GR Parasitics)
@@ -6226,8 +6237,10 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         };
 
         // Phase 1: WideBandPass (FastSize + Sandbox-Verified TopoBreakthrough
-        // with Synthetic-Probe ROI Annealing)
-        startPhaseBudget(eff_global_trials);
+        // with Progress-Earned Iteration Budget & Continuous TNS-Ratio ROI
+        // Annealing)
+        startPhaseBudget(eff_global_trials, /*ignore_global=*/false,
+                         eff_global_trials + 60u);
         if (options.run_wide_band && raw_wns < 0.0f && trialsAvailable()) {
             const auto [synth_roi_start, synth_roi_floor] =
                 tech_scale.syntheticRoiBounds(0.25, 0.06);
@@ -6235,10 +6248,14 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             const double roi_floor = synth_roi_floor;
             float global_best_wns = raw_wns;
             unsigned wide_anneal_stage = 0u;
+            unsigned wide_iter_budget = 24u;
+            constexpr unsigned kWideIterHardCap = 48u;
 
             for (unsigned iter = 0;
-                 iter < 32u && raw_wns < 0.0f && trialsAvailable(); ++iter) {
+                 iter < wide_iter_budget && raw_wns < 0.0f && trialsAvailable();
+                 ++iter) {
                 global_best_wns = std::max(global_best_wns, raw_wns);
+                const float prev_wns = raw_wns;
                 const double prev_tns = std::abs(double(result.after.setup_tns));
                 const double cur_chip_util = result.after.area / core_area;
                 const float util_min_g =
@@ -6298,8 +6315,12 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
 
                 if (!committed) {
                     if (roi_cut > roi_floor + 1e-4 * double(noise)) {
-                        // Geometric fast-anneal step (x0.25) toward synthetic floor:
+                        // Geometric fast-anneal step (x0.25) toward synthetic
+                        // floor + grant budget extension for the newly unlocked
+                        // ROI tier.
                         roi_cut = std::max(roi_floor, roi_cut * 0.25);
+                        wide_iter_budget =
+                            std::min(kWideIterHardCap, wide_iter_budget + 2u);
                         continue;
                     }
                     if (wide_anneal_stage == 0u) {
@@ -6307,6 +6328,8 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         // WideBandPass: avoids 1-strike premature exits on
                         // coupled cones while keeping full convergence!
                         wide_anneal_stage = 1u;
+                        wide_iter_budget =
+                            std::min(kWideIterHardCap, wide_iter_budget + 3u);
                         clearAllFailedHistory();
                         continue;
                     }
@@ -6315,9 +6338,29 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 const double cur_tns = std::abs(double(result.after.setup_tns));
                 const double tns_ratio =
                     prev_tns > double(noise) ? (cur_tns / prev_tns) : 0.0;
-                const double decay = tns_ratio > 0.985 ? 0.25
-                                   : tns_ratio > 0.95  ? 0.50
-                                                       : 0.78;
+                const float wns_gain = raw_wns - prev_wns;
+                // Progress-earned budget extension: keep pushing while TNS
+                // drops >= 1% per iteration or WNS advances meaningfully.
+                if (tns_ratio < 0.99 || wns_gain >= 0.08f * d_std) {
+                    wide_iter_budget =
+                        std::min(kWideIterHardCap, wide_iter_budget + 2u);
+                    extendPhaseBudget(4u);
+                }
+                // Continuous piecewise-linear TNS-ratio ROI annealing:
+                //   r <= 0.50 (huge TNS win): hold ROI cutoff
+                //   0.50 < r < 0.99: linearly interpolate decay in (1.0 -> 0.25)
+                //   r >= 0.99 (diminishing TNS): full x0.25 relaxation
+                constexpr double kGoodTnsR = 0.50;
+                constexpr double kLeastTnsR = 0.99;
+                constexpr double kFullDecay = 0.25;
+                double decay = 1.0;
+                if (tns_ratio >= kLeastTnsR) {
+                    decay = kFullDecay;
+                } else if (tns_ratio > kGoodTnsR) {
+                    decay = 1.0 + (tns_ratio - kGoodTnsR) *
+                                      (kFullDecay - 1.0) /
+                                      (kLeastTnsR - kGoodTnsR);
+                }
                 roi_cut = std::max(roi_floor, roi_cut * decay);
             }
         }
@@ -6664,7 +6707,8 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         //   legalization shock and repeated full-GR net-order churn!
         // =====================================================================
         const float wns_target = float(options.wns_over_target_d_std) * d_std;
-        startPhaseBudget(eff_wns_trials);
+        startPhaseBudget(eff_wns_trials, /*ignore_global=*/false,
+                         eff_wns_trials + 50u);
         if (options.run_wns_focus && raw_wns < wns_target && trialsAvailable()) {
             const DesignMetrics pre_p2_m = result.after;
             const float pre_p2_wns = raw_wns;
@@ -6781,11 +6825,16 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     break;
                 }
                 const auto& sb = sub_bands[sb_idx];
+                unsigned band_iter_budget = sb.max_iters;
+                const unsigned band_iter_hard_cap = sb.max_iters + 8u;
 
                 for (unsigned iter = 0;
-                     iter < sb.max_iters && raw_wns < wns_target &&
+                     iter < band_iter_budget && raw_wns < wns_target &&
                      trialsAvailable();
                      ++iter) {
+                    const float iter_wns0 = raw_wns;
+                    const double iter_tns0 =
+                        std::abs(double(result.after.setup_tns));
                     const bool already_met = raw_wns >= 0.0f;
                     const float bw = sb.band_mult * d_std;
                     const float guard =
@@ -6849,6 +6898,25 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         if (!committed && raw_wns < wns_target &&
                             trialsAvailable()) {
                             committed = runTopo();
+                        }
+                    }
+
+                    if (committed) {
+                        const double cur_chip_util =
+                            result.after.area / core_area;
+                        const float earn_wns_min =
+                            tech_scale.utilizationScaledGain(cur_chip_util,
+                                                             0.04f, 0.08f);
+                        const double iter_tns1 =
+                            std::abs(double(result.after.setup_tns));
+                        const bool tns_earned =
+                            (iter_tns0 > double(noise)) &&
+                            (iter_tns1 < 0.99 * iter_tns0);
+                        if ((raw_wns - iter_wns0 >= earn_wns_min) ||
+                            tns_earned) {
+                            band_iter_budget = std::min(band_iter_hard_cap,
+                                                        band_iter_budget + 1u);
+                            extendPhaseBudget(3u);
                         }
                     }
 
@@ -6969,18 +7037,19 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             //   - DualPolarityVgDp on unbuffered overloaded critical nets
             if (raw_wns < 0.0f && options.common.actions.buffer) {
                 RepeaterTreeOptOptions post_rt_opts;
-                post_rt_opts.slack_cutoff = 0.0f;
+                post_rt_opts.slack_cutoff =
+                    std::min(0.0f, raw_wns + 1.5f * d_std);
                 post_rt_opts.min_depth = 2u;
                 post_rt_opts.min_internal_repeaters = 2u;
                 post_rt_opts.min_local_gain_gr_mode = 0.167f * d_std;
-                post_rt_opts.max_gr_rollbacks = 3u;
-                post_rt_opts.max_trees = 24u;
-                post_rt_opts.max_commits = 12u;
+                post_rt_opts.max_gr_rollbacks = 2u;
+                post_rt_opts.max_trees = 6u;
+                post_rt_opts.max_commits = 6u;
                 post_rt_opts.max_net_buffer_growth_per_tree = 8;
                 post_rt_opts.max_net_buffer_growth_depth1 = 6;
                 post_rt_opts.max_net_buffer_growth_depth2 = 6;
                 post_rt_opts.max_total_net_buffer_growth = -1;
-                post_rt_opts.max_consecutive_misses = 6u;
+                post_rt_opts.max_consecutive_misses = 4u;
                 post_rt_opts.time_budget_sec = 0.0;
                 post_rt_opts.dissolve_only = false;
                 post_rt_opts.enable_dissolve = false;
@@ -7087,8 +7156,10 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     // global_route dbGuide creation is never journaled in
                     // p2_leg_tx (avoiding stale dbGuide double-free on rollback
                     // after runCleanDrvRepair triggers incremental GR!).
+                    constexpr int kExitGrIters = 50;
+                    const float pre_exit_gr_wns = raw_wns;
                     p2_leg_tx.suspend();
-                    runAuthoritativeRefresh(signoff_gr_iters);
+                    runAuthoritativeRefresh(kExitGrIters);
                     inspect(result.after, &raw_wns);
                     result.final_legalized = true;
 
@@ -7096,12 +7167,85 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         (result.after.total_slew_violations +
                              result.after.total_cap_violations >
                          0u);
-                    if (has_hard_p2_drv ||
-                        (signoff_gr_iters < 50 && raw_wns < 0.0f)) {
+                    if (has_hard_p2_drv || raw_wns < 0.0f) {
                         runCleanDrvRepair(
                             /*allow_width_growth=*/true,
                             /*allow_max_drive_buffer=*/true,
-                            signoff_gr_iters < 50 ? 0.80f : 0.94f);
+                            has_hard_p2_drv ? 0.92f : 0.84f);
+                    }
+
+                    // Post-GR WNS Recovery Pass: when full 50-iter GR exposes a
+                    // congestion detour bump (or newly critical branch) on live
+                    // GR-50 parasitics, run a focused narrow-band recovery pass
+                    // before deciding commit vs rollback instead of discarding
+                    // the entire Pass-2!
+                    const bool gr50_bumped =
+                        (raw_wns < 0.0f) &&
+                        ((raw_wns < pre_exit_gr_wns - 0.10f * d_std) ||
+                         (raw_wns < pre_p2_wns + noise));
+                    if (gr50_bumped) {
+                        const float rec_wns0 = raw_wns;
+                        const float rec_tns0 = result.after.setup_tns;
+                        clearAllFailedHistory();
+                        startPhaseBudget(
+                            24u,
+                            /*ignore_global=*/!options.max_trials.has_value());
+                        for (unsigned ri = 0;
+                             ri < 6u && raw_wns < 0.0f && trialsAvailable();
+                             ++ri) {
+                            WaveConfig rcfg;
+                            rcfg.phase = ConePhaseKind::WnsFocusPass;
+                            rcfg.row = ConeWaveKind::FastSize;
+                            rcfg.effective_target = wns_target;
+                            rcfg.band_width = 0.45f * d_std;
+                            rcfg.max_delta = 0.45f * d_std;
+                            rcfg.max_wave_gain = 0.55f * d_std;
+                            rcfg.bucket_width =
+                                std::max(2.0f * noise, 0.12f * d_std);
+                            rcfg.roi_cutoff = 0.002 * double(d_std);
+                            rcfg.min_gain =
+                                std::max(options.min_improvement, noise);
+                            rcfg.wns_guard_floor = raw_wns - 0.08f * d_std;
+                            rcfg.allow_pin_rewire = true;
+                            rcfg.allow_endpoint_ff = true;
+                            rcfg.allow_side_tns_tradeoff = true;
+                            rcfg.slack_ordering = true;
+                            rcfg.batch_limit = 8u;
+                            rcfg.max_driver_probes = 256u;
+
+                            bool rbuilt = false;
+                            bool r_ok = runConeOptWave(rcfg, active_cone,
+                                                       empty_skip, rbuilt);
+                            if (!r_ok && raw_wns < 0.0f && trialsAvailable()) {
+                                WaveConfig rtcfg = rcfg;
+                                rtcfg.row = ConeWaveKind::TopoBreakthrough;
+                                rtcfg.allow_endpoint_ff = false;
+                                rtcfg.allow_gate_move = true;
+                                rtcfg.batch_limit = 3u;
+                                rtcfg.max_buffer_probes = 64u;
+                                bool rtbuilt = false;
+                                r_ok = runConeOptWave(rtcfg, active_cone,
+                                                      empty_skip, rtbuilt);
+                            }
+                            if (!r_ok) {
+                                break;
+                            }
+                        }
+                        if (result.after.total_slew_violations +
+                                result.after.total_cap_violations >
+                            0u) {
+                            runCleanDrvRepair(/*allow_width_growth=*/true,
+                                              /*allow_max_drive_buffer=*/true,
+                                              0.92f);
+                        }
+                        spdlog::info(
+                            "ConeOpt Post-GR50 Recovery: WNS {:.4f}->{:.4f}ns "
+                            "TNS {:.2f}->{:.2f}ns drv={}/{}",
+                            double(rec_wns0) * 1e9, double(raw_wns) * 1e9,
+                            double(rec_tns0) * 1e9,
+                            double(result.after.setup_tns) * 1e9,
+                            result.after.total_slew_violations,
+                            result.after.total_cap_violations);
                     }
 
                     const unsigned post_p2_drv =
@@ -7177,7 +7321,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         result.inserted_buffers = pre_p2_bufs;
                         result.net_buffer_delta = pre_p2_net_dbuf;
                         result.joint_dap_commits = pre_p2_dap;
-                        runAuthoritativeRefresh(signoff_gr_iters);
+                        runAuthoritativeRefresh(kExitGrIters);
                         inspect(result.after, &raw_wns);
                     }
                 } else {
