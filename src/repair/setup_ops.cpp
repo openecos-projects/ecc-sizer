@@ -8683,28 +8683,35 @@ std::vector<ChainResizeMove> probeChainResizeMoves(
         return true;
     };
 
-    // Build reverse chain cur_inst -> prev -> ... up to 3 stages (1-stage =
-    // DriverResize, 2-stage = CompoundPair, 3-stage = ChainResize; capping at 3
-    // prevents long-chain cumulative NLDM/TNS estimation drift):
+    const auto& ts = analysis.techScale();
+    const float d_fo4 = ts.d_fo4;
+    const float noise = ts.noiseFloor();
+    const double norm_area = std::max(1.0, ts.a_typ_dbu2);
+    const bool has_vt_order = analysis.hasVtGroups();
+
+    // Build reverse critical combinational path window cur_inst -> prev -> ...
+    // up to 8 stages (3..8 stages) with internal fanout <= 16 so deep ALU /
+    // multiplier / FPU datapaths escape multi-stage Nash equilibria atomically.
     std::vector<StageInfo> rev_chain;
-    rev_chain.reserve(3);
+    rev_chain.reserve(8);
     std::unordered_set<odb::dbInst*> seen_insts;
     const NetState* cur_st = &state;
-    for (int depth = 0; depth < 3 && cur_st; ++depth) {
+    for (int depth = 0; depth < 8 && cur_st; ++depth) {
         StageInfo stg;
         if (!buildStage(cur_st, stg) || !seen_insts.insert(stg.inst).second) {
             break;
         }
-        // Restrict internal chain nets to true series chains (fanout <= 4),
-        // never stretching across high-fanout broadcast/Wallace-tree trunks:
-        if (depth > 0 && stg.out_state->loads.size() > 4) {
+        // Allow internal fanout up to 16 (guarded per-sibling inside DP and
+        // verifier), stopping only at true broadcast trunks (> 16 loads).
+        if (depth > 0 && stg.out_state->loads.size() > 16u) {
             break;
         }
-        // If an upstream stage (>0) already has very strong drive & sharp slew,
-        // include it only if it can VT-swap, else stop after it:
+        // If a deep upstream stage (>= 4) is already very lightly loaded and
+        // has sharp slew, stop extending the window after including it.
         const bool already_strong =
-            depth >= 2 && stg.out_state->cap_ratio > 0.0f &&
-            stg.out_state->cap_ratio < 0.18f && stg.orig_out_slew < 38e-12f;
+            depth >= 4 && stg.out_state->cap_ratio > 0.0f &&
+            stg.out_state->cap_ratio < 0.15f &&
+            stg.orig_out_slew < 0.85f * ts.slew_typ;
         rev_chain.push_back(std::move(stg));
         if (already_strong) {
             break;
@@ -8778,79 +8785,398 @@ std::vector<ChainResizeMove> probeChainResizeMoves(
         }
     }
 
-    // Test 3 Logical-Effort effort aggressiveness profiles (gentle, balanced, aggressive):
-    constexpr std::array<double, 3> kCapWeightProfiles = {1800.0, 750.0, 220.0};
+    // Precompute internal chain nets and concise per-stage shortlists (K <= 6)
+    // plus exact external input-net penalties & sibling feasibility for DP.
+    std::unordered_set<odb::dbNet*> dp_internal_nets;
+    for (size_t i = 0; i + 1 < L; ++i) {
+        dp_internal_nets.insert(chain[i].out_state->net);
+    }
+    const float dp_cur_s = fastPinMaxSlack(sta, network->dbToSta(state.driver));
+
+    struct DpStageCand {
+        const CellModel* cm = nullptr;
+        float cin_chain = 0.0f;
+        double ext_pen = 0.0;
+        float ext_ds0 = 0.0f;
+        double norm_d_area = 0.0;
+        bool feasible = true;
+    };
+    std::vector<std::vector<DpStageCand>> stage_cands(L);
+    std::vector<float> orig_cin_chain(L, 0.0f);
+    std::vector<bool> internal_has_crit_sib(L, false);
+
+    for (size_t i = 0; i < L; ++i) {
+        const auto& stg = chain[i];
+        const char* in_mname = stg.crit_in_iterm->getMTerm()->getConstName();
+        const char* out_mname = stg.out_state->driver->getMTerm()->getConstName();
+        orig_cin_chain[i] = stg.crit_in_port->capacitance(sta::MinMax::max());
+        if (i + 1 < L && stg.out_state->loads.size() >= 2u &&
+            std::isfinite(dp_cur_s)) {
+            for (const auto& ld : stg.out_state->loads) {
+                if (ld.term == chain[i + 1].crit_in_iterm) {
+                    continue;
+                }
+                const float ss = fastPinMaxSlack(sta, network->dbToSta(ld.term));
+                if (std::isfinite(ss) && ss <= dp_cur_s + 0.50f * d_fo4) {
+                    internal_has_crit_sib[i] = true;
+                    break;
+                }
+            }
+        }
+
+        const int orig_vt = analysis.vtRank(stg.orig_model.cell);
+        const double orig_a = detail::area(stg.inst->getMaster());
+        const auto orig_drv = analysis.driveKey(stg.inst->getMaster());
+
+        std::vector<const CellModel*> vt_same;
+        std::vector<const CellModel*> ups;
+        for (const auto* cm : stg.choices) {
+            if (!cm || !cm->master || !cm->cell ||
+                cm->master == stg.inst->getMaster()) {
+                continue;
+            }
+            if (has_vt_order && analysis.vtRank(cm->cell) < orig_vt) {
+                continue;
+            }
+            if (!cm->cell->findLibertyPort(in_mname) ||
+                !cm->cell->findLibertyPort(out_mname)) {
+                continue;
+            }
+            const double ca = detail::area(cm->master);
+            const auto cd = analysis.driveKey(cm->master);
+            const bool same_drv =
+                (orig_drv && cd) ? (*orig_drv == *cd)
+                                 : analysis.isVtSwap(stg.inst->getMaster(),
+                                                     cm->master);
+            if (same_drv && ca <= orig_a + 1e-6 &&
+                (!has_vt_order || analysis.vtRank(cm->cell) > orig_vt)) {
+                vt_same.push_back(cm);
+            } else if (ca > orig_a + 1e-6) {
+                ups.push_back(cm);
+            }
+        }
+        auto sortByAreaFastVt = [&](std::vector<const CellModel*>& v) {
+            std::sort(v.begin(), v.end(),
+                      [&](const CellModel* a, const CellModel* b) {
+                          const double aa = detail::area(a->master);
+                          const double ab = detail::area(b->master);
+                          if (std::abs(aa - ab) > 1e-6) {
+                              return aa < ab;
+                          }
+                          const int va = analysis.vtRank(a->cell);
+                          const int vb = analysis.vtRank(b->cell);
+                          if (va != vb) {
+                              return va > vb;
+                          }
+                          return a->master->getId() < b->master->getId();
+                      });
+        };
+        sortByAreaFastVt(vt_same);
+        sortByAreaFastVt(ups);
+
+        std::vector<const CellModel*> shortlist;
+        shortlist.reserve(6);
+        shortlist.push_back(&stg.orig_model);
+        if (!vt_same.empty()) {
+            shortlist.push_back(vt_same.front());
+        }
+        std::vector<const CellModel*> dedup_ups;
+        for (const auto* cm : ups) {
+            if (dedup_ups.empty() ||
+                std::abs(detail::area(cm->master) -
+                         detail::area(dedup_ups.back()->master)) > 1e-6) {
+                dedup_ups.push_back(cm);
+            }
+        }
+        auto pushUnique = [&](const CellModel* cm) {
+            if (cm && shortlist.size() < 6u &&
+                std::find(shortlist.begin(), shortlist.end(), cm) ==
+                    shortlist.end()) {
+                shortlist.push_back(cm);
+            }
+        };
+        if (!dedup_ups.empty()) {
+            pushUnique(dedup_ups[0]);
+            if (dedup_ups.size() > 3u) {
+                pushUnique(dedup_ups[dedup_ups.size() / 3u]);
+            }
+            if (dedup_ups.size() > 2u) {
+                pushUnique(dedup_ups[(2u * dedup_ups.size()) / 3u]);
+            }
+            if (dedup_ups.size() > 1u) {
+                pushUnique(dedup_ups.back());
+            }
+        }
+
+        odb::dbNet* chain0_net = chain[0].crit_in_iterm->getNet();
+        stage_cands[i].reserve(shortlist.size());
+        for (const CellModel* cm : shortlist) {
+            DpStageCand dc;
+            dc.cm = cm;
+            const auto* cip = cm->cell->findLibertyPort(in_mname);
+            dc.cin_chain =
+                cip ? cip->capacitance(sta::MinMax::max()) : orig_cin_chain[i];
+            dc.norm_d_area =
+                std::max(0.0, (detail::area(cm->master) - orig_a) / norm_area);
+            if (cm != &stg.orig_model) {
+                std::unordered_map<odb::dbNet*, float> c_ext_dc;
+                for (auto* pin : stg.inst->getITerms()) {
+                    if (pin->getIoType() != odb::dbIoType::INPUT ||
+                        pin->getSigType().isSupply() || !pin->getNet()) {
+                        continue;
+                    }
+                    auto* in_n = pin->getNet();
+                    if (dp_internal_nets.contains(in_n)) {
+                        continue;
+                    }
+                    const char* pm = pin->getMTerm()->getConstName();
+                    const auto* op = stg.orig_model.cell->findLibertyPort(pm);
+                    const auto* np = cm->cell->findLibertyPort(pm);
+                    if (!op || !np) {
+                        dc.feasible = false;
+                        break;
+                    }
+                    const float dcap = np->capacitance(sta::MinMax::max()) -
+                                       op->capacitance(sta::MinMax::max());
+                    if (dcap > 0.0f) {
+                        c_ext_dc[in_n] += dcap;
+                    }
+                }
+                if (dc.feasible) {
+                    for (const auto& [un, dcap] : c_ext_dc) {
+                        const auto uit = net_to_state.find(un);
+                        if (uit == net_to_state.end() || !uit->second ||
+                            !uit->second->driver) {
+                            continue;
+                        }
+                        const auto& ust = *uit->second;
+                        const auto umod = analysis.driverModel(ust);
+                        if (!umod.cell || !umod.output) {
+                            continue;
+                        }
+                        if (common.tolerances.check_drv &&
+                            umod.max_cap > 0.0f &&
+                            std::isfinite(umod.max_cap) &&
+                            ust.capacitance + dcap >
+                                umod.max_cap * (1.0f - common.margin)) {
+                            dc.feasible = false;
+                            break;
+                        }
+                        const float u_in_slew =
+                            umod.cell->hasSequentials()
+                                ? pinMaxSlew(sta, ust.driver, ust.input_slew)
+                                : ust.input_slew;
+                        const auto [ud0, us0] = analysis.predictedTiming(
+                            umod, ust.capacitance, u_in_slew);
+                        const auto [ud1, us1] = analysis.predictedTiming(
+                            umod, ust.capacitance + dcap, u_in_slew);
+                        if (!std::isfinite(ud0) || !std::isfinite(ud1)) {
+                            continue;
+                        }
+                        const double dd = std::max(0.0, double(ud1 - ud0));
+                        const float ds =
+                            (std::isfinite(us0) && std::isfinite(us1))
+                                ? std::max(0.0f, us1 - us0)
+                                : 0.0f;
+                        const float side_s =
+                            fastPinMaxSlack(sta, network->dbToSta(ust.driver));
+                        const double sib_dd_eff = dd + 0.35 * double(ds);
+                        if (sib_dd_eff > 0.5 * double(noise) &&
+                            ust.loads.size() >= 2u && std::isfinite(side_s) &&
+                            std::isfinite(dp_cur_s) &&
+                            (side_s < dp_cur_s - 2.0f * noise ||
+                             (double(side_s) <= double(dp_cur_s) + sib_dd_eff &&
+                              sib_dd_eff > 0.05 * double(d_fo4)))) {
+                            dc.feasible = false;
+                            break;
+                        }
+                        if (i == 0 && un == chain0_net) {
+                            dc.ext_pen += dd;
+                            dc.ext_ds0 = std::max(dc.ext_ds0, ds);
+                        } else {
+                            if (std::isfinite(side_s) &&
+                                std::isfinite(dp_cur_s) &&
+                                double(side_s) - dd < double(dp_cur_s)) {
+                                dc.ext_pen +=
+                                    double(dp_cur_s) - (double(side_s) - dd);
+                            }
+                            if (ust.loads.size() >= 4u &&
+                                std::isfinite(side_s) && side_s < 0.0f) {
+                                dc.ext_pen +=
+                                    0.15 * std::log2(double(ust.loads.size())) *
+                                    dd;
+                            }
+                        }
+                    }
+                }
+            }
+            if (dc.feasible) {
+                stage_cands[i].push_back(dc);
+            }
+        }
+        if (stage_cands[i].empty()) {
+            return out;
+        }
+    }
+
+    // Run exact forward-slew Dynamic Programming across the L-stage path window
+    // for 3 scale-anchored area-Lagrange profiles (aggressive, balanced, frugal).
+    const std::array<double, 3> kAreaLambdas = {
+        0.02 * double(d_fo4),
+        0.10 * double(d_fo4),
+        0.35 * double(d_fo4),
+    };
     std::set<std::string> emitted_keys;
 
-    for (double base_cap_w : kCapWeightProfiles) {
-        std::vector<const CellModel*> chosen(L, nullptr);
-        float child_dc = 0.0f;
-        unsigned changed_cnt = 0;
+    for (double lambda_area : kAreaLambdas) {
+        std::vector<std::vector<double>> dp_cost(L);
+        std::vector<std::vector<float>> dp_slew(L);
+        std::vector<std::vector<int>> dp_prev(L);
+        for (size_t i = 0; i < L; ++i) {
+            const size_t Ki = stage_cands[i].size();
+            dp_cost[i].assign(Ki, kInf);
+            dp_slew[i].assign(Ki, chain[i].orig_in_slew);
+            dp_prev[i].assign(Ki, -1);
+        }
 
-        // Backward Logical-Effort selection from L-1 down to 0:
-        for (size_t idx = L; idx-- > 0;) {
-            const auto& stg = chain[idx];
-            const float eff_cap =
-                std::max(1e-16f, stg.out_state->capacitance + child_dc);
-            // Protect external upstream driver much more strongly at idx == 0:
-            const double stage_cap_w =
-                (idx == 0) ? base_cap_w * 3.2 : base_cap_w * 0.65;
-            const float nom_slew =
-                (idx == 0) ? stg.orig_in_slew : std::min(stg.orig_in_slew, 42e-12f);
+        for (size_t c0 = 0; c0 < stage_cands[0].size(); ++c0) {
+            const auto& sc = stage_cands[0][c0];
+            dp_cost[0][c0] = sc.ext_pen + lambda_area * sc.norm_d_area;
+            dp_slew[0][c0] =
+                std::max(1e-12f, chain[0].orig_in_slew + sc.ext_ds0);
+        }
 
-            const char* in_mname = stg.crit_in_iterm->getMTerm()->getConstName();
-            const char* out_mname = stg.out_state->driver->getMTerm()->getConstName();
-            const float orig_cin =
-                stg.crit_in_port->capacitance(sta::MinMax::max());
+        for (size_t i = 1; i < L; ++i) {
+            const auto& prev_stg = chain[i - 1];
+            const char* p_in_m =
+                prev_stg.crit_in_iterm->getMTerm()->getConstName();
+            const char* p_out_m =
+                prev_stg.out_state->driver->getMTerm()->getConstName();
+            const float wire_slew_off =
+                chain[i].orig_in_slew - prev_stg.orig_out_slew;
 
-            const CellModel* best_cm = nullptr;
-            double best_obj = kInf;
-            float best_cin = orig_cin;
+            for (size_t ci = 0; ci < stage_cands[i].size(); ++ci) {
+                const auto& cur_sc = stage_cands[i][ci];
+                const float child_dc = cur_sc.cin_chain - orig_cin_chain[i];
+                const float eff_cap =
+                    std::max(1e-16f, prev_stg.out_state->capacitance + child_dc);
 
-            // Also include keeping original master as baseline option:
-            auto evalChoice = [&](const CellModel* cm) {
-                const auto* cip = cm->cell->findLibertyPort(in_mname);
-                const auto* cop = cm->cell->findLibertyPort(out_mname);
-                if (!cip || !cop) {
-                    return;
+                double best_c = kInf;
+                float best_in_slew = chain[i].orig_in_slew;
+                int best_p = -1;
+
+                for (size_t cp = 0; cp < stage_cands[i - 1].size(); ++cp) {
+                    if (!std::isfinite(dp_cost[i - 1][cp])) {
+                        continue;
+                    }
+                    const CellModel* pcm = stage_cands[i - 1][cp].cm;
+                    if (pcm->max_cap > 0.0f && std::isfinite(pcm->max_cap) &&
+                        eff_cap > pcm->max_cap * (1.0f - common.margin)) {
+                        continue;
+                    }
+                    CellModel eval_p = *pcm;
+                    eval_p.input = const_cast<sta::LibertyPort*>(
+                        pcm->cell->findLibertyPort(p_in_m));
+                    eval_p.output = const_cast<sta::LibertyPort*>(
+                        pcm->cell->findLibertyPort(p_out_m));
+                    if (!eval_p.input || !eval_p.output) {
+                        continue;
+                    }
+                    const auto [dp_d, dp_s] = analysis.predictedTiming(
+                        eval_p, eff_cap, dp_slew[i - 1][cp]);
+                    if (!std::isfinite(dp_d) || !std::isfinite(dp_s)) {
+                        continue;
+                    }
+                    // Guard parallel critical siblings on internal multi-fanout nets!
+                    if (internal_has_crit_sib[i - 1] &&
+                        dp_d > prev_stg.orig_delay + 0.05f * d_fo4) {
+                        continue;
+                    }
+                    const double cand_cost = dp_cost[i - 1][cp] + double(dp_d) +
+                                             cur_sc.ext_pen +
+                                             lambda_area * cur_sc.norm_d_area;
+                    if (cand_cost < best_c) {
+                        best_c = cand_cost;
+                        best_p = static_cast<int>(cp);
+                        best_in_slew = std::max(1e-12f, dp_s + wire_slew_off);
+                    }
                 }
-                if (cm->max_cap > 0.0f && std::isfinite(cm->max_cap) &&
-                    eff_cap > cm->max_cap * (1.0f - common.margin)) {
-                    return;
-                }
-                CellModel eval_m = *cm;
-                eval_m.input = const_cast<sta::LibertyPort*>(cip);
-                eval_m.output = const_cast<sta::LibertyPort*>(cop);
-                const auto [d, s] =
-                    analysis.predictedTiming(eval_m, eff_cap, nom_slew);
-                if (!std::isfinite(d) || !std::isfinite(s)) {
-                    return;
-                }
-                const float cin = cip->capacitance(sta::MinMax::max());
-                const double dc = std::max(0.0, double(cin - orig_cin));
-                // Include 0.25 * output slew so stage sharpens slew for child:
-                const double obj =
-                    double(d) + 0.25 * double(s) + stage_cap_w * dc;
-                if (obj < best_obj) {
-                    best_obj = obj;
-                    best_cm = cm;
-                    best_cin = cin;
-                }
-            };
-
-            evalChoice(&stg.orig_model);
-            for (const auto* cm : stg.choices) {
-                evalChoice(cm);
+                dp_cost[i][ci] = best_c;
+                dp_slew[i][ci] = best_in_slew;
+                dp_prev[i][ci] = best_p;
             }
-            if (!best_cm) {
+        }
+
+        // Evaluate final stage L-1 + 1-hop exit slew bonus and backtrack!
+        const auto& last_stg = chain[L - 1];
+        const char* l_in_m = last_stg.crit_in_iterm->getMTerm()->getConstName();
+        const char* l_out_m =
+            last_stg.out_state->driver->getMTerm()->getConstName();
+        int best_last = -1;
+        double best_total_obj = kInf;
+        for (size_t cl = 0; cl < stage_cands[L - 1].size(); ++cl) {
+            if (!std::isfinite(dp_cost[L - 1][cl])) {
+                continue;
+            }
+            const CellModel* lcm = stage_cands[L - 1][cl].cm;
+            if (lcm->max_cap > 0.0f && std::isfinite(lcm->max_cap) &&
+                last_stg.out_state->capacitance >
+                    lcm->max_cap * (1.0f - common.margin)) {
+                continue;
+            }
+            CellModel eval_l = *lcm;
+            eval_l.input = const_cast<sta::LibertyPort*>(
+                lcm->cell->findLibertyPort(l_in_m));
+            eval_l.output = const_cast<sta::LibertyPort*>(
+                lcm->cell->findLibertyPort(l_out_m));
+            if (!eval_l.input || !eval_l.output) {
+                continue;
+            }
+            const auto [dl, sl] = analysis.predictedTiming(
+                eval_l, last_stg.out_state->capacitance, dp_slew[L - 1][cl]);
+            if (!std::isfinite(dl) || !std::isfinite(sl)) {
+                continue;
+            }
+            double exit_bonus = 0.0;
+            const float out_ds = sl - last_stg.orig_out_slew;
+            if (crit_next && std::isfinite(next_before_d)) {
+                const float na =
+                    next_pred(std::max(1e-12f, crit_next->input_slew + out_ds));
+                if (std::isfinite(na)) {
+                    exit_bonus = double(next_before_d - na);
+                }
+            } else if (seq_ep_inst && std::isfinite(seq_ep_before_chk) &&
+                       out_ds < -0.5f * noise) {
+                const float c1 = maxSetupOrRecoveryCheck(
+                    sta, seq_ep_cell, seq_ep_port, seq_ep_inst,
+                    std::max(1e-12f, seq_ep_orig_slew + out_ds));
+                if (std::isfinite(c1)) {
+                    exit_bonus = std::max(0.0, double(seq_ep_before_chk - c1));
+                }
+            }
+            const double obj = dp_cost[L - 1][cl] + double(dl) - exit_bonus;
+            if (obj < best_total_obj) {
+                best_total_obj = obj;
+                best_last = static_cast<int>(cl);
+            }
+        }
+        if (best_last < 0) {
+            continue;
+        }
+
+        std::vector<const CellModel*> chosen(L, nullptr);
+        int cur_c = best_last;
+        unsigned changed_cnt = 0;
+        for (size_t idx = L; idx-- > 0;) {
+            if (cur_c < 0) {
                 chosen.clear();
                 break;
             }
-            chosen[idx] = best_cm;
-            if (best_cm->master != stg.inst->getMaster()) {
+            chosen[idx] = stage_cands[idx][static_cast<size_t>(cur_c)].cm;
+            if (chosen[idx]->master != chain[idx].inst->getMaster()) {
                 ++changed_cnt;
             }
-            child_dc = best_cin - orig_cin;
+            cur_c = dp_prev[idx][static_cast<size_t>(cur_c)];
         }
 
         if (chosen.size() != L || changed_cnt < 2) {
@@ -9067,6 +9393,12 @@ std::vector<ChainResizeMove> probeChainResizeMoves(
                 valid = false;
                 break;
             }
+            // Guard parallel critical siblings on internal multi-fanout nets!
+            if (internal_has_crit_sib[i] &&
+                di > stg.orig_delay + 0.05f * d_fo4) {
+                valid = false;
+                break;
+            }
             double stage_rf_gain = double(stg.orig_delay - di);
             if (rf_orig.has_r && rf_new.has_r && rf_orig.has_f && rf_new.has_f) {
                 stage_rf_gain =
@@ -9153,7 +9485,7 @@ std::vector<ChainResizeMove> probeChainResizeMoves(
         const double total_gain =
             std::min(old_chain_delay - new_chain_delay, rf_worst_chain_gain) -
             ext_up_penalty + down_bonus;
-        if (total_gain <= 12e-12) {
+        if (total_gain <= 0.15 * double(d_fo4)) {
             continue;
         }
 
@@ -10382,14 +10714,18 @@ std::vector<GateMoveMove> probeGateMoveMoves(
     const float at_l = fastVertexMaxArrival(sta, load_v, sta::RiseFallBoth::riseFall());
     const float wire_delay = std::max(0.0f, at_l - at_d);
 
+    const auto& ts = analysis.techScale();
+    const double row_h = std::max(1.0, double(ts.row_h_dbu));
+
     int dx = 0, dy = 0;
     state.driver->getInst()->getLocation(dx, dy);
     const int lx = state.loads[worst_idx].x;
     const int ly = state.loads[worst_idx].y;
     const double crit_span = manhattanDist(dx, dy, lx, ly);
 
-    // Only relocate when wire delay (>= 35ps) or physical span (>= 85um) is real!
-    if (wire_delay < 35e-12f && crit_span < 85.0 * dbu) {
+    // Trigger on BOTH wire-RC dominated AND capacitance-dominated detours
+    // (anchored to TechDesignScale: >= 0.20*d_fo4 wire delay OR >= 12 row heights).
+    if (wire_delay < 0.20f * ts.d_fo4 && crit_span < 12.0 * row_h) {
         return out;
     }
 
@@ -10401,7 +10737,37 @@ std::vector<GateMoveMove> probeGateMoveMoves(
             : nullptr,
     };
 
-    const double c_per_dbu = 0.00019 * 1e-12 / dbu; // ~0.19 fF/um in Farads
+    // Estimate effective wire capacitance per DBU directly from live parasitics
+    // on `state.net` (total net cap minus pin caps divided by HPWL), clamped to
+    // physical interconnect bounds so GateMove adapts across technology nodes.
+    auto estimateNetCapPerDbu = [&](const NetState& nst) -> double {
+        double fallback = 0.19e-15 / dbu;
+        if (!nst.driver || nst.loads.empty()) {
+            return fallback;
+        }
+        int x0 = 0, y0 = 0;
+        nst.driver->getInst()->getLocation(x0, y0);
+        int xmin = x0, xmax = x0, ymin = y0, ymax = y0;
+        double pin_cap_sum = 0.0;
+        for (const auto& ld : nst.loads) {
+            xmin = std::min(xmin, ld.x);
+            xmax = std::max(xmax, ld.x);
+            ymin = std::min(ymin, ld.y);
+            ymax = std::max(ymax, ld.y);
+            if (ld.term && ld.term->getObjectType() == odb::dbITermObj) {
+                if (const auto* lp = network->libertyPort(
+                        network->dbToSta(ld.term))) {
+                    pin_cap_sum += double(lp->capacitance(sta::MinMax::max()));
+                }
+            }
+        }
+        const double hpwl = double(xmax - xmin) + double(ymax - ymin);
+        const double wire_c = double(nst.capacitance) - pin_cap_sum;
+        if (hpwl >= 5.0 * row_h && wire_c > 0.0) {
+            return std::clamp(wire_c / hpwl, 0.08e-15 / dbu, 0.45e-15 / dbu);
+        }
+        return fallback;
+    };
 
     for (odb::dbInst* inst : candidates) {
         if (!inst || inst->isFixed() || inst->isDoNotTouch() ||
@@ -10416,10 +10782,11 @@ std::vector<GateMoveMove> probeGateMoveMoves(
         }
         const auto oit = driven_by_inst.find(inst);
         if (oit == driven_by_inst.end() || !oit->second ||
-            oit->second->loads.empty() || oit->second->loads.size() > 6) {
+            oit->second->loads.empty() || oit->second->loads.size() > 8) {
             continue;
         }
         const NetState& inst_out_st = *oit->second;
+        const double out_c_per_dbu = estimateNetCapPerDbu(inst_out_st);
 
         struct PinAnchor {
             odb::dbNet* net = nullptr;
@@ -10476,9 +10843,10 @@ std::vector<GateMoveMove> probeGateMoveMoves(
         for (const auto& a : anchors) {
             min_inst_as = std::min(min_inst_as, a.act_s);
         }
+        const double temp_s = std::max(1e-12, 0.40 * double(ts.d_fo4));
         for (const auto& a : anchors) {
             const double gap = std::max(0.0, double(a.act_s - min_inst_as));
-            const double w = std::exp(-gap / 25e-12);
+            const double w = std::exp(-gap / temp_s);
             wx_sum += w * double(a.ax);
             wy_sum += w * double(a.ay);
             w_tot += w;
@@ -10488,16 +10856,16 @@ std::vector<GateMoveMove> probeGateMoveMoves(
         }
         const int gx = static_cast<int>(std::llround(wx_sum / w_tot));
         const int gy = static_cast<int>(std::llround(wy_sum / w_tot));
-        if (manhattanDist(ox, oy, gx, gy) < 18.0 * dbu) {
+        if (manhattanDist(ox, oy, gx, gy) < 4.0 * row_h) {
             continue;
         }
 
-        for (double frac : {0.55, 0.85}) {
+        for (double frac : {0.45, 0.75, 0.95}) {
             const int tx =
                 static_cast<int>(std::llround(ox + frac * double(gx - ox)));
             const int ty =
                 static_cast<int>(std::llround(oy + frac * double(gy - oy)));
-            if (manhattanDist(ox, oy, tx, ty) < 15.0 * dbu) {
+            if (manhattanDist(ox, oy, tx, ty) < 3.0 * row_h) {
                 continue;
             }
 
@@ -10520,7 +10888,7 @@ std::vector<GateMoveMove> probeGateMoveMoves(
             }
             const float out_new_cap = std::max(
                 1e-16f,
-                inst_out_st.capacitance + float(out_dlen_sum * c_per_dbu));
+                inst_out_st.capacitance + float(out_dlen_sum * out_c_per_dbu));
             if (out_mod.max_cap > 0.0f && std::isfinite(out_mod.max_cap) &&
                 out_new_cap > out_mod.max_cap * 0.96f) {
                 continue;
@@ -10532,7 +10900,7 @@ std::vector<GateMoveMove> probeGateMoveMoves(
             }
             const double out_gate_dd = double(od1 - od0);
 
-            //Worst input delay shift on inst:
+            // Worst input delay shift on inst (+ upstream sibling guard):
             double worst_in_after_act = kInf;
             double crit_in_gain = 0.0;
             for (const auto& a : anchors) {
@@ -10544,8 +10912,9 @@ std::vector<GateMoveMove> probeGateMoveMoves(
                 const double d_len = new_d - old_d;
                 const auto& ust = *net_to_state.at(a.net);
                 const auto umod = analysis.driverModel(ust);
+                const double in_c_per_dbu = estimateNetCapPerDbu(ust);
                 const float unew_c = std::max(
-                    1e-16f, ust.capacitance + float(d_len * c_per_dbu));
+                    1e-16f, ust.capacitance + float(d_len * in_c_per_dbu));
                 if (d_len > 0.0 && umod.max_cap > 0.0f &&
                     std::isfinite(umod.max_cap) &&
                     unew_c > umod.max_cap * 0.96f) {
@@ -10562,19 +10931,41 @@ std::vector<GateMoveMove> probeGateMoveMoves(
                         u_dd = double(ud1 - ud0);
                     }
                 }
+                // Guard siblings sharing upstream net when stretching input net!
+                if (u_dd > double(ts.noiseFloor()) && ust.loads.size() >= 2u &&
+                    std::isfinite(wns_guard_floor)) {
+                    for (const auto& uld : ust.loads) {
+                        if (uld.term &&
+                            uld.term->getObjectType() == odb::dbITermObj &&
+                            static_cast<odb::dbITerm*>(uld.term)->getInst() ==
+                                inst) {
+                            continue;
+                        }
+                        const float sib_s =
+                            fastPinMaxSlack(sta, network->dbToSta(uld.term));
+                        if (std::isfinite(sib_s) &&
+                            double(sib_s) - u_dd < double(wns_guard_floor)) {
+                            side_safe = false;
+                            break;
+                        }
+                    }
+                    if (!side_safe) {
+                        break;
+                    }
+                }
                 // Wire RC delay change on input net (captures detoured state.net!):
                 double w_dd = 0.0;
-                if (a.net == state.net && wire_delay > 10e-12f) {
+                if (a.net == state.net && wire_delay > 0.15f * ts.d_fo4) {
                     w_dd = double(wire_delay) * ((new_d / old_d) - 1.0) * 0.65;
                 } else {
-                    w_dd = (d_len / dbu) * 0.12e-12; // ~0.12 ps/um wire RC
+                    w_dd = (d_len / dbu) * 0.12e-12;
                 }
                 const double pin_gain = -(u_dd + w_dd);
                 worst_in_after_act =
                     std::min(worst_in_after_act, double(a.act_s) + pin_gain);
                 after_real_min =
                     std::min(after_real_min, double(a.real_s) + pin_gain);
-                if (std::abs(a.act_s - min_inst_as) < 5e-12f) {
+                if (std::abs(a.act_s - min_inst_as) < 0.08f * ts.d_fo4) {
                     crit_in_gain = pin_gain;
                 }
             }
@@ -10591,7 +10982,7 @@ std::vector<GateMoveMove> probeGateMoveMoves(
                 const double new_d = manhattanDist(tx, ty, a.ax, a.ay);
                 const double d_len = new_d - old_d;
                 double w_dd = 0.0;
-                if (a.net == state.net && wire_delay > 10e-12f) {
+                if (a.net == state.net && wire_delay > 0.15f * ts.d_fo4) {
                     w_dd = double(wire_delay) * ((new_d / old_d) - 1.0) * 0.65;
                 } else {
                     w_dd = (d_len / dbu) * 0.12e-12;
@@ -10608,7 +10999,7 @@ std::vector<GateMoveMove> probeGateMoveMoves(
                 continue;
             }
             const double gain = after_act_min - double(min_inst_as);
-            if (gain <= 10e-12) {
+            if (gain <= 0.15 * double(ts.d_fo4)) {
                 continue;
             }
 
