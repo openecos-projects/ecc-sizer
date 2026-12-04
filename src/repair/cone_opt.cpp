@@ -1807,8 +1807,18 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         continue;
                     }
                     // Pre-probe VirtualSlackGraph active-slack gate:
+                    // For WNS-critical bucket-0 drivers in WnsFocusPass, never
+                    // let an unverified optimistic proposal earlier in the
+                    // queue suppress probing another critical driver (exact
+                    // over-fix gating is still enforced by commit_graph in
+                    // selectCompatibleSubset).
+                    const bool is_wns_tail_probe =
+                        (cfg.phase == ConePhaseKind::WnsFocusPass &&
+                         slackBucketOf(dnode.orig_slack) == 0);
                     const float s0 =
-                        probe_graph.activeEstimatedSlack(dnode.cone_idx);
+                        is_wns_tail_probe
+                            ? dnode.orig_slack
+                            : probe_graph.activeEstimatedSlack(dnode.cone_idx);
                     if (s0 >= cfg.effective_target - cfg.min_gain) {
                         continue;
                     }
@@ -1854,6 +1864,10 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     };
 
                     std::optional<UnifiedMoveProposal> best_move;
+                    std::optional<UnifiedMoveProposal> best_drive_resize;
+                    const bool keep_backup_resize =
+                        (cfg.row == ConeWaveKind::FastSize &&
+                         slackBucketOf(dnode.orig_slack) <= 1);
                     const bool multi_cand_topo =
                         (cfg.row == ConeWaveKind::TopoBreakthrough &&
                          local_eval.canUseLocalSteinerRc());
@@ -2175,6 +2189,13 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                                0, clamped, w_roi)) {
                                     continue;
                                 }
+                                // Enforce roi_cutoff BEFORE considerTieredRoi so
+                                // a below-cutoff resize can NEVER overwrite a
+                                // valid ZeroAreaVt/PinSwap and double-kill the
+                                // entire net!
+                                if (w_roi < cfg.roi_cutoff) {
+                                    continue;
+                                }
                                 UnifiedMoveProposal prop;
                                 prop.op_class = cls;
                                 prop.driver_net = dnode.net;
@@ -2200,6 +2221,21 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                     if (ci && cm) {
                                         prop.extra_locked_insts.push_back(ci);
                                         prop.polish_resizes.emplace_back(ci, cm);
+                                    }
+                                }
+                                if (keep_backup_resize &&
+                                    cls == ConeOpClass::DriverResize) {
+                                    if (!best_drive_resize ||
+                                        prop.clamped_gain >
+                                            best_drive_resize->clamped_gain +
+                                                0.5 * double(noise) ||
+                                        (std::abs(
+                                             prop.clamped_gain -
+                                             best_drive_resize->clamped_gain) <=
+                                             0.5 * double(noise) &&
+                                         prop.weighted_roi >
+                                             best_drive_resize->weighted_roi)) {
+                                        best_drive_resize = prop;
                                     }
                                 }
                                 considerTieredRoi(std::move(prop));
@@ -2938,10 +2974,19 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         }
                     } else if (best_move &&
                                best_move->weighted_roi >= cfg.roi_cutoff) {
-                        // Immediately notify VirtualSlackGraph (incremental AT/RT reduction):
+                        // Keep full probe_graph propagation in WideBand/TnsBand
+                        // so correlated batches stay collision-free; only
+                        // WnsFocusPass bucket-0 skips pre-probe suppression.
                         probe_graph.notifyDeltaSlack(
                             dnode.cone_idx, float(best_move->clamped_gain));
+                        const bool best_was_resize =
+                            (best_move->op_class == ConeOpClass::DriverResize);
                         proposals.push_back(std::move(*best_move));
+                        if (keep_backup_resize && !best_was_resize &&
+                            best_drive_resize &&
+                            best_drive_resize->weighted_roi >= cfg.roi_cutoff) {
+                            proposals.push_back(std::move(*best_drive_resize));
+                        }
                     }
                 }
             }
@@ -3854,27 +3899,26 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             const bool is_topo_wave =
                 (cfg.row == ConeWaveKind::TopoBreakthrough ||
                  cfg.row == ConeWaveKind::StarFlatten);
-            const size_t init_span = std::min<size_t>(
-                proposals.size(), std::max<size_t>(1, size_t(cfg.batch_limit) * 2));
+            const size_t chunk_span = std::max<size_t>(
+                is_topo_wave ? 8u : 16u, size_t(cfg.batch_limit) * 3u);
+            const size_t init_span = std::min<size_t>(proposals.size(), chunk_span);
             worklist.emplace_back(0, init_span);
             size_t next_chunk = init_span;
             unsigned chunks_pushed = 1;
             unsigned halvings = 0;
             unsigned culprit_prunes = 0;
             unsigned single_rejects = 0;
-            const unsigned max_chunks = is_topo_wave ? 2u : 2u;
+            const unsigned max_chunks = is_topo_wave ? 3u : 4u;
             constexpr unsigned kMaxHalvings = 4u;
             constexpr unsigned kMaxCulpritPrunes = 1u;
-            const unsigned max_single_rejects = is_topo_wave ? 3u : 4u;
+            const unsigned max_single_rejects = is_topo_wave ? 4u : 8u;
 
             while (trialsAvailable() && single_rejects < max_single_rejects) {
                 if (worklist.empty()) {
                     if (next_chunk < proposals.size() &&
                         chunks_pushed < max_chunks) {
                         const size_t end = std::min(
-                            proposals.size(),
-                            next_chunk +
-                                std::max<size_t>(1, size_t(cfg.batch_limit) * 2));
+                            proposals.size(), next_chunk + chunk_span);
                         worklist.emplace_back(next_chunk, end);
                         next_chunk = end;
                         ++chunks_pushed;
@@ -5028,6 +5072,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     if (selected.size() == 1 || flat_zero_nogain) {
                         ++single_rejects;
                         for (size_t si : selected) {
+                            wave_excluded_props.insert(si);
                             const auto& fp = proposals[si];
                             if (fp.driver_net) {
                                 if (auto* vn = odb::dbNet::getValidNet(

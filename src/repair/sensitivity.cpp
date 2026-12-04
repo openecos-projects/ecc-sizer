@@ -468,11 +468,14 @@ float evaluateTwoStageDelayGain(
             if (impact.sib_min_slack < out_slack - 2e-12f) {
                 return -detail::kInf;
             }
+            // Guard upstream sibling WNS/TNS before evaluating self-gain:
+            const float d_fo4 = analysis.techScale().d_fo4;
+            const float fork_dd_cap = 0.05f * d_fo4;
             // On an equally-critical parallel fork (sib_min_slack within
-            // sib_dd_eff of out_slack), block heavy upstream loading (> 3 ps)
-            // that hurts the sibling without speeding it up!
+            // sib_dd_eff of out_slack), block heavy upstream loading that hurts
+            // the sibling without speeding it up!
             if (impact.sib_min_slack <= out_slack + sib_dd_eff) {
-                if (sib_dd_eff > 3.0e-12f) {
+                if (sib_dd_eff > fork_dd_cap) {
                     return -detail::kInf;
                 }
                 worst_fork_dd = std::max(worst_fork_dd, sib_dd_eff);

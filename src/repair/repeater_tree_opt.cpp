@@ -3976,9 +3976,15 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
         std::min<unsigned>(opts.max_trees, static_cast<unsigned>(seeds.size()));
     unsigned monster_diag_logged = 0u;
     unsigned consecutive_misses = 0u;
+    unsigned giant_consecutive_misses = 0u;
+    constexpr unsigned kGiantLeafThreshold = 64u;
+    constexpr unsigned kGiantMissCap = 6u;
 
     for (unsigned si = 0;
-         si < max_to_try && res.trees_committed < opts.max_commits; ++si) {
+         si < static_cast<unsigned>(seeds.size()) &&
+         res.trees_attempted < max_to_try &&
+         res.trees_committed < opts.max_commits;
+         ++si) {
         if (opts.max_gr_rollbacks > 0u &&
             res.gr_rollbacks >= opts.max_gr_rollbacks) {
             spdlog::info("RepeaterTreeOpt GR-rollback cap {} reached after "
@@ -3988,7 +3994,8 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             break;
         }
         if (opts.max_consecutive_misses > 0u &&
-            consecutive_misses >= opts.max_consecutive_misses && si >= 8u) {
+            consecutive_misses >= opts.max_consecutive_misses &&
+            res.trees_attempted >= 8u) {
             spdlog::info("RepeaterTreeOpt stagnation cap {} reached after "
                          "{} tried / {} committed",
                          opts.max_consecutive_misses, res.trees_attempted,
@@ -4017,6 +4024,10 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             continue;
         }
         const auto& tree = *tree_opt;
+        const bool is_giant_tree = (tree.leaves.size() > kGiantLeafThreshold);
+        if (is_giant_tree && giant_consecutive_misses >= kGiantMissCap) {
+            continue;
+        }
         if (tree.worst_leaf_slack >= eff_cutoff) {
             continue;
         }
@@ -4531,7 +4542,11 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             if (requireds_dirty) {
                 sta->findRequireds();
             }
-            ++consecutive_misses;
+            if (is_giant_tree) {
+                ++giant_consecutive_misses;
+            } else {
+                ++consecutive_misses;
+            }
             if (tree.max_depth >= 3u && monster_diag_logged < 6u) {
                 ++monster_diag_logged;
                 spdlog::info(
@@ -4565,7 +4580,11 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
         auto recordCommittedWin = [&](const std::vector<odb::dbNet*>& dirty,
                                       const LocalConeMetrics& base_m,
                                       const LocalConeMetrics& post_m) {
-            consecutive_misses = 0u;
+            if (is_giant_tree) {
+                giant_consecutive_misses = 0u;
+            } else {
+                consecutive_misses = 0u;
+            }
             ++res.trees_committed;
             const unsigned n_ins =
                 was_inplace ? static_cast<unsigned>(tree.internal_repeaters.size())
