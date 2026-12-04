@@ -18,6 +18,22 @@ cmake --build build -j 8
 ctest --test-dir build --output-on-failure -R '^ecc_sizer_'
 ```
 
+The default CTest suite includes six candidate regressions on a three-gate
+chain and a four-load net. Four replay reference ECOs and measure the legalized
+design with Nangate45 placement RC and OpenSTA. Two run the production
+ChainResize and SplitLoad probes and check the measured gain of their top
+candidate. The area-limited chain reference gains 99.432 ps with 7.182 µm²
+of added area. The guarded buffer reference gains 19.096 ps of setup slack
+and 5.995 ps of hold slack with no increase in electrical violations.
+
+To recheck optimality over all 216 chain assignments and 541 single-buffer
+designs, run the audit in a fresh output directory and verify the results.
+
+```sh
+python3 scripts/audit_operator_candidates.py --fixtures chain wire --workers 4 --output results/oracle-replay
+python3 tests/verify_candidate_oracles.py results/oracle-replay
+```
+
 Use one `build/` directory. VG and GOBI CUDA support are enabled by default.
 On a machine without the CUDA toolkit, configure the same directory with
 `-DENABLE_VG_CUDA=OFF -DENABLE_GOBI_CUDA=OFF`. GOBI requires a usable GPU;

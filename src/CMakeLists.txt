@@ -300,4 +300,18 @@ if(BUILD_TESTING)
     set_tests_properties(ecc_sizer_sensitivity_sizer PROPERTIES
         WORKING_DIRECTORY ${OpenROAD_DIR}/src/est
     )
+    # Reference ECOs run by default; full candidate enumeration is opt-in.
+    add_executable(ecc_sizer_candidate_probe_test
+        ../tests/candidate_probe_test.cpp ../tests/candidate_tree_audit.cpp)
+    target_include_directories(ecc_sizer_candidate_probe_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_definitions(ecc_sizer_candidate_probe_test PRIVATE
+        ECC_SIZER_TEST_DATA_DIR="${CMAKE_SOURCE_DIR}/tests/data")
+    target_link_libraries(ecc_sizer_candidate_probe_test PRIVATE
+        GTest::gtest_main tst sizer_algorithms)
+    set_property(TARGET ecc_sizer_candidate_probe_test PROPERTY
+        LINK_LIBRARY_OVERRIDE "WHOLE_ARCHIVE,openroad")
+    add_test(NAME ecc_sizer_candidate_reference COMMAND ecc_sizer_candidate_probe_test
+        "--gtest_filter=Nangate45/CandidateReferenceTest.*:ProductionCandidateTest.*")
+    set_tests_properties(ecc_sizer_candidate_reference PROPERTIES
+        WORKING_DIRECTORY ${OpenROAD_DIR}/src/est ENVIRONMENT "OMP_NUM_THREADS=1")
 endif()
