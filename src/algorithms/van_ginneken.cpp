@@ -1424,6 +1424,9 @@ void pruneDualPolarityFrontier(std::vector<int>& frontier,
     if (frontier.size() <= 1) {
         return;
     }
+    auto cappedVal = [noncrit_req_ceil](double v) {
+        return std::min(v, noncrit_req_ceil);
+    };
     auto cappedReq = [noncrit_req_ceil](const DpState& s) {
         return std::min(s.req, noncrit_req_ceil);
     };
@@ -1438,6 +1441,11 @@ void pruneDualPolarityFrontier(std::vector<int>& frontier,
         if (ra != rb) {
             return ra > rb;
         }
+        const double rsum_a = cappedVal(sa.req_r) + cappedVal(sa.req_f);
+        const double rsum_b = cappedVal(sb.req_r) + cappedVal(sb.req_f);
+        if (rsum_a != rsum_b) {
+            return rsum_a > rsum_b;
+        }
         if (sa.stage_weight != sb.stage_weight) {
             return sa.stage_weight < sb.stage_weight;
         }
@@ -1447,52 +1455,90 @@ void pruneDualPolarityFrontier(std::vector<int>& frontier,
         return sa.buf_count < sb.buf_count;
     });
 
+    // True 2D (req_r, req_f) Pareto dominance in ascending cap order:
+    // State `s` is pruned ONLY if an already-kept smaller-or-equal-cap state `k`
+    // dominates BOTH `req_r` AND `req_f` simultaneously (as well as fanout load
+    // count and stage budget). Preserves asymmetric R/F states that become
+    // globally optimal after an upstream inverter swap or asymmetric root driver!
     std::vector<int> kept;
     kept.reserve(frontier.size());
     double best_req = -std::numeric_limits<double>::infinity();
-    uint16_t best_loads = std::numeric_limits<uint16_t>::max();
-    double best_stage_w = std::numeric_limits<double>::infinity();
     const double base_stage_band =
         std::max(0.033 * ref_fo4_delay, 2.5 * std::max(0.0, stage_cost_sec));
     for (int id : frontier) {
         const auto& s = pool[id];
+        const double sr = cappedVal(s.req_r);
+        const double sf = cappedVal(s.req_f);
         const double cr = cappedReq(s);
-        // Power-law depth envelope g(d) = 10 / (1 + sqrt(max(d - 3, 0))) normalized
-        // to 1.0 at d <= 3 so deeper trees tighten pruning automatically.
         const double depth_decay =
             TechDesignScale::depthBandFactor(s.depth) * 0.10;
         const double keep_stage_slack_band = base_stage_band * depth_decay;
-        const bool beats_req = cr > best_req + 1e-18;
-        const bool beats_loads = s.direct_loads < best_loads;
-        const bool beats_stages =
-            (s.stage_weight + 0.49 < best_stage_w) &&
-            (cr >= best_req - keep_stage_slack_band);
-        if (beats_req || beats_loads || beats_stages) {
+        const bool stage_competitive = (cr >= best_req - keep_stage_slack_band);
+
+        bool dominated = false;
+        for (int kid : kept) {
+            const auto& k = pool[kid];
+            // Because `frontier` is sorted by ascending cap, k.cap <= s.cap.
+            if (cappedVal(k.req_r) + 1e-18 >= sr &&
+                cappedVal(k.req_f) + 1e-18 >= sf &&
+                k.direct_loads <= s.direct_loads &&
+                (!stage_competitive || k.stage_weight <= s.stage_weight + 0.49)) {
+                dominated = true;
+                break;
+            }
+        }
+        if (!dominated) {
             kept.push_back(id);
             if (cr > best_req) {
                 best_req = cr;
             }
-            if (s.direct_loads < best_loads) {
-                best_loads = s.direct_loads;
-            }
-            if (s.stage_weight < best_stage_w) {
-                best_stage_w = s.stage_weight;
-            }
         }
     }
     if (kept.size() > max_frontier && max_frontier >= 4) {
-        // Uniformly thin middle of frontier while preserving min-cap and
-        // max-req endpoints.
+        // Preserve key 2D Pareto anchors: min-cap (0), max-cap (back),
+        // max-min(req_r,req_f), max-req_r, and max-req_f; uniformly thin middle.
+        size_t idx_best_min = 0;
+        size_t idx_best_r = 0;
+        size_t idx_best_f = 0;
+        for (size_t i = 1; i < kept.size(); ++i) {
+            const auto& si = pool[kept[i]];
+            if (cappedReq(si) > cappedReq(pool[kept[idx_best_min]])) {
+                idx_best_min = i;
+            }
+            if (cappedVal(si.req_r) > cappedVal(pool[kept[idx_best_r]].req_r)) {
+                idx_best_r = i;
+            }
+            if (cappedVal(si.req_f) > cappedVal(pool[kept[idx_best_f]].req_f)) {
+                idx_best_f = i;
+            }
+        }
+        std::vector<bool> pick(kept.size(), false);
+        pick[0] = true;
+        pick[kept.size() - 1] = true;
+        pick[idx_best_min] = true;
+        pick[idx_best_r] = true;
+        pick[idx_best_f] = true;
+        unsigned picked_cnt = 0;
+        for (bool b : pick) {
+            if (b) {
+                ++picked_cnt;
+            }
+        }
+        if (picked_cnt < max_frontier) {
+            const unsigned rem = max_frontier - picked_cnt;
+            const double step = double(kept.size() - 1) / double(rem + 1);
+            for (unsigned k = 1; k <= rem; ++k) {
+                const size_t pos = std::min<size_t>(
+                    kept.size() - 1,
+                    static_cast<size_t>(std::llround(k * step)));
+                pick[pos] = true;
+            }
+        }
         std::vector<int> thinned;
         thinned.reserve(max_frontier);
-        const double step =
-            double(kept.size() - 1) / double(max_frontier - 1);
-        for (unsigned k = 0; k < max_frontier; ++k) {
-            const size_t pos =
-                std::min<size_t>(kept.size() - 1,
-                                 static_cast<size_t>(std::llround(k * step)));
-            if (thinned.empty() || thinned.back() != kept[pos]) {
-                thinned.push_back(kept[pos]);
+        for (size_t i = 0; i < kept.size(); ++i) {
+            if (pick[i]) {
+                thinned.push_back(kept[i]);
             }
         }
         kept.swap(thinned);

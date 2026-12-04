@@ -1868,12 +1868,15 @@ std::vector<CandidateTopology> buildHierarchicalSuperSinkDp(
     }
 
     // Choose per-tier cluster sizes targeting <= 32 super-sinks (hard cap 64).
+    // Bias Hot clusters toward low fanout (initial cap 6, relaxed only if total
+    // super-sinks still exceed 44) while packing Cool clusters densely to keep
+    // upper-tree capacitance light.
     std::array<unsigned, 3> tier_fo{
-        std::min(rep_fo_cap, 8u),
+        std::min(rep_fo_cap, 6u),
         std::min(rep_fo_cap, 12u),
         std::min(rep_fo_cap, 16u),
     };
-    const bool keep_hot_raw = (total_hot > 0u && total_hot <= 4u);
+    const bool keep_hot_raw = (total_hot > 0u && total_hot <= 6u);
     auto estimateSuperSinks = [&]() -> unsigned {
         unsigned m = keep_hot_raw ? total_hot : 0u;
         for (int p = 0; p < 2; ++p) {
@@ -1888,9 +1891,13 @@ std::vector<CandidateTopology> buildHierarchicalSuperSinkDp(
         return m;
     };
     // Pack Cool clusters tightly first, then Warm, keeping Hot clusters light
-    // (<= 10) unless the total super-sink count still exceeds 44.
-    while (estimateSuperSinks() > 32u && tier_fo[2] < rep_fo_cap) {
-        tier_fo[2] = std::min(rep_fo_cap, tier_fo[2] + 2u);
+    // unless the total super-sink count still exceeds 44. For giant trees
+    // (> 256 leaves), allow Cool leaf clusters up to max(rep_fo_cap, 24) so
+    // super-sink count stays <= 48 while Hot clusters remain light.
+    const unsigned cool_fo_cap =
+        (tree.leaves.size() > 256u) ? std::max(rep_fo_cap, 24u) : rep_fo_cap;
+    while (estimateSuperSinks() > 32u && tier_fo[2] < cool_fo_cap) {
+        tier_fo[2] = std::min(cool_fo_cap, tier_fo[2] + 2u);
     }
     while (estimateSuperSinks() > 36u && tier_fo[1] < rep_fo_cap) {
         tier_fo[1] = std::min(rep_fo_cap, tier_fo[1] + 2u);
@@ -1905,6 +1912,7 @@ std::vector<CandidateTopology> buildHierarchicalSuperSinkDp(
     struct SuperSink {
         bool is_direct_leaf = false;
         bool orig_inverted = false;
+        int tier = 2;
         std::vector<ExtractedRepeaterTree::Leaf> leaves;
         int cx = 0;
         int cy = 0;
@@ -1928,6 +1936,7 @@ std::vector<CandidateTopology> buildHierarchicalSuperSinkDp(
                     SuperSink ss;
                     ss.is_direct_leaf = true;
                     ss.orig_inverted = lf.inverted;
+                    ss.tier = 0;
                     ss.leaves.push_back(lf);
                     ss.cx = lf.x;
                     ss.cy = lf.y;
@@ -1952,6 +1961,7 @@ std::vector<CandidateTopology> buildHierarchicalSuperSinkDp(
                 SuperSink ss;
                 ss.is_direct_leaf = false;
                 ss.orig_inverted = (p == 1);
+                ss.tier = t;
                 ss.cx = cx;
                 ss.cy = cy;
                 ss.cluster_cap =
@@ -2083,8 +2093,13 @@ std::vector<CandidateTopology> buildHierarchicalSuperSinkDp(
                 dl.required_slack = std::min(dl.required_rise, dl.required_fall);
                 dl.inverted = ss.orig_inverted;
             } else {
+                // Tier-differentiated sizing: aggressive low-slew drive on Hot
+                // clusters (0.40), compact low-Cin drive on Cool clusters
+                // (0.80) so non-critical side clusters do not choke upper trunk!
+                const float tier_util =
+                    (ss.tier == 0) ? 0.40f : ((ss.tier == 1) ? 0.55f : 0.80f);
                 const auto* rep =
-                    rlib.pickForCap(leaf_use_inv, ss.cluster_cap, 0.50f);
+                    rlib.pickForCap(leaf_use_inv, ss.cluster_cap, tier_util);
                 if (!rep || !rep->master) {
                     variant_ok = false;
                     break;
@@ -2233,12 +2248,14 @@ std::vector<CandidateTopology> buildCriticalBranchBypass(
         return cnt;
     };
 
-    // Pick at most ONE tap point (2x faster than dual-tap fanout): prefer
-    // root_net when it has >= 2 free fanout slots (shortest depth cut), else
-    // fall back to the strongest depth-1 trunk repeater's output net.
+    // Evaluate BOTH tap points when available:
+    //   (1) root_net (shortest depth cut, using compact first-stage Cin), and
+    //   (2) strongest depth-1 trunk repeater output (zero extra cap on a weak
+    //       root sequential driver while still cutting 2-5 deep serial stages).
     struct TapPoint {
         odb::dbNet* net = nullptr;
         bool inverted = false;
+        bool is_root = false;
         int x = 0;
         int y = 0;
         unsigned free_fo = 0;
@@ -2248,11 +2265,11 @@ std::vector<CandidateTopology> buildCriticalBranchBypass(
     {
         const unsigned root_loads = countNetLoads(tree.root_net);
         if (root_loads + 1u < rep_fo_cap) {
-            taps.push_back({tree.root_net, false, tree.root_x, tree.root_y,
-                            rep_fo_cap - root_loads, 3u});
+            taps.push_back({tree.root_net, false, true, tree.root_x,
+                            tree.root_y, rep_fo_cap - root_loads, 3u});
         }
     }
-    if (taps.empty() && tree.max_depth >= 4u) {
+    if (tree.max_depth >= 3u) {
         odb::dbNet* best_d1_net = nullptr;
         bool best_d1_inv = false;
         int best_d1_x = tree.root_x;
@@ -2297,8 +2314,9 @@ std::vector<CandidateTopology> buildCriticalBranchBypass(
             }
         }
         if (best_d1_net && best_d1_free >= 1u) {
-            taps.push_back({best_d1_net, best_d1_inv, best_d1_x, best_d1_y,
-                            best_d1_free, 4u});
+            taps.push_back({best_d1_net, best_d1_inv, false, best_d1_x,
+                            best_d1_y, best_d1_free,
+                            tree.max_depth >= 4u ? 4u : 3u});
         }
     }
     if (taps.empty()) {
@@ -2313,7 +2331,7 @@ std::vector<CandidateTopology> buildCriticalBranchBypass(
         for (const auto& lf : tree.leaves) {
             if (lf.iterm && lf.depth >= tap.min_buried_depth &&
                 std::isfinite(lf.slack) &&
-                lf.slack <= tree.worst_leaf_slack + 1.33f * d_fo4 &&
+                lf.slack <= tree.worst_leaf_slack + 1.50f * d_fo4 &&
                 lf.iterm->getNet() != tap.net) {
                 buried.push_back(lf);
             }
@@ -2326,11 +2344,11 @@ std::vector<CandidateTopology> buildCriticalBranchBypass(
                       return a.slack < b.slack;
                   });
 
-        // Adaptive hot-subset sizing: lift ALL buried leaves tightly clustered
-        // within 0.42 * d_fo4 of the worst buried leaf so the bypass can move
-        // cone/global WNS instead of leaving deep leaves stuck.
+        // Adaptive hot-subset sizing: never abandon giant trees (500+ leaves)
+        // when many buried leaves share tight WNS slacks; cap cleanly to the
+        // tightest <= 64 critical leaves (driven by 1-2 INV->INV express lanes).
         size_t n_tight = 0;
-        const float tight_cut = buried[0].slack + 0.417f * d_fo4;
+        const float tight_cut = buried[0].slack + 0.50f * d_fo4;
         for (const auto& lf : buried) {
             if (lf.slack <= tight_cut) {
                 ++n_tight;
@@ -2339,12 +2357,15 @@ std::vector<CandidateTopology> buildCriticalBranchBypass(
             }
         }
         const size_t hard_cap =
-            std::min<size_t>(48u, 3u * std::max<unsigned>(rep_fo_cap, 8u));
+            std::min<size_t>(64u, 4u * std::max<unsigned>(rep_fo_cap, 8u));
+        // If > hard_cap buried leaves are tied at WNS, bypassing only a subset
+        // leaves the remaining tied leaves slower due to tap load; skip bypass
+        // and let full HierarchicalSuperSinkDp / InPlacePolaritySwap handle it!
         if (n_tight > hard_cap) {
             continue;
         }
         const size_t k = std::min<size_t>(
-            buried.size(),
+            std::min<size_t>(buried.size(), hard_cap),
             std::max<size_t>(std::min<size_t>(buried.size(), 8u), n_tight));
 
         {
@@ -2362,16 +2383,17 @@ std::vector<CandidateTopology> buildCriticalBranchBypass(
             }
 
             // Variant 1: 1-stage express lane (tap -> BUF -> same_pol,
-            // tap -> INV -> opp_pol) when compact (<= 2 slots).
-            if (k <= 2u * rep_fo_cap) {
+            // tap -> INV -> opp_pol) with low critical fanout (<= 8).
+            if (k <= 2u * std::min(rep_fo_cap, 10u)) {
+                const unsigned v1_fo = std::min(rep_fo_cap, 8u);
                 std::vector<std::vector<ExtractedRepeaterTree::Leaf>> sp_cl;
                 std::vector<std::vector<ExtractedRepeaterTree::Leaf>> op_cl;
                 if (!same_pol.empty()) {
-                    kdPartition(same_pol, 0, same_pol.size(), rep_fo_cap, gx,
-                                gy, sp_cl);
+                    kdPartition(same_pol, 0, same_pol.size(), v1_fo, gx, gy,
+                                sp_cl);
                 }
                 if (!opp_pol.empty()) {
-                    kdPartition(opp_pol, 0, opp_pol.size(), rep_fo_cap, gx, gy,
+                    kdPartition(opp_pol, 0, opp_pol.size(), v1_fo, gx, gy,
                                 op_cl);
                 }
                 const size_t n_slots = sp_cl.size() + op_cl.size();
@@ -2384,6 +2406,7 @@ std::vector<CandidateTopology> buildCriticalBranchBypass(
                     cand.bypass_leaves = hot_iterms;
                     cand.plan.net = tap.net;
                     bool ok = true;
+                    const float v1_util = tap.is_root ? 0.62f : 0.42f;
                     auto addCluster =
                         [&](const std::vector<ExtractedRepeaterTree::Leaf>& cl,
                             bool use_inv) {
@@ -2395,7 +2418,7 @@ std::vector<CandidateTopology> buildCriticalBranchBypass(
                             const float cap = estimateClusterCap(
                                 cl, tx, ty, c_per_m, dbu_per_um);
                             const auto* rep =
-                                rlib.pickForCap(use_inv, cap, 0.45f);
+                                rlib.pickForCap(use_inv, cap, v1_util);
                             if (!rep || !rep->master) {
                                 ok = false;
                                 return;
@@ -2421,29 +2444,23 @@ std::vector<CandidateTopology> buildCriticalBranchBypass(
                 }
             }
 
-            // Variant 2: 2-stage INV->INV express highway (tap -> inv1 at 1/3
-            // -> inv2_j at 2/3 -> same_pol, with opp_pol directly off inv1!).
-            // Supports up to 4 leaf clusters (<= 48 tight WNS leaves) for just
-            // 1 load on tap.net and <= 5 total repeaters.
+            // Variant 2: 2-stage low-fanout INV->INV express highway
+            // (tap -> 1-2 inv1 trunks -> low-fanout <=8 inv2 leaf clusters ->
+            // same_pol, with opp_pol distributed across trunks). Cuts deep
+            // multi-stage buffer chains down to 2 INV stages for up to 64 leaves.
             if (!same_pol.empty() && !rlib.invs.empty() && tap.free_fo >= 1u) {
-                const unsigned leaf_fo = std::min(rep_fo_cap, 14u);
+                const unsigned leaf_fo = std::min(rep_fo_cap, 8u);
                 std::vector<std::vector<ExtractedRepeaterTree::Leaf>> sp_cl;
                 kdPartition(same_pol, 0, same_pol.size(), leaf_fo, gx, gy,
                             sp_cl);
-                if (sp_cl.size() <= 4u &&
-                    sp_cl.size() + opp_pol.size() <= rep_fo_cap) {
-                    long long sx = 0, sy = 0;
-                    for (size_t i = 0; i < k; ++i) {
-                        sx += buried[i].x;
-                        sy += buried[i].y;
-                    }
-                    const int all_cx = static_cast<int>(sx / static_cast<long long>(k));
-                    const int all_cy = static_cast<int>(sy / static_cast<long long>(k));
-                    const int inv1_tx = static_cast<int>(
-                        std::llround(0.67 * tap.x + 0.33 * all_cx));
-                    const int inv1_ty = static_cast<int>(
-                        std::llround(0.67 * tap.y + 0.33 * all_cy));
-
+                const size_t n_trunks =
+                    ((sp_cl.size() > 4u ||
+                      sp_cl.size() + opp_pol.size() > rep_fo_cap) &&
+                     tap.free_fo >= 2u)
+                        ? 2u
+                        : 1u;
+                if (sp_cl.size() <= n_trunks * 4u &&
+                    sp_cl.size() + opp_pol.size() <= n_trunks * rep_fo_cap) {
                     CandidateTopology cand;
                     cand.kind = TopologyKind::CriticalBranchBypass;
                     cand.bypass_tap_net = tap.net;
@@ -2451,57 +2468,138 @@ std::vector<CandidateTopology> buildCriticalBranchBypass(
                     cand.plan.net = tap.net;
 
                     bool ok = true;
-                    float inv1_load_cap = 0.0f;
-                    std::vector<size_t> inv1_children;
-                    for (const auto& cl : sp_cl) {
-                        const auto [cx, cy] = clusterCentroid(cl);
-                        const int tx = static_cast<int>(
-                            std::llround(0.33 * tap.x + 0.67 * cx));
-                        const int ty = static_cast<int>(
-                            std::llround(0.33 * tap.y + 0.67 * cy));
-                        const float cap = estimateClusterCap(
-                            cl, tx, ty, c_per_m, dbu_per_um);
-                        const auto* rep2 =
-                            rlib.pickForCap(/*is_inv=*/true, cap, 0.45f);
-                        if (!rep2 || !rep2->master) {
+                    const float trunk_util = tap.is_root ? 0.68f : 0.45f;
+                    // Partition leaf clusters AND opposite-polarity leaves
+                    // cleanly across n_trunks (1 or 2), enforcing per-trunk
+                    // fanout <= rep_fo_cap and modeling direct-leaf wire cap.
+                    std::vector<size_t> cl_order(sp_cl.size());
+                    for (size_t ci = 0; ci < sp_cl.size(); ++ci) {
+                        cl_order[ci] = ci;
+                    }
+                    std::vector<size_t> opp_order(opp_pol.size());
+                    for (size_t oi = 0; oi < opp_pol.size(); ++oi) {
+                        opp_order[oi] = oi;
+                    }
+                    if (n_trunks == 2u) {
+                        std::sort(cl_order.begin(), cl_order.end(),
+                                  [&](size_t a, size_t b) {
+                                      const auto ca = clusterCentroid(sp_cl[a]);
+                                      const auto cb = clusterCentroid(sp_cl[b]);
+                                      return (ca.first + ca.second) <
+                                             (cb.first + cb.second);
+                                  });
+                        std::sort(opp_order.begin(), opp_order.end(),
+                                  [&](size_t a, size_t b) {
+                                      return (opp_pol[a].x + opp_pol[a].y) <
+                                             (opp_pol[b].x + opp_pol[b].y);
+                                  });
+                    }
+                    const size_t split =
+                        (n_trunks == 2u) ? (cl_order.size() / 2u)
+                                         : cl_order.size();
+                    const size_t opp_split =
+                        (n_trunks == 2u) ? (opp_order.size() / 2u)
+                                         : opp_order.size();
+                    for (size_t ti = 0; ti < n_trunks && ok; ++ti) {
+                        const size_t lo = (ti == 0u) ? 0u : split;
+                        const size_t hi = (ti == 0u) ? split : cl_order.size();
+                        const size_t o_lo = (ti == 0u) ? 0u : opp_split;
+                        const size_t o_hi =
+                            (ti == 0u) ? opp_split : opp_order.size();
+                        if (lo >= hi && o_lo >= o_hi) {
+                            continue;
+                        }
+                        if ((hi - lo) + (o_hi - o_lo) > rep_fo_cap) {
                             ok = false;
                             break;
                         }
-                        BufferTreeNode node;
-                        node.master = rep2->master;
-                        node.location = snapTarget(
-                            abacus, tx, ty, rep2->master, snap_r);
-                        for (const auto& lf : cl) {
-                            node.loads.push_back(lf.iterm);
+                        long long sx = 0, sy = 0, cnt = 0;
+                        for (size_t idx = lo; idx < hi; ++idx) {
+                            for (const auto& lf : sp_cl[cl_order[idx]]) {
+                                sx += lf.x;
+                                sy += lf.y;
+                                ++cnt;
+                            }
                         }
-                        inv1_load_cap += rep2->input_cap;
-                        const double seg_m =
-                            double(std::abs(node.location.x - inv1_tx) +
-                                   std::abs(node.location.y - inv1_ty)) /
-                            (std::max(1, dbu_per_um) * 1.0e6);
-                        inv1_load_cap += static_cast<float>(seg_m * c_per_m);
-                        inv1_children.push_back(cand.plan.nodes.size());
-                        cand.plan.nodes.push_back(std::move(node));
-                    }
-                    if (ok) {
-                        for (const auto& lf : opp_pol) {
+                        for (size_t oidx = o_lo; oidx < o_hi; ++oidx) {
+                            const auto& lf = opp_pol[opp_order[oidx]];
+                            sx += lf.x;
+                            sy += lf.y;
+                            ++cnt;
+                        }
+                        if (cnt == 0) {
+                            continue;
+                        }
+                        const int all_cx = static_cast<int>(sx / cnt);
+                        const int all_cy = static_cast<int>(sy / cnt);
+                        const int inv1_tx = static_cast<int>(
+                            std::llround(0.67 * tap.x + 0.33 * all_cx));
+                        const int inv1_ty = static_cast<int>(
+                            std::llround(0.67 * tap.y + 0.33 * all_cy));
+
+                        float inv1_load_cap = 0.0f;
+                        std::vector<size_t> inv1_children;
+                        for (size_t idx = lo; idx < hi; ++idx) {
+                            const auto& cl = sp_cl[cl_order[idx]];
+                            const auto [cx, cy] = clusterCentroid(cl);
+                            const int tx = static_cast<int>(
+                                std::llround(0.33 * tap.x + 0.67 * cx));
+                            const int ty = static_cast<int>(
+                                std::llround(0.33 * tap.y + 0.67 * cy));
+                            const float cap = estimateClusterCap(
+                                cl, tx, ty, c_per_m, dbu_per_um);
+                            const auto* rep2 =
+                                rlib.pickForCap(/*is_inv=*/true, cap, 0.40f);
+                            if (!rep2 || !rep2->master) {
+                                ok = false;
+                                break;
+                            }
+                            BufferTreeNode node;
+                            node.master = rep2->master;
+                            node.location = snapTarget(
+                                abacus, tx, ty, rep2->master, snap_r);
+                            for (const auto& lf : cl) {
+                                node.loads.push_back(lf.iterm);
+                            }
+                            inv1_load_cap += rep2->input_cap;
+                            const double seg_m =
+                                double(std::abs(node.location.x - inv1_tx) +
+                                       std::abs(node.location.y - inv1_ty)) /
+                                (std::max(1, dbu_per_um) * 1.0e6);
+                            inv1_load_cap += static_cast<float>(seg_m * c_per_m);
+                            inv1_children.push_back(cand.plan.nodes.size());
+                            cand.plan.nodes.push_back(std::move(node));
+                        }
+                        if (!ok) {
+                            break;
+                        }
+                        for (size_t oidx = o_lo; oidx < o_hi; ++oidx) {
+                            const auto& lf = opp_pol[opp_order[oidx]];
                             inv1_load_cap += lf.capacitance;
+                            const double seg_m =
+                                double(std::abs(lf.x - inv1_tx) +
+                                       std::abs(lf.y - inv1_ty)) /
+                                (std::max(1, dbu_per_um) * 1.0e6);
+                            inv1_load_cap += static_cast<float>(seg_m * c_per_m);
                         }
                         const auto* rep1 = rlib.pickForCap(
-                            /*is_inv=*/true, inv1_load_cap, 0.50f);
-                        if (rep1 && rep1->master) {
-                            BufferTreeNode trunk;
-                            trunk.master = rep1->master;
-                            trunk.location = snapTarget(
-                                abacus, inv1_tx, inv1_ty, rep1->master,
-                                snap_r);
-                            trunk.children = std::move(inv1_children);
-                            for (const auto& lf : opp_pol) {
-                                trunk.loads.push_back(lf.iterm);
-                            }
-                            cand.plan.nodes.push_back(std::move(trunk));
-                            results.push_back(std::move(cand));
+                            /*is_inv=*/true, inv1_load_cap, trunk_util);
+                        if (!rep1 || !rep1->master) {
+                            ok = false;
+                            break;
                         }
+                        BufferTreeNode trunk;
+                        trunk.master = rep1->master;
+                        trunk.location = snapTarget(
+                            abacus, inv1_tx, inv1_ty, rep1->master, snap_r);
+                        trunk.children = std::move(inv1_children);
+                        for (size_t oidx = o_lo; oidx < o_hi; ++oidx) {
+                            trunk.loads.push_back(opp_pol[opp_order[oidx]].iterm);
+                        }
+                        cand.plan.nodes.push_back(std::move(trunk));
+                    }
+                    if (ok && !cand.plan.nodes.empty()) {
+                        results.push_back(std::move(cand));
                     }
                 }
             }
@@ -3670,24 +3768,40 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
         }
         const float wns_thresh =
             strict_gr ? std::max(min_gr, 0.083f * d_fo4) : (0.05f * d_fo4);
+        // When a topology strictly lifts global WNS, allow a bounded,
+        // TNS-proportional non-critical side-leaf trade-off instead of
+        // rejecting +5..30ps WNS breakthroughs over a 0.2% side-TNS dip.
         const float tns_dip_lim =
-            (delta_buf > 0) ? (0.33f * d_fo4)
-                            : std::max(0.83f * d_fo4, 0.01f * abs_tns);
+            (delta_buf > 0)
+                ? std::max(2.0f * d_fo4, 0.005f * abs_tns)
+                : std::max(2.0f * d_fo4, 0.01f * abs_tns);
         if (dw >= wns_thresh && dc >= 0.083f * d_fo4 && dt >= -tns_dip_lim) {
             return true;
         }
         if (delta_buf > 0) {
-            // Allow structural expansion on non-#1 critical cones when global
-            // WNS never regresses, net repeater growth is bounded, and both
-            // local cone slack and per-repeater global TNS achieve solid ROI.
-            if (delta_buf > 6) {
-                return false;
-            }
-            const float req_cone = std::max(min_loc, 0.45f * d_fo4);
+            // Smooth per-repeater ROI without a hard delta_buf > 6 cliff so
+            // severely under-buffered 100-656 leaf trees can rebuild cleanly.
+            const float req_cone = std::max(min_loc, 0.40f * d_fo4);
             const float req_tns =
-                std::max(2.20f * d_fo4 * float(delta_buf),
-                         std::min(4.50f * d_fo4, 0.0025f * abs_tns));
-            return dw >= -0.5f * noise && dc >= req_cone && dt >= req_tns;
+                std::max(1.20f * d_fo4 * float(delta_buf),
+                         std::min(4.00f * d_fo4, 0.002f * abs_tns));
+            if (dw >= -0.5f * noise && dc >= req_cone && dt >= req_tns) {
+                return true;
+            }
+            // Strong deep-tree cone breakthrough (depth >= 4 with >= 0.75*FO4
+            // coneWNS gain, or depth >= 3 with >= 1.50*FO4 coneWNS gain) with
+            // positive net TNS ROI per added repeater.
+            if (tree_depth >= 4u && dw >= -0.5f * noise &&
+                dc >= 0.75f * d_fo4 &&
+                dt >= 0.60f * d_fo4 * float(delta_buf)) {
+                return true;
+            }
+            if (tree_depth >= 3u && dw >= -0.5f * noise &&
+                dc >= 1.50f * d_fo4 &&
+                dt >= 0.80f * d_fo4 * float(delta_buf)) {
+                return true;
+            }
+            return false;
         }
         if (tree_depth >= 3u && delta_buf <= -2 && dw >= -0.5f * noise &&
             dc >= 0.33f * d_fo4 && dt >= 0.33f * d_fo4) {
@@ -3810,7 +3924,7 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
         const bool eligible_unbuf =
             extracted->internal_repeaters.size() <= 1u &&
             opts.include_unbuffered_medium_nets && !opts.dissolve_only &&
-            extracted->leaves.size() >= 2u && extracted->leaves.size() <= 96u &&
+            extracted->leaves.size() >= 2u && extracted->leaves.size() <= 700u &&
             extracted->estimated_tree_delay >=
                 std::max(opts.min_tree_delay, 0.72f * d_fo4);
         if (!meets_depth && !eligible_unbuf) {
@@ -3912,7 +4026,7 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
         const bool tree_unbuf_ok =
             tree.internal_repeaters.size() <= 1u &&
             opts.include_unbuffered_medium_nets && !opts.dissolve_only &&
-            tree.leaves.size() >= 2u && tree.leaves.size() <= 96u;
+            tree.leaves.size() >= 2u && tree.leaves.size() <= 700u;
         if (!tree_meets_depth && !tree_unbuf_ok) {
             continue;
         }
@@ -3965,9 +4079,10 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
 
         // Build topology candidate portfolio BEFORE base_probe so empty
         // portfolios skip baseline probing and InPlacePolaritySwap sees clean
-        // live required times. For giant trees (leaves > 200), skip full-tree
-        // demolition and rely on surgical CriticalBranchBypass + InPlacePolaritySwap.
-        const bool allow_full_rebuild = (tree.leaves.size() <= 200u);
+        // live required times. Allow full rebuild up to 260 leaves (covering
+        // 100-256 leaf under-buffered decoder/multiplier trees) and rely on
+        // surgical CriticalBranchBypass + InPlacePolaritySwap above 260 leaves.
+        const bool allow_full_rebuild = (tree.leaves.size() <= 260u);
         std::vector<CandidateTopology> portfolio;
         if (opts.enable_critical_branch_bypass && !opts.dissolve_only) {
             auto bp_cands = buildCriticalBranchBypass(
@@ -4018,7 +4133,8 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
                 portfolio.push_back(std::move(*c));
             }
         }
-        if (opts.enable_hierarchical_super_sink_dp && allow_full_rebuild) {
+        if (opts.enable_hierarchical_super_sink_dp &&
+            tree.leaves.size() <= 700u) {
             auto ss_cands = buildHierarchicalSuperSinkDp(
                 tree, rlib, evaluator, root_fo_cap, rep_fo_cap, wire_r_per_m,
                 wire_c_per_m, scale, common->allow_sequential_resize);
@@ -4085,10 +4201,16 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             eff_max_growth = opts.max_net_buffer_growth_depth2;
         }
         if (eff_max_growth > 0) {
-            const int demand_growth =
-                static_cast<int>(tree.leaves.size() / 4u) + 4;
+            const unsigned target_fo =
+                std::clamp<unsigned>(rep_fo_cap / 2u, 6u, 8u);
+            const int ideal_reps = static_cast<int>(
+                (tree.leaves.size() + target_fo - 1u) / target_fo);
+            const int deficit_growth =
+                std::max(0, ideal_reps -
+                                static_cast<int>(tree.internal_repeaters.size())) +
+                4;
             eff_max_growth =
-                std::max(eff_max_growth, std::min(16, demand_growth));
+                std::max(eff_max_growth, std::min(28, deficit_growth));
         }
         if (opts.max_total_net_buffer_growth >= 0) {
             const int rem_growth =
@@ -4172,9 +4294,71 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             // Stage-1 fast O(cone) frozen-boundary filter (<0.3ms, zero
             // full-chip findRequireds()!): reject losing / DRV-violating
             // topologies immediately without touching 300k chip vertices!
-            const LocalConeMetrics fm = trial.measureFrozen(frozen_bound);
-            const float f_dcone =
-                fm.cone_worst_slack - frozen_base.cone_worst_slack;
+            LocalConeMetrics fm = trial.measureFrozen(frozen_bound);
+            float f_dcone = fm.cone_worst_slack - frozen_base.cone_worst_slack;
+
+            // Zero-findRequireds() frozen-cone 1-hop coordinate polish on
+            // promising candidates (including near-miss deep topologies within
+            // 0.6*d_fo4): walk backward from the worst-slack leaf up to
+            // root_inst so we focus strictly on the bottleneck chain repeaters!
+            if (f_dcone >= -0.60f * d_fo4 && !new_reps.empty()) {
+                std::vector<odb::dbInst*> focus_reps;
+                focus_reps.reserve(7);
+                std::unordered_set<odb::dbInst*> rep_pool(new_reps.begin(),
+                                                          new_reps.end());
+                std::unordered_set<odb::dbInst*> added_focus;
+                // Find the worst-slack leaf pin and walk up its live driver chain.
+                odb::dbITerm* worst_lf_it = nullptr;
+                float worst_lf_s = kInf;
+                for (const auto& lf : tree.leaves) {
+                    if (lf.iterm && std::isfinite(lf.slack) &&
+                        lf.slack < worst_lf_s) {
+                        worst_lf_s = lf.slack;
+                        worst_lf_it = lf.iterm;
+                    }
+                }
+                if (worst_lf_it && worst_lf_it->getNet()) {
+                    odb::dbNet* cur_n = worst_lf_it->getNet();
+                    for (unsigned hop = 0; hop < 12u && cur_n &&
+                                           focus_reps.size() < 5u;
+                         ++hop) {
+                        odb::dbInst* drv = nullptr;
+                        for (auto* it : cur_n->getITerms()) {
+                            if (it->getIoType() == odb::dbIoType::OUTPUT) {
+                                drv = it->getInst();
+                                break;
+                            }
+                        }
+                        if (!drv || !rep_pool.contains(drv) ||
+                            !added_focus.insert(drv).second) {
+                            break;
+                        }
+                        focus_reps.push_back(drv);
+                        odb::dbITerm *ip = nullptr, *op = nullptr;
+                        cur_n = getSingleRepeaterPins(drv, ip, op) ? ip->getNet()
+                                                                   : nullptr;
+                    }
+                }
+                if (tree.root_inst && added_focus.insert(tree.root_inst).second) {
+                    focus_reps.push_back(tree.root_inst);
+                }
+                for (auto it = new_reps.rbegin();
+                     it != new_reps.rend() && focus_reps.size() < 6u; ++it) {
+                    if (*it && added_focus.insert(*it).second) {
+                        focus_reps.push_back(*it);
+                    }
+                }
+                LocalTuneOptions rt_polish;
+                rt_polish.max_rounds = 1;
+                rt_polish.max_insts = 6;
+                rt_polish.max_candidates_per_inst = 3;
+                rt_polish.allow_downsize = true;
+                rt_polish.allow_sequential = common->allow_sequential_resize;
+                rt_polish.check_hold = opts.check_hold;
+                trial.polishFrozenCone(focus_reps, frozen_bound, rt_polish);
+                fm = trial.measureFrozen(frozen_bound);
+                f_dcone = fm.cone_worst_slack - frozen_base.cone_worst_slack;
+            }
             const bool f_drv_ok =
                 !opts.check_drv ||
                 (fm.totalLocalDrv() <= frozen_base.totalLocalDrv() &&
