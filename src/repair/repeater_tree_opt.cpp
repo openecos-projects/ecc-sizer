@@ -4265,6 +4265,7 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             (tree.worst_leaf_slack <=
              steiner_baseline.global_wns + 2.0f * d_fo4);
 
+        std::unordered_map<odb::dbNet*, LocalConeMetrics> bypass_base_cache;
         for (const auto& cand : portfolio) {
             const bool is_inplace =
                 (cand.kind == TopologyKind::InPlacePolaritySwap);
@@ -4331,11 +4332,18 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             LocalConeEvaluator::TrialScope trial(evaluator, trial_nets);
             LocalConeMetrics cand_frozen_base = frozen_base;
             if (is_bypass && evaluator.hasGrRoutes()) {
-                evaluator.refreshLocalNets(
-                    trial_nets, /*topology_changed=*/false,
-                    /*update_requireds=*/false,
-                    /*run_find_all_arrivals=*/false);
-                cand_frozen_base = trial.measureFrozen(frozen_bound);
+                auto bbit = bypass_base_cache.find(cand.bypass_tap_net);
+                if (bbit != bypass_base_cache.end()) {
+                    cand_frozen_base = bbit->second;
+                } else {
+                    evaluator.refreshLocalNets(
+                        trial_nets, /*topology_changed=*/false,
+                        /*update_requireds=*/false,
+                        /*run_find_all_arrivals=*/false);
+                    cand_frozen_base = trial.measureFrozen(frozen_bound);
+                    bypass_base_cache.emplace(cand.bypass_tap_net,
+                                              cand_frozen_base);
+                }
             }
             std::vector<odb::dbInst*> new_reps;
             bool ok = false;
@@ -4393,9 +4401,9 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             // promising candidates (including near-miss deep topologies within
             // 0.6*d_fo4): walk backward from the worst-slack leaf up to
             // root_inst so we focus strictly on the bottleneck chain repeaters!
-            if (f_dcone >= -0.60f * d_fo4 && !new_reps.empty()) {
+            if (f_dcone >= -0.25f * d_fo4 && !new_reps.empty()) {
                 std::vector<odb::dbInst*> focus_reps;
-                focus_reps.reserve(7);
+                focus_reps.reserve(5);
                 std::unordered_set<odb::dbInst*> rep_pool(new_reps.begin(),
                                                           new_reps.end());
                 std::unordered_set<odb::dbInst*> added_focus;
@@ -4442,7 +4450,7 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
                 }
                 LocalTuneOptions rt_polish;
                 rt_polish.max_rounds = 1;
-                rt_polish.max_insts = 6;
+                rt_polish.max_insts = 4;
                 rt_polish.max_candidates_per_inst = 3;
                 rt_polish.allow_downsize = true;
                 rt_polish.allow_sequential = common->allow_sequential_resize;

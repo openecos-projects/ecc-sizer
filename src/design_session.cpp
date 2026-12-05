@@ -62,7 +62,9 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
         gr_clean_ = false;
         insts_created_ = true;
         if (inst) {
-            watched_ids_.insert(inst->getId());
+            const auto id = inst->getId();
+            watched_ids_.insert(id);
+            analysis_dirty_inst_ids_.insert(id);
         }
     }
 
@@ -75,10 +77,49 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
             return;
         }
         const auto id = inst->getId();
+        analysis_dirty_inst_ids_.insert(id);
+        for (auto* iterm : inst->getITerms()) {
+            recordAnalysisDirtyNet(iterm->getNet());
+        }
         watched_ids_.erase(id);
         if (id < placements_.size()) {
             placements_[id].valid = false;
         }
+    }
+
+    void inDbNetCreate(odb::dbNet* net) override {
+        if (paused_) {
+            return;
+        }
+        recordAnalysisDirtyNet(net);
+    }
+
+    void inDbNetDestroy(odb::dbNet* net) override {
+        if (paused_) {
+            return;
+        }
+        recordAnalysisDirtyNet(net);
+    }
+
+    void inDbNetPostGuideRestore(odb::dbNet* net) override {
+        if (paused_) {
+            return;
+        }
+        recordAnalysisDirtyNet(net);
+    }
+
+    void inDbBTermPostConnect(odb::dbBTerm* bterm) override {
+        if (paused_ || !bterm) {
+            return;
+        }
+        recordAnalysisDirtyNet(bterm->getNet());
+    }
+
+    void inDbBTermPostDisConnect(odb::dbBTerm*, odb::dbNet* net) override {
+        if (paused_) {
+            return;
+        }
+        recordAnalysisDirtyNet(net);
     }
 
     void inDbPreMoveInst(odb::dbInst* inst) override {
@@ -96,7 +137,9 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
         if (!inst) {
             return;
         }
-        watched_ids_.insert(inst->getId());
+        const auto id = inst->getId();
+        watched_ids_.insert(id);
+        analysis_dirty_inst_ids_.insert(id);
         markNetsDirty(inst);
         recordSnapshot(inst);
     }
@@ -118,7 +161,9 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
         if (!inst) {
             return;
         }
-        watched_ids_.insert(inst->getId());
+        const auto id = inst->getId();
+        watched_ids_.insert(id);
+        analysis_dirty_inst_ids_.insert(id);
         // Pure same-footprint identical-pin swaps (e.g. VT swaps) keep every
         // pin GCell coordinate unchanged: re-extract exact 3D GR wire RC from
         // existing dbGuides without invoking expensive FastRoute rip-up/reroute!
@@ -139,7 +184,9 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
         gr_clean_ = false;
         if (iterm) {
             if (auto* inst = iterm->getInst()) {
-                watched_ids_.insert(inst->getId());
+                const auto id = inst->getId();
+                watched_ids_.insert(id);
+                analysis_dirty_inst_ids_.insert(id);
             }
             markNetDirty(iterm->getNet());
         }
@@ -152,7 +199,9 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
         gr_clean_ = false;
         if (iterm) {
             if (auto* inst = iterm->getInst()) {
-                watched_ids_.insert(inst->getId());
+                const auto id = inst->getId();
+                watched_ids_.insert(id);
+                analysis_dirty_inst_ids_.insert(id);
             }
             markNetDirty(iterm->getNet());
         }
@@ -170,6 +219,7 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
             auto* inst = odb::dbInst::getValidInst(block_, id);
             if (!inst) {
                 stale_ids.push_back(id);
+                analysis_dirty_inst_ids_.insert(id);
                 if (id < placements_.size()) {
                     placements_[id].valid = false;
                 }
@@ -184,6 +234,7 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
                 placements_.resize(id + 1);
             }
             if (!placements_[id].valid || !(placements_[id] == current)) {
+                analysis_dirty_inst_ids_.insert(id);
                 if (placements_[id].valid) {
                     const auto& prev = placements_[id];
                     const bool same_pin_geom =
@@ -195,6 +246,10 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
                     } else {
                         gr_clean_ = false;
                         markNetsDirty(inst);
+                    }
+                } else {
+                    for (auto* iterm : inst->getITerms()) {
+                        recordAnalysisDirtyNet(iterm->getNet());
                     }
                 }
                 placements_[id] = current;
@@ -215,6 +270,30 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
         std::unordered_set<uint32_t> out;
         out.swap(dirty_clock_net_ids_);
         return out;
+    }
+
+    void recordAnalysisDirtyNet(odb::dbNet* net) {
+        if (!net || net->isSpecial() || net->getSigType().isSupply()) {
+            return;
+        }
+        analysis_dirty_net_ids_.insert(net->getId());
+    }
+
+    void recordAnalysisDirtyInst(odb::dbInst* inst) {
+        if (!inst) {
+            return;
+        }
+        analysis_dirty_inst_ids_.insert(inst->getId());
+    }
+
+    void drainAnalysisDirtyIds(std::unordered_set<uint32_t>& net_ids,
+                               std::unordered_set<uint32_t>& inst_ids) {
+        net_ids.insert(analysis_dirty_net_ids_.begin(),
+                       analysis_dirty_net_ids_.end());
+        inst_ids.insert(analysis_dirty_inst_ids_.begin(),
+                        analysis_dirty_inst_ids_.end());
+        analysis_dirty_net_ids_.clear();
+        analysis_dirty_inst_ids_.clear();
     }
 
   private:
@@ -292,8 +371,11 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
     }
 
     void markNetParasiticsOnly(odb::dbNet* net) {
-        if (!net || net->isSpecial() ||
-            !estimator_->isIncrementalParasiticsEnabled()) {
+        if (!net || net->isSpecial()) {
+            return;
+        }
+        recordAnalysisDirtyNet(net);
+        if (!estimator_->isIncrementalParasiticsEnabled()) {
             return;
         }
         if (net->getSigType() == odb::dbSigType::CLOCK ||
@@ -314,8 +396,11 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
     }
 
     void markNetDirty(odb::dbNet* net) {
-        if (!net || net->isSpecial() ||
-            !estimator_->isIncrementalParasiticsEnabled()) {
+        if (!net || net->isSpecial()) {
+            return;
+        }
+        recordAnalysisDirtyNet(net);
+        if (!estimator_->isIncrementalParasiticsEnabled()) {
             return;
         }
         if (net->getSigType() == odb::dbSigType::CLOCK ||
@@ -345,6 +430,8 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
     bool insts_created_ = false;
     std::unordered_set<uint32_t> watched_ids_;
     std::unordered_set<uint32_t> dirty_clock_net_ids_;
+    std::unordered_set<uint32_t> analysis_dirty_net_ids_;
+    std::unordered_set<uint32_t> analysis_dirty_inst_ids_;
     std::vector<Placement> placements_;
 };
 
@@ -987,6 +1074,9 @@ void DesignSession::markNetsDirtyForIncrementalGr(
         if (seen.insert(net).second) {
             router->addDirtyNet(net);
             estimator->parasiticsInvalid(net);
+            if (gr_move_observer_) {
+                gr_move_observer_->recordAnalysisDirtyNet(net);
+            }
         }
     }
 }
@@ -1006,6 +1096,9 @@ void DesignSession::markInstancesDirtyForIncrementalGr(
         if (!inst) {
             continue;
         }
+        if (gr_move_observer_) {
+            gr_move_observer_->recordAnalysisDirtyInst(inst);
+        }
         for (auto* iterm : inst->getITerms()) {
             auto* net = iterm->getNet();
             if (!net || net->isSpecial() || net->getSigType().isSupply() ||
@@ -1016,8 +1109,19 @@ void DesignSession::markInstancesDirtyForIncrementalGr(
             if (seen.insert(net).second) {
                 router->addDirtyNet(net);
                 estimator->parasiticsInvalid(net);
+                if (gr_move_observer_) {
+                    gr_move_observer_->recordAnalysisDirtyNet(net);
+                }
             }
         }
+    }
+}
+
+void DesignSession::drainDirtyAnalysisIds(
+    std::unordered_set<uint32_t>& net_ids,
+    std::unordered_set<uint32_t>& inst_ids) {
+    if (gr_move_observer_) {
+        gr_move_observer_->drainAnalysisDirtyIds(net_ids, inst_ids);
     }
 }
 

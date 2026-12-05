@@ -8,6 +8,7 @@
 #include "est/EstimateParasitics.h"
 #include "grt/GlobalRouter.h"
 #include "odb/db.h"
+#include "search/ClkInfo.hh"
 #include "sta/Fuzzy.hh"
 #include "sta/Graph.hh"
 #include "sta/GraphDelayCalc.hh"
@@ -15,6 +16,7 @@
 #include "sta/MinMax.hh"
 #include "sta/Mode.hh"
 #include "sta/Parasitics.hh"
+#include "sta/Path.hh"
 #include "sta/PortDirection.hh"
 #include "sta/Scene.hh"
 #include "sta/Sdc.hh"
@@ -814,8 +816,103 @@ LocalConeEvaluator::measureFrozenCone(const FrozenConeBoundary& boundary,
     m.global_tns = boundary.ref_global_tns;
     m.global_hold_wns = boundary.ref_global_hold_wns;
 
+    // Ensure graph & topological levels are up-to-date AFTER any buffer/clone
+    // topology edits BEFORE reading vertex->level()!
+    sta_->searchPreamble();
     auto* graph = sta_->graph();
+    if (!graph) {
+        return m;
+    }
     const auto& scenes = sta_->scenes();
+    const sta::Scene* single_scene =
+        (scenes.size() == 1u) ? scenes.front() : nullptr;
+    const sta::SceneSet scenes_set =
+        single_scene ? sta::SceneSet{} : sta::Scene::sceneSet(scenes);
+
+    // Trigger level-bounded forward arrival & delay calculation ONCE at the
+    // highest vertex level in the frozen boundary (replaces up to 6*N redundant
+    // Sta::arrival() -> searchPreamble() + findArrivals() + SceneSet allocs!).
+    sta::Vertex* max_arr_v = nullptr;
+    int max_arr_level = -1;
+    auto considerArrVertex = [&](sta::Vertex* v) {
+        if (v && v->level() > max_arr_level) {
+            max_arr_level = v->level();
+            max_arr_v = v;
+        }
+    };
+    for (const auto& pr : boundary.pins) {
+        considerArrVertex(pr.vertex);
+        considerArrVertex(pr.crit_out_r.to_vertex);
+        considerArrVertex(pr.crit_out_f.to_vertex);
+    }
+    for (const auto& fg : boundary.fanin_guards) {
+        considerArrVertex(fg.vertex);
+        considerArrVertex(fg.crit_out_r.to_vertex);
+        considerArrVertex(fg.crit_out_f.to_vertex);
+    }
+    if (max_arr_v) {
+        (void)sta_->arrival(max_arr_v, sta::RiseFallBoth::riseFall(), scenes,
+                            sta::MinMax::max());
+    }
+
+    auto* search = sta_->search();
+    auto readVertexArrivals = [&](sta::Vertex* v, float& out_max_r,
+                                  float& out_max_f, float& out_min_r,
+                                  float& out_min_f) {
+        sta::Arrival max_r = sta::MinMax::max()->initValue();
+        sta::Arrival max_f = sta::MinMax::max()->initValue();
+        sta::Arrival min_r = sta::MinMax::min()->initValue();
+        sta::Arrival min_f = sta::MinMax::min()->initValue();
+        if (v) {
+            sta::VertexPathIterator path_iter(v, sta_);
+            while (path_iter.hasNext()) {
+                sta::Path* path = path_iter.next();
+                const sta::ClkInfo* clk_info = path->clkInfo(search);
+                if (!clk_info || clk_info->isGenClkSrcPath()) {
+                    continue;
+                }
+                if (single_scene) {
+                    if (path->scene(sta_) != single_scene) {
+                        continue;
+                    }
+                } else if (!scenes_set.contains(path->scene(sta_))) {
+                    continue;
+                }
+                const sta::Arrival& pa = path->arrival();
+                const bool is_rise =
+                    (path->transition(sta_) == sta::RiseFall::rise());
+                if (path->minMax(sta_) == sta::MinMax::max()) {
+                    if (is_rise) {
+                        if (sta::delayGreater(pa, max_r, sta::MinMax::max(),
+                                              sta_)) {
+                            max_r = pa;
+                        }
+                    } else {
+                        if (sta::delayGreater(pa, max_f, sta::MinMax::max(),
+                                              sta_)) {
+                            max_f = pa;
+                        }
+                    }
+                } else {
+                    if (is_rise) {
+                        if (sta::delayGreater(pa, min_r, sta::MinMax::min(),
+                                              sta_)) {
+                            min_r = pa;
+                        }
+                    } else {
+                        if (sta::delayGreater(pa, min_f, sta::MinMax::min(),
+                                              sta_)) {
+                            min_f = pa;
+                        }
+                    }
+                }
+            }
+        }
+        out_max_r = float(max_r);
+        out_max_f = float(max_f);
+        out_min_r = float(min_r);
+        out_min_f = float(min_f);
+    };
 
     auto evalLiveOutArcDelay =
         [&](sta::Vertex* from_v,
@@ -824,10 +921,6 @@ LocalConeEvaluator::measureFrozenCone(const FrozenConeBoundary& boundary,
             ref.out_rf_idx < 0) {
             return std::numeric_limits<float>::quiet_NaN();
         }
-        // Trigger level-bounded forward arrival through to_vertex so
-        // graph->arcDelay reflects from_v's live slew and any cell swap.
-        (void)sta_->arrival(ref.to_vertex, sta::RiseFallBoth::riseFall(),
-                            scenes, sta::MinMax::max());
         float d_live = -std::numeric_limits<float>::infinity();
         sta::VertexOutEdgeIterator e_it(from_v, graph);
         while (e_it.hasNext()) {
@@ -860,12 +953,10 @@ LocalConeEvaluator::measureFrozenCone(const FrozenConeBoundary& boundary,
                                      : std::numeric_limits<float>::quiet_NaN();
     };
 
-    auto evalSetupPin = [&](const FrozenConeBoundary::PinReq& pr) -> float {
+    auto evalSetupFromArr = [&](const FrozenConeBoundary::PinReq& pr, float ar,
+                                float af) -> float {
         float setup_s = std::numeric_limits<float>::infinity();
         if (std::isfinite(pr.orig_slk_max_r)) {
-            const float ar = float(sta_->arrival(
-                pr.vertex, sta::RiseFallBoth::rise(), scenes,
-                sta::MinMax::max()));
             if (std::isfinite(ar) && std::abs(ar) < 1.0e18f) {
                 float d_sink_delta = 0.0f;
                 const float d_live =
@@ -880,9 +971,6 @@ LocalConeEvaluator::measureFrozenCone(const FrozenConeBoundary& boundary,
             }
         }
         if (std::isfinite(pr.orig_slk_max_f)) {
-            const float af = float(sta_->arrival(
-                pr.vertex, sta::RiseFallBoth::fall(), scenes,
-                sta::MinMax::max()));
             if (std::isfinite(af) && std::abs(af) < 1.0e18f) {
                 float d_sink_delta = 0.0f;
                 const float d_live =
@@ -907,30 +995,24 @@ LocalConeEvaluator::measureFrozenCone(const FrozenConeBoundary& boundary,
                 m.hold_at_boundary.push_back(pin_hold);
             continue;
         }
-        const float setup_s = evalSetupPin(pr);
+        float ar = 0.0f, af = 0.0f, ar_min = 0.0f, af_min = 0.0f;
+        readVertexArrivals(pr.vertex, ar, af, ar_min, af_min);
+        const float setup_s = evalSetupFromArr(pr, ar, af);
         if (std::isfinite(setup_s)) {
             m.cone_worst_slack = std::min(m.cone_worst_slack, setup_s);
             if (setup_s < 0.0f) {
                 m.cone_tns += setup_s;
             }
         }
-        if (std::isfinite(pr.orig_slk_min_r)) {
-            const float ar_min = float(sta_->arrival(
-                pr.vertex, sta::RiseFallBoth::rise(), scenes,
-                sta::MinMax::min()));
-            if (std::isfinite(ar_min) && std::abs(ar_min) < 1.0e18f) {
-                pin_hold = std::min(pin_hold,
-                                    pr.orig_slk_min_r + (ar_min - pr.orig_arr_min_r));
-            }
+        if (std::isfinite(pr.orig_slk_min_r) && std::isfinite(ar_min) &&
+            std::abs(ar_min) < 1.0e18f) {
+            pin_hold = std::min(
+                pin_hold, pr.orig_slk_min_r + (ar_min - pr.orig_arr_min_r));
         }
-        if (std::isfinite(pr.orig_slk_min_f)) {
-            const float af_min = float(sta_->arrival(
-                pr.vertex, sta::RiseFallBoth::fall(), scenes,
-                sta::MinMax::min()));
-            if (std::isfinite(af_min) && std::abs(af_min) < 1.0e18f) {
-                pin_hold = std::min(pin_hold,
-                                    pr.orig_slk_min_f + (af_min - pr.orig_arr_min_f));
-            }
+        if (std::isfinite(pr.orig_slk_min_f) && std::isfinite(af_min) &&
+            std::abs(af_min) < 1.0e18f) {
+            pin_hold = std::min(
+                pin_hold, pr.orig_slk_min_f + (af_min - pr.orig_arr_min_f));
         }
         cone_hold_worst = std::min(cone_hold_worst, pin_hold);
         if (collect_hold)
@@ -944,7 +1026,9 @@ LocalConeEvaluator::measureFrozenCone(const FrozenConeBoundary& boundary,
     }
     for (const auto& fg : boundary.fanin_guards) {
         if (fg.vertex) {
-            const float fg_s = evalSetupPin(fg);
+            float ar = 0.0f, af = 0.0f, ar_min = 0.0f, af_min = 0.0f;
+            readVertexArrivals(fg.vertex, ar, af, ar_min, af_min);
+            const float fg_s = evalSetupFromArr(fg, ar, af);
             if (std::isfinite(fg_s)) {
                 m.global_wns = std::min(m.global_wns, fg_s);
             }
@@ -959,24 +1043,45 @@ LocalConeEvaluator::measureFrozenCone(const FrozenConeBoundary& boundary,
     const float max_fanout_opt =
         (common_ && common_->max_fanout > 0) ? float(common_->max_fanout)
                                              : 20.0f;
+    std::vector<odb::dbNet*> unique_local_nets;
+    unique_local_nets.reserve(local_nets.size());
     std::unordered_set<odb::dbNet*> seen_nets;
+    sta::Vertex* max_drv_v = nullptr;
+    int max_drv_level = max_arr_level;
+    auto considerPinDelayLevel = [&](const sta::Pin* pin) {
+        if (!pin) {
+            return;
+        }
+        sta::Vertex *pv = nullptr, *pbv = nullptr;
+        graph->pinVertices(pin, pv, pbv);
+        if (pv && pv->level() > max_drv_level) {
+            max_drv_level = pv->level();
+            max_drv_v = pv;
+        }
+        if (pbv && pbv->level() > max_drv_level) {
+            max_drv_level = pbv->level();
+            max_drv_v = pbv;
+        }
+    };
     for (auto* net : local_nets) {
         if (!isManagedSignalNet(net) || !seen_nets.insert(net).second) {
             continue;
         }
+        unique_local_nets.push_back(net);
+        for (auto* iterm : net->getITerms()) {
+            considerPinDelayLevel(network->dbToSta(iterm));
+        }
+        for (auto* bterm : net->getBTerms()) {
+            considerPinDelayLevel(network->dbToSta(bterm));
+        }
+    }
+    if (max_drv_v) {
+        sta_->findDelays(max_drv_v);
+    }
+    for (auto* net : unique_local_nets) {
         auto check_pin_slew = [&](const sta::Pin* pin) {
             if (!pin) {
                 return;
-            }
-            if (auto* g = sta_->graph()) {
-                sta::Vertex *pv = nullptr, *pbv = nullptr;
-                g->pinVertices(pin, pv, pbv);
-                if (pv) {
-                    sta_->findDelays(pv);
-                }
-                if (pbv) {
-                    sta_->findDelays(pbv);
-                }
             }
             sta::Slew slew;
             const sta::RiseFall* rf = nullptr;

@@ -1321,11 +1321,18 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         need_full_analysis = true;
         dirty_net_ids.clear();
         dirty_inst_ids.clear();
+        if (runtime.drain_dirty_analysis_ids) {
+            std::unordered_set<uint32_t> discard_nets, discard_insts;
+            runtime.drain_dirty_analysis_ids(discard_nets, discard_insts);
+        }
     };
 
     const auto inspect = [&](DesignMetrics& metrics,
                              float* out_raw_wns = nullptr) {
         ensureRequireds();
+        if (runtime.drain_dirty_analysis_ids) {
+            runtime.drain_dirty_analysis_ids(dirty_net_ids, dirty_inst_ids);
+        }
         ScopedTimer timer{result.measure_ms};
         if (need_full_analysis) {
             analysis.invalidateIncrementalCache();
@@ -1373,6 +1380,19 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
 
     float raw_before_wns = 0.0f;
     float raw_wns = 0.0f;
+
+    const auto ensureCacheSynced = [&]() {
+        if (runtime.drain_dirty_analysis_ids) {
+            runtime.drain_dirty_analysis_ids(dirty_net_ids, dirty_inst_ids);
+        }
+        if (need_full_analysis || !dirty_net_ids.empty() ||
+            !dirty_inst_ids.empty()) {
+            DesignMetrics synced;
+            inspect(synced, nullptr);
+        } else {
+            ensureRequireds();
+        }
+    };
     double sandbox_probe_ms = 0.0;
     unsigned rej_area = 0, rej_quick = 0, rej_drv = 0, rej_meas = 0;
     unsigned rej_q_hold = 0, rej_q_floor = 0, rej_q_wns = 0, rej_q_tns = 0,
@@ -1644,7 +1664,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 runRefresh(/*restoring=*/true);
                 inspect(result.after, &raw_wns);
             } else {
-                ensureRequireds();
+                ensureCacheSynced();
             }
 
             if (!cone.matches(design_epoch, cfg.effective_target,
@@ -4178,6 +4198,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 bool batch_zero_disp = true;
                 bool batch_topo_mutated = false;
                 bool batch_deleted_objects = false;
+                bool batch_untracked_deletes = false;
 
                 // Collect 1-hop & 2-hop neighborhood nets for failed-history
                 // invalidation upon commit.
@@ -4340,6 +4361,12 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                                ->upstream_driver_replacement
                                                ->master;
                             }
+                            if (del_buf) {
+                                markInstDirty(del_buf);
+                            }
+                            if (up_inst) {
+                                markInstDirty(up_inst);
+                            }
                             if (!setup_ops::applyUnbuffer(sta, *p.unbuffer_plan)) {
                                 continue;
                             }
@@ -4371,11 +4398,15 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                 tr_drv_new_m = p.tree_rebuffer_plan->new_tree
                                                    .driver_replacement->master;
                             }
+                            for (auto* rb : removed_bufs) {
+                                markInstDirty(rb);
+                            }
                             std::vector<uint32_t> vacated_parent_nets;
                             for (auto* lf :
                                  p.tree_rebuffer_plan->reconnected_leaf_iterms) {
                                 if (lf && lf->getNet() &&
                                     !lf->getNet()->isSpecial()) {
+                                    markNetDirty(lf->getNet());
                                     vacated_parent_nets.push_back(
                                         lf->getNet()->getId());
                                 }
@@ -4434,6 +4465,9 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             batch_topo_mutated = true;
                             if (!removed_bufs.empty() || !extra_removed.empty()) {
                                 batch_deleted_objects = true;
+                            }
+                            if (!extra_removed.empty()) {
+                                batch_untracked_deletes = true;
                             }
                             ++edits_done;
                         } else if (p.clone_plan) {
@@ -4532,6 +4566,15 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                 del_a = p.restructure_plan->inv_inst;
                                 del_b = p.restructure_plan->g1_inst;
                             }
+                            if (del_a) {
+                                markInstDirty(del_a);
+                            }
+                            if (del_b) {
+                                markInstDirty(del_b);
+                            }
+                            if (up_inst) {
+                                markInstDirty(up_inst);
+                            }
                             odb::dbInst* created_inst = nullptr;
                             if (!setup_ops::applyLogicRestructure(
                                     sta, *p.restructure_plan, fname,
@@ -4542,7 +4585,13 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             removeInAbacus(del_b);
                             resizeInAbacus(up_inst, up_old_m, up_new_m);
                             if (p.restructure_plan->kind ==
-                                setup_ops::RestructureKind::GateInvFusion) {
+                                setup_ops::RestructureKind::InvPairBypass) {
+                                if (p.restructure_plan->survivor_net) {
+                                    markNetDirty(
+                                        p.restructure_plan->survivor_net);
+                                }
+                            } else if (p.restructure_plan->kind ==
+                                       setup_ops::RestructureKind::GateInvFusion) {
                                 odb::dbInst* fused_inst =
                                     created_inst
                                         ? created_inst
@@ -4973,7 +5022,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     bool inspected_this_trial = false;
 
                     if (ok) {
-                        if (batch_deleted_objects) {
+                        if (batch_untracked_deletes) {
                             need_full_analysis = true;
                         }
                         inspected_this_trial = true;
@@ -5278,18 +5327,20 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     // preventing GRT-0304 / EST-0026 guide-mismatch corruption!
                     // Skip findAllArrivals/findRequireds until inspect() or wave exit!
                     runRefreshRollback();
+                    dirty_net_ids.insert(saved_dirty_nets.begin(),
+                                         saved_dirty_nets.end());
+                    dirty_inst_ids.insert(saved_dirty_insts.begin(),
+                                          saved_dirty_insts.end());
                     if (inspected_this_trial || batch_deleted_objects) {
-                        dirty_net_ids.insert(saved_dirty_nets.begin(),
-                                             saved_dirty_nets.end());
-                        dirty_inst_ids.insert(saved_dirty_insts.begin(),
-                                              saved_dirty_insts.end());
-                        if (batch_deleted_objects) {
+                        if (batch_untracked_deletes) {
                             need_full_analysis = true;
                         }
                         inspect(result.after, &raw_wns);
                     } else {
-                        dirty_net_ids = pre_trial_dirty_nets;
-                        dirty_inst_ids = pre_trial_dirty_insts;
+                        dirty_net_ids.insert(pre_trial_dirty_nets.begin(),
+                                             pre_trial_dirty_nets.end());
+                        dirty_inst_ids.insert(pre_trial_dirty_insts.begin(),
+                                              pre_trial_dirty_insts.end());
                     }
                     if (batch_topo_mutated) {
                         ++design_epoch;
@@ -5424,7 +5475,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 runRefresh(/*restoring=*/true);
                 inspect(result.after, &raw_wns);
             } else {
-                ensureRequireds();
+                ensureCacheSynced();
             }
             return false;
         };
@@ -5442,6 +5493,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             }
             const unsigned max_passes = allow_width_growth ? 3u : 4u;
             for (unsigned pass = 0; pass < max_passes; ++pass) {
+                ensureCacheSynced();
                 const unsigned cur_drv = result.after.total_slew_violations +
                                          result.after.total_cap_violations;
                 if (cur_drv == 0 &&
@@ -6133,6 +6185,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             const float min_cr = severe_setup ? 0.65f : 0.78f;
             for (unsigned wpass = 0; wpass < max_wpasses && raw_wns < 0.0f;
                  ++wpass) {
+                ensureCacheSynced();
                 struct WeakCand {
                     const NetState* st = nullptr;
                     float slew_r = 0.0f;

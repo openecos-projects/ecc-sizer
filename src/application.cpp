@@ -1007,6 +1007,11 @@ class ApplicationFlow {
                 [this](const std::vector<odb::dbNet*>& nets, bool created_insts) {
                     session.markNetsDirtyForIncrementalGr(nets, created_insts);
                 };
+            cone_runtime.drain_dirty_analysis_ids =
+                [this](std::unordered_set<uint32_t>& net_ids,
+                       std::unordered_set<uint32_t>& inst_ids) {
+                    session.drainDirtyAnalysisIds(net_ids, inst_ids);
+                };
             const auto cone_result =
                 ConeOptRepairer::run(block, sta, refresh,
                                      session.design().getResizer(), cone_options,

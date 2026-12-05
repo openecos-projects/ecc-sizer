@@ -5,9 +5,11 @@
 #include "design_analysis.h"
 #include "repair/runtime.h"
 
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
+#include <unordered_set>
 
 namespace est {
 class EstimateParasitics;
@@ -99,6 +101,12 @@ struct ConeOptRuntime : RepairRuntime {
     std::function<void(bool)> set_local_eval_paused;
     std::function<void(const std::vector<odb::dbNet*>&, bool)>
         mark_nets_dirty_for_gr;
+    // Drain all OpenDB/GR-observed dirty net & inst IDs (including Abacus
+    // bystander moves and undoEco rollbacks) into DesignAnalysis incremental
+    // invalidation sets.
+    std::function<void(std::unordered_set<uint32_t>&,
+                       std::unordered_set<uint32_t>&)>
+        drain_dirty_analysis_ids;
 };
 
 struct ConeOptResult {

@@ -92,6 +92,8 @@ class DesignSession {
     void markInstancesDirtyForIncrementalGr(const std::vector<odb::dbInst*>& insts);
     void markNetsDirtyForIncrementalGr(const std::vector<odb::dbNet*>& nets,
                                        bool created_instances = false);
+    void drainDirtyAnalysisIds(std::unordered_set<uint32_t>& net_ids,
+                               std::unordered_set<uint32_t>& inst_ids);
     void markGrClean();
     void setSkipClockNetsInGr(bool skip) { skip_clock_nets_in_gr_ = skip; }
     bool isGrClean() const { return gr_clean_ && gr_initialized_; }
