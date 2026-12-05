@@ -3192,7 +3192,7 @@ std::vector<TreeRebufferMove> probeTreeRebufferMoves(
     }
 
     // Exact integer-safe fanout ceiling for StarFlatten on strong buffers (e.g.
-    // fo=18/19 out of 20 on BUFX20H7L) vs conservative 0.90x for weaker gates:
+    // near max_fanout on high-drive buffers) vs conservative 0.90x for weaker gates:
     double sf_root_fanout_lim = eff_root_fanout_lim;
     if (root_orig.cell->isBuffer() || root_orig.cell->isInverter()) {
         double exact_lim = double(common.max_fanout) * 0.96;
@@ -3310,7 +3310,7 @@ std::vector<TreeRebufferMove> probeTreeRebufferMoves(
         // Build diverse candidate subsets:
         // (1) Individual top-12 critical deep buffers
         // (2) Full multi-tap serial daisy-chain star-cuts {b2, b3, ..., bk}
-        //     (collapsing all stages of Booth_2_ / mul_b_7_ simultaneously!)
+        //     (collapsing all stages of deep serial buffer chains simultaneously)
         // (3) Independent (non-nested) multi-branch cuts of size 2..4
         std::vector<std::vector<size_t>> cand_sets;
         const size_t single_lim = std::min<size_t>(db_ord.size(), 12u);
@@ -3786,9 +3786,9 @@ std::vector<TreeRebufferMove> probeTreeRebufferMoves(
     // -------------------------------------------------------------------------
     // Strategy A: Surgical Critical Fast-Track Bypass (works up to 2048 sinks!)
     //   - <=14 critical sinks: 1 dedicated fast LVT repeater (or 0-hop direct)
-    //   - 15..112 critical sinks: 2-level tapered fast-track fan (1 trunk
-    //     BUFX20H7L -> M<=8 spatial BUFX16H7L leaf clusters), collapsing 5..7
-    //     serial buffer daisy-chains (e.g. BM64 Booth_2 725ps!) down to 2 hops!
+    //   - 15..112 critical sinks: 2-level tapered fast-track fan (1 strong
+    //     trunk buffer -> M<=8 spatial leaf clusters), collapsing 5..7-level
+    //     serial buffer daisy-chains down to 2 hops.
     // -------------------------------------------------------------------------
     if (max_buf_depth >= 2 &&
         double(root_state.loads.size() + 1) <= eff_root_fanout_lim) {
@@ -4427,8 +4427,7 @@ std::vector<TreeRebufferMove> probeTreeRebufferMoves(
 
     // -------------------------------------------------------------------------
     // Strategy B: Full-Tree Daisy-Chain Collapse + Balanced Rebuffer (<=256 sinks)
-    // Collapses 4..6-level serial BUFX20 daisy-chains (e.g. double_fpu mul_b_38
-    // 489ps, BM64 Booth trees, eth_top, PPU) into a 1..2-level parallel fan!
+    // Collapses 4..6-level serial buffer daisy-chains into a 1..2-level parallel fan.
     // -------------------------------------------------------------------------
     const size_t direct_cluster_limit =
         (root_orig.max_cap >= 250e-15f && std::isfinite(root_orig.max_cap)) ? 10u
@@ -8339,9 +8338,9 @@ std::vector<CloneGateMove> probeCloneGateMoves(
                         !heavy_wire && pair_area > 1.35 * orig_mod.area) {
                         continue;
                     }
-                    // On ultra-dense chips (util > 76%, e.g. BM64 79.3%), only
-                    // permit strictly area-neutral co-downsized splits (<=1.15x
-                    // area, e.g. X8->X4+X4 or X6->X3+X3) so dense rows never swell:
+                    // On ultra-dense blocks (util > 76%), only permit strictly
+                    // area-neutral co-downsized splits (<=1.15x area, e.g.
+                    // X8->X4+X4 or X6->X3+X3) so dense rows never swell:
                     if (high_chip_util && pair_area > 1.15 * orig_mod.area) {
                         continue;
                     }

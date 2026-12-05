@@ -2047,8 +2047,8 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     // Tiered gain-then-ROI comparator (FastSize):
                     // Below comfort threshold G, prefer larger clamped_gain;
                     // once both cross G, pure ROI wins! Scale G with local
-                    // violation depth so deeply violating H7H/X0P5 cells jump
-                    // cleanly to H7L/X1H7L instead of stalling at H7R.
+                    // violation depth so deeply violating HVT/weak cells jump
+                    // cleanly to LVT/stronger drives instead of stalling at RVT.
                     const double drv_comfort_g = std::clamp(
                         0.15 * std::abs(double(s0)), 0.25 * double(d_std),
                         1.50 * double(d_std));
@@ -6171,11 +6171,10 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         any_displacement_edits = false;
 
         // Pre-Wide-Band Weak-Driver / High-Slew Tightening (pre-setup
-        // transition repair): eliminate fragile weak X0P5 launch FFs (e.g.
-        // DFFQX0P5H7H/R/L with 350-600ps slew) & high-slew violating X0P5 /
-        // BUFX1 drivers before WideBandPass so they never explode into +150-230ps
-        // congestion landmines under signoff GR-50! Up to 2 zero-buffer passes,
-        // incrementally legalized in <10ms via IncrementalAbacus.
+        // transition repair): eliminate fragile weak launch FFs (high output
+        // slew) & high-slew violating weak drivers before WideBandPass so they
+        // never amplify under congestion-aware global routing. Up to 2
+        // zero-buffer passes, incrementally legalized via IncrementalAbacus.
         if (options.run_wide_band && options.common.actions.resize &&
             raw_wns < 0.0f) {
             auto* network = sta->getDbNetwork();

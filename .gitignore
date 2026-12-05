@@ -35,6 +35,7 @@ build
 build-*/
 .vscode
 .cache
+.ccache/
 .codex
 .humanize/
 .pytest_cache/

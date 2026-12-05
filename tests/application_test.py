@@ -462,7 +462,7 @@ read_spef {{{spef}}}
         self.assertNotIn("GRT-0267", output)
         self.assertTrue((self.work / "gr-pipeline.odb").is_file())
 
-    def test_synopsys_remove_propagated_clock_sdc_shim(self):
+    def test_remove_propagated_clock_sdc_shim(self):
         seed_prefix = self.work / "shim_seed"
         self.run_sizer(self.script, "--threads", "1", "--flow", "legalize",
                        "--output", seed_prefix)

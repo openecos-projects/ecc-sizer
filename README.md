@@ -70,6 +70,9 @@ location. Do not reuse an input file as the output prefix.
 |---|---|
 | drv | Electrical repair with resize/VT, buffers and load downsizing |
 | setup | Setup repair with resize/VT, side-branch buffering and load downsizing |
+| cone-opt | Critical-cone multi-operator setup optimization (VT/sizing/pin-swap/buffer/clone/restructure/repeater-tree) with incremental legalization and local sandbox evaluation |
+| fwd-slew | Forward topological weak-driver slew/cap tightening without buffer insertion |
+| ord-design | OpenROAD `repair_design` structural DRV pass with incremental legalization |
 | path | Path-driven buffer candidate search with measured STA feedback |
 | vg | CPU/CUDA Van Ginneken tree search |
 | gobi | GOBI CUDA forest search |

@@ -13,7 +13,7 @@
 namespace ecc {
 
 // True when a buffer cell name matches hold-delay cell naming conventions
-// (e.g. DLY1X6H7R, DEL1, DELAY_X1, *_DLY*).
+// (e.g. DLY1X6, DEL1, DELAY_X1, *_DLY*).
 bool isDelayCellName(const std::string& name);
 
 // Discrete buffer descriptor for Alpert/Chu/Hu (ISPD'02) DAP precomputation.

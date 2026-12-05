@@ -483,7 +483,7 @@ DesignSession::DesignSession(const DesignInputs& inputs) : inputs_(inputs) {
     design_ = std::make_unique<ord::Design>(tech_.get());
     // Bind OpenROAD/STA's Tcl context once; subsequent calls check Tcl status.
     design_->evalTclString("");
-    // Synopsys SDC compatibility shim: ECC pre_CTS/post_CTS SDCs call
+    // SDC compatibility shim: pre_CTS/post_CTS SDCs may call
     // `remove_propagated_clock [all_clocks]`, whereas OpenSTA names it
     // `unset_propagated_clock`.
     design_->evalTclString(
