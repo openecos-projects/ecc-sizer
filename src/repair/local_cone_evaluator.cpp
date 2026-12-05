@@ -227,6 +227,41 @@ void LocalConeEvaluator::clearNetworkDriverCache() const {
     network->setDefaultLibertyLibrary(default_lib);
 }
 
+void LocalConeEvaluator::evictNetworkDriverCache(
+    const std::vector<odb::dbNet*>& nets) const {
+    if (!sta_ || nets.empty()) {
+        return;
+    }
+    auto* network = sta_->getDbNetwork();
+    if (!network) {
+        return;
+    }
+    for (auto* net : nets) {
+        if (!net) {
+            continue;
+        }
+        if (auto* sta_net = network->dbToSta(net)) {
+            network->deleteNetBefore(sta_net);
+        }
+    }
+}
+
+void LocalConeEvaluator::evictNetworkDriverCache(
+    const std::unordered_set<const sta::Net*>& sta_nets) const {
+    if (!sta_ || sta_nets.empty()) {
+        return;
+    }
+    auto* network = sta_->getDbNetwork();
+    if (!network) {
+        return;
+    }
+    for (const sta::Net* sta_net : sta_nets) {
+        if (sta_net) {
+            network->deleteNetBefore(sta_net);
+        }
+    }
+}
+
 void LocalConeEvaluator::deleteNetParasitics(odb::dbNet* net) const {
     if (!sta_ || !net) {
         return;
@@ -264,7 +299,7 @@ void LocalConeEvaluator::refreshLocalNets(
         return;
     }
     if (topology_changed) {
-        clearNetworkDriverCache();
+        evictNetworkDriverCache(nets);
     }
     if (canUseLocalSteinerRc()) {
         auto* network = sta_->getDbNetwork();
@@ -343,11 +378,13 @@ void LocalConeEvaluator::refreshLocalSizing(
 
 void LocalConeEvaluator::restoreOriginalNets(
     const std::vector<odb::dbNet*>& nets, bool update_requireds,
-    bool run_find_all_arrivals) const {
+    bool run_find_all_arrivals, bool topology_changed) const {
     if (!sta_) {
         return;
     }
-    clearNetworkDriverCache();
+    if (topology_changed) {
+        evictNetworkDriverCache(nets);
+    }
     if (canUseLocalSteinerRc()) {
         auto* network = sta_->getDbNetwork();
         const bool use_gr = hasGrRoutes();
@@ -1040,6 +1077,11 @@ void LocalConeEvaluator::TrialScope::trackOriginalNet(odb::dbNet* net) {
         return;
     }
     const uint32_t id = net->getId();
+    if (eval_.sta_) {
+        if (auto* sn = eval_.sta_->getDbNetwork()->dbToSta(net)) {
+            touched_sta_nets_.insert(sn);
+        }
+    }
     if (!created_net_ids_.contains(id)) {
         if (orig_net_ids_.insert(id).second) {
             tx_.preserveNetPinOrder(net);
@@ -1069,6 +1111,11 @@ void LocalConeEvaluator::TrialScope::trackCreatedNet(odb::dbNet* net) {
         return;
     }
     const uint32_t id = net->getId();
+    if (eval_.sta_) {
+        if (auto* sn = eval_.sta_->getDbNetwork()->dbToSta(net)) {
+            touched_sta_nets_.insert(sn);
+        }
+    }
     orig_net_ids_.erase(id);
     created_net_ids_.insert(id);
 }
@@ -1121,13 +1168,16 @@ std::vector<odb::dbNet*> LocalConeEvaluator::TrialScope::collectLiveTrackedNets(
 
 void LocalConeEvaluator::TrialScope::refreshLocal(
     const std::vector<odb::dbNet*>& extra_nets, bool update_requireds,
-    bool run_find_all_arrivals) {
+    bool run_find_all_arrivals, bool topology_changed) {
     legalizePending();
     for (auto* net : extra_nets) {
         trackOriginalNet(net);
     }
+    if (topology_changed) {
+        eval_.evictNetworkDriverCache(touched_sta_nets_);
+    }
     eval_.refreshLocalNets(collectLiveTrackedNets(extra_nets),
-                           /*topology_changed=*/true, update_requireds,
+                           /*topology_changed=*/false, update_requireds,
                            run_find_all_arrivals);
 }
 
@@ -2134,13 +2184,17 @@ std::vector<odb::dbNet*> LocalConeEvaluator::TrialScope::commit() {
 }
 
 void LocalConeEvaluator::TrialScope::rollback(bool update_requireds,
-                                              bool run_find_all_arrivals) {
+                                              bool run_find_all_arrivals,
+                                              bool topology_changed) {
     if (!active_) {
         return;
     }
     // Delete OpenSTA parasitics for created trial nets BEFORE EcoTransaction
     // destroys those dbNet objects.
     auto* network = eval_.sta_ ? eval_.sta_->getDbNetwork() : nullptr;
+    if (topology_changed) {
+        eval_.evictNetworkDriverCache(touched_sta_nets_);
+    }
     for (uint32_t id : created_net_ids_) {
         if (auto* net = odb::dbNet::getValidNet(eval_.block_, id)) {
             eval_.deleteNetParasitics(net);
@@ -2168,7 +2222,7 @@ void LocalConeEvaluator::TrialScope::rollback(bool update_requireds,
         }
     }
     eval_.restoreOriginalNets(live_orig_nets, update_requireds,
-                              run_find_all_arrivals);
+                              run_find_all_arrivals, topology_changed);
 
     active_ = false;
     if (paused_ && eval_.set_local_eval_paused_) {

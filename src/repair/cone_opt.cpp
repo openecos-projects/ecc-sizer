@@ -3222,6 +3222,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     bool active = false;
                     odb::dbInst* root_drv_inst = nullptr;
                     std::vector<odb::dbNet*> orig_nets;
+                    std::vector<odb::dbNet*> drv_watch_nets;
                     std::vector<odb::dbInst*> pre_focus_insts;
                     FrozenConeBoundary boundary;
                 };
@@ -3242,6 +3243,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     std::vector<odb::dbITerm*> watched_iterms;
                     std::vector<odb::dbBTerm*> watched_bterms;
                     std::unordered_set<odb::dbNet*> seen_n;
+                    std::unordered_set<odb::dbNet*> seen_watch_n;
                     std::unordered_set<odb::dbITerm*> seen_it;
                     auto addOrigNet = [&](odb::dbNet* n, bool is_fanin = false) {
                         if (n && !n->isSpecial() &&
@@ -3251,6 +3253,14 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             if (is_fanin) {
                                 fanin_nets.push_back(n);
                             }
+                        }
+                    };
+                    auto addDrvWatchNet = [&](odb::dbNet* n) {
+                        if (n && !n->isSpecial() &&
+                            !n->getSigType().isSupply() &&
+                            !seen_n.contains(n) &&
+                            seen_watch_n.insert(n).second) {
+                            spec.drv_watch_nets.push_back(n);
                         }
                     };
                     auto addWatchedITerm = [&](odb::dbITerm* it) {
@@ -3293,7 +3303,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                 for (auto* sit : s_inst->getITerms()) {
                                     if (sit->getIoType() ==
                                         odb::dbIoType::OUTPUT) {
-                                        addOrigNet(sit->getNet());
+                                        addDrvWatchNet(sit->getNet());
                                     }
                                 }
                             }
@@ -3332,24 +3342,19 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     const auto& spec = sb_specs[slot];
                     const bool price_hold = paired[slot] && p.vg_candidate;
 
-                    LocalConeMetrics base_m = local_eval.measureFrozenCone(
-                        spec.boundary, spec.orig_nets, price_hold);
-                    if (local_eval.hasGrRoutes()) {
-                        LocalConeEvaluator::TrialScope base_sb(
-                            local_eval, spec.orig_nets,
-                            /*pause_gr_observers=*/true);
-                        base_sb.refreshLocal({}, /*update_requireds=*/false,
-                                             /*run_find_all_arrivals=*/false);
-                        base_m = base_sb.measureFrozen(spec.boundary, {}, price_hold);
-                        base_sb.rollback(/*update_requireds=*/false,
-                                         /*run_find_all_arrivals=*/false);
-                        any_sb_ran = true;
-                    }
-
                     const uint64_t sb_tag = ++sandbox_naming_seq;
                     LocalConeEvaluator::TrialScope sb(
                         local_eval, spec.orig_nets,
                         /*pause_gr_observers=*/true);
+                    LocalConeMetrics base_m;
+                    if (local_eval.hasGrRoutes()) {
+                        local_eval.refreshLocalNets(
+                            spec.orig_nets, /*topology_changed=*/false,
+                            /*update_requireds=*/false,
+                            /*run_find_all_arrivals=*/false);
+                    }
+                    base_m = sb.measureFrozen(spec.boundary,
+                                              spec.drv_watch_nets, price_hold);
                     bool applied_sb = false;
                     std::vector<odb::dbInst*> sb_created_bufs;
                     odb::dbInst* sb_clone_inst = nullptr;
@@ -3443,7 +3448,8 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
 
                     if (!applied_sb) {
                         sb.rollback(/*update_requireds=*/false,
-                                    /*run_find_all_arrivals=*/false);
+                                    /*run_find_all_arrivals=*/false,
+                                    /*topology_changed=*/false);
                         any_sb_ran = true;
                         failed_by_net[p.driver_net->getId()].insert(
                             p.action_key);
@@ -3453,7 +3459,8 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     sb.refreshLocal({}, /*update_requireds=*/false,
                                     /*run_find_all_arrivals=*/false);
                     const LocalConeMetrics pre_polish_m =
-                        sb.measureFrozen(spec.boundary, {}, price_hold);
+                        sb.measureFrozen(spec.boundary, spec.drv_watch_nets,
+                                         price_hold);
                     const float pre_d_cone =
                         pre_polish_m.cone_worst_slack - base_m.cone_worst_slack;
 
@@ -3516,7 +3523,8 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     const LocalConeMetrics post_m =
                         polished_swaps.empty()
                             ? pre_polish_m
-                            : sb.measureFrozen(spec.boundary, {}, price_hold);
+                            : sb.measureFrozen(spec.boundary,
+                                               spec.drv_watch_nets, price_hold);
 
                     // Pack polished masters into the proposal BEFORE rollback
                     // destroys temporary sandbox instances!
@@ -5911,7 +5919,6 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             }
                         }
                         flushAbacusMoves();
-                        need_full_analysis = true;
                         runRefresh(/*restoring=*/false);
                         DesignMetrics sm;
                         float sw = raw_wns;
@@ -5956,7 +5963,6 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             batx.rollback();
                             dirty_net_ids.insert(sd.begin(), sd.end());
                             dirty_inst_ids.insert(si.begin(), si.end());
-                            need_full_analysis = true;
                             runRefresh(/*restoring=*/true);
                             inspect(result.after, &raw_wns);
                             ++design_epoch;
@@ -7748,8 +7754,11 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         result.measure_ms / 1000.0, result.legalize_ms / 1000.0,
         result.legalize_rolled_back);
     if (runtime.refresh_profile_summary) {
-        spdlog::info("ConeOpt refresh profile: {}",
-                     runtime.refresh_profile_summary());
+        const auto& ast = analysis.analysisStatistics();
+        spdlog::info(
+            "ConeOpt refresh profile: {} | meas=[insp={} full={} nets={} insts={}]",
+            runtime.refresh_profile_summary(), ast.inspections, ast.full_scans,
+            ast.net_checks, ast.instance_checks);
     }
     return result;
 }

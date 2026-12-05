@@ -29,6 +29,7 @@ class dbNet;
 namespace sta {
 class dbSta;
 class Edge;
+class Net;
 class TimingArc;
 class Vertex;
 } // namespace sta
@@ -159,7 +160,8 @@ class LocalConeEvaluator {
     // and run live incremental OpenSTA.
     void restoreOriginalNets(const std::vector<odb::dbNet*>& nets,
                              bool update_requireds = true,
-                             bool run_find_all_arrivals = true) const;
+                             bool run_find_all_arrivals = true,
+                             bool topology_changed = true) const;
 
     // Measure live global + local cone setup/hold timing and local DRV ratios.
     LocalConeMetrics
@@ -202,6 +204,9 @@ class LocalConeEvaluator {
     friend class TrialScope;
 
     void clearNetworkDriverCache() const;
+    void evictNetworkDriverCache(const std::vector<odb::dbNet*>& nets) const;
+    void evictNetworkDriverCache(
+        const std::unordered_set<const sta::Net*>& sta_nets) const;
     bool isManagedSignalNet(odb::dbNet* net) const;
 
     odb::dbBlock* block_ = nullptr;
@@ -250,7 +255,8 @@ class LocalConeEvaluator::TrialScope {
     // nets plus any extra_nets.
     void refreshLocal(const std::vector<odb::dbNet*>& extra_nets = {},
                       bool update_requireds = true,
-                      bool run_find_all_arrivals = true);
+                      bool run_find_all_arrivals = true,
+                      bool topology_changed = true);
 
     // Measure live cone metrics across watched pins and all live tracked nets.
     LocalConeMetrics
@@ -292,7 +298,8 @@ class LocalConeEvaluator::TrialScope {
     // parasitics, restore original GR/Steiner RC on pre-existing nets, refresh
     // live STA back to the exact pre-trial state, and unpause GR observers.
     void rollback(bool update_requireds = true,
-                  bool run_find_all_arrivals = true);
+                  bool run_find_all_arrivals = true,
+                  bool topology_changed = true);
 
     bool active() const { return active_; }
 
@@ -308,6 +315,7 @@ class LocalConeEvaluator::TrialScope {
     bool created_any_inst_ = false;
     std::unordered_set<uint32_t> orig_net_ids_;
     std::unordered_set<uint32_t> created_net_ids_;
+    std::unordered_set<const sta::Net*> touched_sta_nets_;
 };
 
 } // namespace ecc

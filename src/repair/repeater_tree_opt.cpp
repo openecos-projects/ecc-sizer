@@ -3890,6 +3890,16 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
         return cur;
     };
 
+    double t_extract_ms = 0.0;
+    double t_build_ms = 0.0;
+    double t_eval_ms = 0.0;
+    double t_polish_ms = 0.0;
+    const auto nowMs = []() {
+        return std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    };
+    const double t_ext0 = nowMs();
     for (auto* net : block->getNets()) {
         if (!net || net->isSpecial() || net->getSigType().isSupply() ||
             net->isDoNotTouch() || isClockNet(sta, network, net)) {
@@ -4105,6 +4115,10 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
         // 100-256 leaf under-buffered decoder/multiplier trees) and rely on
         // surgical CriticalBranchBypass + InPlacePolaritySwap above 260 leaves.
         const bool allow_full_rebuild = (tree.leaves.size() <= 260u);
+        const double t_bld0 = nowMs();
+        if (t_extract_ms == 0.0) {
+            t_extract_ms = t_bld0 - t_ext0;
+        }
         std::vector<CandidateTopology> portfolio;
         if (opts.enable_critical_branch_bypass && !opts.dissolve_only) {
             auto bp_cands = buildCriticalBranchBypass(
@@ -4165,9 +4179,11 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             }
         }
 
+        t_build_ms += nowMs() - t_bld0;
         if (portfolio.empty()) {
             continue;
         }
+        const double t_ev0 = nowMs();
 
         const LocalConeMetrics gr_baseline =
             evaluator.measureCone(watched_iterms, watched_bterms, orig_nets);
@@ -4184,7 +4200,8 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
         if (evaluator.hasGrRoutes()) {
             LocalConeEvaluator::TrialScope base_probe(evaluator, orig_nets);
             base_probe.refreshLocal({}, /*update_requireds=*/false,
-                                    /*run_find_all_arrivals=*/false);
+                                    /*run_find_all_arrivals=*/false,
+                                    /*topology_changed=*/false);
             frozen_base = base_probe.measureFrozen(frozen_bound);
             steiner_baseline.cone_worst_slack = frozen_base.cone_worst_slack;
             steiner_baseline.cone_tns = frozen_base.cone_tns;
@@ -4196,7 +4213,8 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             steiner_baseline.worst_fanout_ratio =
                 frozen_base.worst_fanout_ratio;
             base_probe.rollback(/*update_requireds=*/false,
-                                /*run_find_all_arrivals=*/false);
+                                /*run_find_all_arrivals=*/false,
+                                /*topology_changed=*/false);
             requireds_dirty = true;
         }
 
@@ -4287,7 +4305,38 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             naming.buffer_name_prefix = "rtopt_b" + std::to_string(tag);
             naming.net_name_prefix = "rtopt_n" + std::to_string(tag);
 
-            LocalConeEvaluator::TrialScope trial(evaluator, orig_nets);
+            std::vector<odb::dbNet*> cand_orig_nets;
+            if (is_bypass) {
+                std::unordered_set<odb::dbNet*> bseen;
+                auto addBNet = [&](odb::dbNet* n) {
+                    if (n && !n->isSpecial() && bseen.insert(n).second) {
+                        cand_orig_nets.push_back(n);
+                    }
+                };
+                addBNet(cand.bypass_tap_net);
+                for (auto* fn : root_fanin_nets) {
+                    addBNet(fn);
+                }
+                for (auto* lf : cand.bypass_leaves) {
+                    if (lf) {
+                        addBNet(lf->getNet());
+                    }
+                }
+            }
+            const std::vector<odb::dbNet*>& trial_nets =
+                is_bypass ? cand_orig_nets : orig_nets;
+            const bool cand_topo_changed =
+                !is_inplace || !cand.inplace_retaps.empty();
+
+            LocalConeEvaluator::TrialScope trial(evaluator, trial_nets);
+            LocalConeMetrics cand_frozen_base = frozen_base;
+            if (is_bypass && evaluator.hasGrRoutes()) {
+                evaluator.refreshLocalNets(
+                    trial_nets, /*topology_changed=*/false,
+                    /*update_requireds=*/false,
+                    /*run_find_all_arrivals=*/false);
+                cand_frozen_base = trial.measureFrozen(frozen_bound);
+            }
             std::vector<odb::dbInst*> new_reps;
             bool ok = false;
             if (is_inplace) {
@@ -4311,7 +4360,8 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
                     diag_reason = "apply_fail";
                 }
                 trial.rollback(/*update_requireds=*/false,
-                               /*run_find_all_arrivals=*/false);
+                               /*run_find_all_arrivals=*/false,
+                               cand_topo_changed);
                 requireds_dirty = true;
                 continue;
             }
@@ -4319,7 +4369,8 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             // Refresh #1: exact live Steiner loadCap & forward slew for
             // analytic sizing (skip backward findRequireds & full-chip arrivals!).
             trial.refreshLocal({}, /*update_requireds=*/false,
-                               /*run_find_all_arrivals=*/false);
+                               /*run_find_all_arrivals=*/false,
+                               cand_topo_changed);
 
             // Fast 0.1ms NLDM analytic logical-effort co-sizing of repeaters + root.
             const bool sized_any = analyticSizeRepeaterTree(
@@ -4327,14 +4378,16 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
                 common->allow_sequential_resize);
             if (sized_any) {
                 trial.refreshLocal({}, /*update_requireds=*/false,
-                                   /*run_find_all_arrivals=*/false);
+                                   /*run_find_all_arrivals=*/false,
+                                   /*topology_changed=*/false);
             }
 
             // Stage-1 fast O(cone) frozen-boundary filter (<0.3ms, zero
             // full-chip findRequireds()!): reject losing / DRV-violating
             // topologies immediately without touching 300k chip vertices!
             LocalConeMetrics fm = trial.measureFrozen(frozen_bound);
-            float f_dcone = fm.cone_worst_slack - frozen_base.cone_worst_slack;
+            float f_dcone =
+                fm.cone_worst_slack - cand_frozen_base.cone_worst_slack;
 
             // Zero-findRequireds() frozen-cone 1-hop coordinate polish on
             // promising candidates (including near-miss deep topologies within
@@ -4394,19 +4447,22 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
                 rt_polish.allow_downsize = true;
                 rt_polish.allow_sequential = common->allow_sequential_resize;
                 rt_polish.check_hold = opts.check_hold;
+                const double t_pol0 = nowMs();
                 trial.polishFrozenCone(focus_reps, frozen_bound, rt_polish);
+                t_polish_ms += nowMs() - t_pol0;
                 fm = trial.measureFrozen(frozen_bound);
-                f_dcone = fm.cone_worst_slack - frozen_base.cone_worst_slack;
+                f_dcone =
+                    fm.cone_worst_slack - cand_frozen_base.cone_worst_slack;
             }
             const bool f_drv_ok =
                 !opts.check_drv ||
-                (fm.totalLocalDrv() <= frozen_base.totalLocalDrv() &&
+                (fm.totalLocalDrv() <= cand_frozen_base.totalLocalDrv() &&
                  fm.worst_slew_ratio <=
-                     std::max(frozen_base.worst_slew_ratio + 0.03f, 0.96f) &&
+                     std::max(cand_frozen_base.worst_slew_ratio + 0.03f, 0.96f) &&
                  fm.worst_cap_ratio <=
-                     std::max(frozen_base.worst_cap_ratio + 0.03f, 0.97f) &&
+                     std::max(cand_frozen_base.worst_cap_ratio + 0.03f, 0.97f) &&
                  fm.worst_fanout_ratio <=
-                     std::max(frozen_base.worst_fanout_ratio, 1.0f));
+                     std::max(cand_frozen_base.worst_fanout_ratio, 1.0f));
             const float f_hold_floor =
                 std::min(frozen_bound.ref_global_hold_wns, 0.0f) -
                 1.5f * noise;
@@ -4417,7 +4473,7 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
                 use_gr_strict
                     ? std::max(eff_min_local_gain, eff_min_local_gain_gr)
                     : eff_min_local_gain;
-            const float f_dctns = fm.cone_tns - frozen_base.cone_tns;
+            const float f_dctns = fm.cone_tns - cand_frozen_base.cone_tns;
             const bool pass_fast_cone =
                 f_drv_ok && f_hold_ok &&
                 (f_dcone >= 0.45f * eff_local_gain ||
@@ -4435,7 +4491,8 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
                                              : "fast_cone";
                 }
                 trial.rollback(/*update_requireds=*/false,
-                               /*run_find_all_arrivals=*/false);
+                               /*run_find_all_arrivals=*/false,
+                               cand_topo_changed);
                 requireds_dirty = true;
                 continue;
             }
@@ -4484,46 +4541,62 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             const LocalConeMetrics m =
                 trial.measure(watched_iterms, watched_bterms);
             trial.rollback(/*update_requireds=*/false,
-                           /*run_find_all_arrivals=*/false);
+                           /*run_find_all_arrivals=*/false, cand_topo_changed);
             requireds_dirty = true;
 
-            if (!have_exact_steiner_global) {
+            LocalConeMetrics cand_exact_base = steiner_baseline;
+            if (is_bypass && evaluator.hasGrRoutes()) {
+                LocalConeEvaluator::TrialScope bypass_base_probe(
+                    evaluator, trial_nets);
+                bypass_base_probe.refreshLocal({}, /*update_requireds=*/true,
+                                               /*run_find_all_arrivals=*/true,
+                                               /*topology_changed=*/false);
+                cand_exact_base =
+                    bypass_base_probe.measure(watched_iterms, watched_bterms);
+                bypass_base_probe.rollback(/*update_requireds=*/false,
+                                           /*run_find_all_arrivals=*/false,
+                                           /*topology_changed=*/false);
+            } else if (!have_exact_steiner_global) {
                 LocalConeEvaluator::TrialScope exact_base_probe(evaluator,
                                                                 orig_nets);
-                exact_base_probe.refreshLocal({}, /*update_requireds=*/true);
+                exact_base_probe.refreshLocal({}, /*update_requireds=*/true,
+                                              /*run_find_all_arrivals=*/true,
+                                              /*topology_changed=*/false);
                 steiner_baseline =
                     exact_base_probe.measure(watched_iterms, watched_bterms);
                 exact_base_probe.rollback(/*update_requireds=*/false,
-                                          /*run_find_all_arrivals=*/false);
+                                          /*run_find_all_arrivals=*/false,
+                                          /*topology_changed=*/false);
                 have_exact_steiner_global = true;
+                cand_exact_base = steiner_baseline;
             }
 
             const float hold_floor =
-                std::min(steiner_baseline.global_hold_wns, 0.0f) - 1.5f * noise;
+                std::min(cand_exact_base.global_hold_wns, 0.0f) - 1.5f * noise;
             const bool hold_ok =
                 !opts.check_hold || (m.global_hold_wns >= hold_floor);
             const bool drv_ok =
                 !opts.check_drv ||
-                (m.totalLocalDrv() <= steiner_baseline.totalLocalDrv() &&
+                (m.totalLocalDrv() <= cand_exact_base.totalLocalDrv() &&
                  m.worst_slew_ratio <=
-                     std::max(steiner_baseline.worst_slew_ratio + 0.03f, 0.96f) &&
+                     std::max(cand_exact_base.worst_slew_ratio + 0.03f, 0.96f) &&
                  m.worst_cap_ratio <=
-                     std::max(steiner_baseline.worst_cap_ratio + 0.03f, 0.97f) &&
+                     std::max(cand_exact_base.worst_cap_ratio + 0.03f, 0.97f) &&
                  m.worst_fanout_ratio <=
-                     std::max(steiner_baseline.worst_fanout_ratio, 1.0f));
+                     std::max(cand_exact_base.worst_fanout_ratio, 1.0f));
             const bool global_safe =
-                m.global_wns >= steiner_baseline.global_wns - 2.0f * noise;
+                m.global_wns >= cand_exact_base.global_wns - 2.0f * noise;
 
             const float d_cone_wns =
-                m.cone_worst_slack - steiner_baseline.cone_worst_slack;
-            const float d_cone_tns = m.cone_tns - steiner_baseline.cone_tns;
-            const float d_glob_wns = m.global_wns - steiner_baseline.global_wns;
-            const float d_glob_tns = m.global_tns - steiner_baseline.global_tns;
+                m.cone_worst_slack - cand_exact_base.cone_worst_slack;
+            const float d_cone_tns = m.cone_tns - cand_exact_base.cone_tns;
+            const float d_glob_wns = m.global_wns - cand_exact_base.global_wns;
+            const float d_glob_tns = m.global_tns - cand_exact_base.global_tns;
 
             (void)tree_in_wns_band;
             const bool local_improved = passesRepeaterGainGate(
                 is_inplace, tree.max_depth, net_buf_delta, use_gr_strict,
-                /*enforce_growth_cap=*/true, steiner_baseline.global_tns,
+                /*enforce_growth_cap=*/true, cand_exact_base.global_tns,
                 d_glob_wns, d_glob_tns, d_cone_wns, d_cone_tns, eff_local_gain,
                 eff_min_gr_gain);
             const bool growth_roi_ok = local_improved || (net_buf_delta <= 0);
@@ -4575,6 +4648,7 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             }
         }
 
+        t_eval_ms += nowMs() - t_ev0;
         if (!best_win) {
             if (requireds_dirty) {
                 sta->updateTiming(false);
@@ -4953,13 +5027,15 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
     spdlog::info(
         "RepeaterTreeOpt summary: extracted={} tried={} committed={} "
         "gr_rb={} wins=[dissolve={} ip_pol={} par1={} inv2={} buf2={} vg2p={} "
-        "ss_dp={} bypass={}] reps=-{}/+{} (net={:+d}) elapsed={:.2f}s",
+        "ss_dp={} bypass={}] reps=-{}/+{} (net={:+d}) elapsed={:.2f}s "
+        "(ext={:.2f}s bld={:.2f}s ev={:.2f}s pol={:.2f}s)",
         res.trees_extracted, res.trees_attempted, res.trees_committed,
         res.gr_rollbacks, res.dissolved_wins, res.inplace_polarity_wins,
         res.parallel_single_wins, res.balanced_inv_wins, res.balanced_buf_wins,
         res.dual_pol_vg_wins, res.super_sink_dp_wins, res.critical_bypass_wins,
         res.removed_repeaters, res.inserted_repeaters, res.net_repeater_delta,
-        res.elapsed_ms / 1000.0);
+        res.elapsed_ms / 1000.0, t_extract_ms / 1000.0, t_build_ms / 1000.0,
+        t_eval_ms / 1000.0, t_polish_ms / 1000.0);
     return res;
 }
 

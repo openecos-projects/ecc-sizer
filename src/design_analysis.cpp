@@ -810,7 +810,7 @@ void DesignAnalysis::expandSlewConeChanges(
         }
     }
 
-    constexpr float kSlewEps = 1e-15f;
+    constexpr float kSlewEps = 1e-13f;
     for (size_t i = 0; i < queue.size(); ++i) {
         auto [v, force_prop] = queue[i];
         record_vertex(v);
