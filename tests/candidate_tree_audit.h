@@ -10,5 +10,5 @@ struct TreeCandidate {
 // frozen-boundary slack after the topology has been applied and locally sized.
 std::vector<TreeCandidate> treeCandidates(odb::dbBlock*, sta::dbSta*,
                                           est::EstimateParasitics*, RepairCommonOptions,
-                                          DesignConstraints);
+                                          DesignConstraints, double* frozen_hold_price_ps = nullptr);
 } // namespace ecc::audit

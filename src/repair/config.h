@@ -260,6 +260,7 @@ struct RepairConfig {
     PowerRepairSettings power;
     OrdFlowSettings ord;
     HoldRepairSettings hold;
+    bool wns_vg_hold_roi = false;
     unsigned sta_threads = 8;
 
     DrvRepairOptions drvOptions() const;

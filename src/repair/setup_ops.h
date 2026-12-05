@@ -242,14 +242,14 @@ struct VgRebufferMove {
 };
 
 std::vector<VgRebufferMove> probeVgRebufferMoves(
-    detail::DesignAnalysis& analysis, detail::CellCandidates& cells,
-    sta::dbSta* sta, rsz::Resizer* resizer, const detail::NetState& state,
+    detail::DesignAnalysis& analysis, detail::CellCandidates& cells, sta::dbSta* sta,
+    rsz::Resizer* resizer, const detail::NetState& state,
     const std::unordered_map<odb::dbNet*, const detail::NetState*>& net_to_state,
     const std::unordered_map<odb::dbInst*, const detail::NetState*>& driven_by_inst,
     const std::function<float(odb::dbObject*, float)>& active_load_slack,
     const RepairCommonOptions& common, float wns_guard_floor,
-    unsigned max_buffers_per_net = 8u,
-    const IncrementalAbacus* abacus = nullptr);
+    unsigned max_buffers_per_net = 8u, const IncrementalAbacus* abacus = nullptr,
+    bool keep_single_buffer = false);
 
 // Combinational gate cloning (CloneGate) for max-drive-locked critical fanout
 // trees where series buffering adds unacceptable intrinsic buffer delay.

@@ -116,6 +116,21 @@ Insertion caps are per stage; `unlimited` means no cap and `0` permits none.
 Rejected ECOs do not consume committed insertion counts. VG/GOBI apply complete
 tree plans, skipping those that do not fit.
 
+For experimental WNS-focus VG buffer selection, set
+`--set cone_opt.wns_vg_hold_roi=true` (ECC command file: `-wns_vg_hold_roi 1`).
+The default is off. When a single-buffer alternative is available, both plans
+are scored on the same local timing boundary, charging hold loss against setup gain.
+
+Set `ECC_CLASS_TOP2=1` to try one additional candidate per nominated action
+class on nets in the two most critical slack buckets of FastSize and local
+TopoBreakthrough waves. In the topology sandbox, admitted buffer and clone
+plans share the primary's boundary and polish slot with their alternative.
+Other retained alternatives enter batch selection at their predicted rank. A
+batch admits at most one candidate per driver net. A failed singleton can be
+retried with its shortlisted sibling.
+The default retains the original nominees. Set `ECC_TREE_MISS_TRACE=1` to
+log per-candidate repeater-tree gate outcomes and the non-giant miss counter.
+
 Path defaults to 32 search credits. A trial spends one; new WNS or TNS progress
 earns fractional credits, capped at 32. Small accepted gains do not reset the
 whole budget. There is no elapsed-time stopping condition. Placement and full

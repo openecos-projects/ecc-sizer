@@ -2,7 +2,9 @@
 #include "design_session.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
@@ -475,6 +477,7 @@ DesignSession::DesignSession(const DesignInputs& inputs) : inputs_(inputs) {
     }
     connectMissingWildcardSpecialNetPins(block());
     baseline_missing_supplies_ = missingSupplies(block());
+    last_supply_inst_count_ = block()->getInsts().size();
     design_->getResizer()->initBlock();
     design_->getResizer()->setBlockageAwareSteiner(true);
 }
@@ -889,6 +892,10 @@ void DesignSession::reconnectSupplies() {
         throw std::runtime_error(
             "repair introduced disconnected or mismatched supply pins");
     }
+    last_supply_inst_count_ = block()->getInsts().size();
+    if (gr_move_observer_) {
+        (void)gr_move_observer_->takeInstsCreated();
+    }
 }
 
 void DesignSession::suspendIncrementalGr() {
@@ -1118,31 +1125,104 @@ void DesignSession::refreshFullGlobalRouting(int min_congestion_iters) {
     }
 }
 
-void DesignSession::refresh() {
-    if (!gr_initialized_ || !gr_move_observer_ ||
-        gr_move_observer_->takeInstsCreated()) {
-        reconnectSupplies();
+void DesignSession::resetRefreshProfile() {
+    refresh_prof_ = RefreshProfile{};
+}
+
+std::string DesignSession::formatRefreshProfile() const {
+    char buf[256];
+    std::snprintf(
+        buf, sizeof(buf),
+        "calls=[full=%u arr=%u par=%u] sup=%.2fs geom=%.2fs para=%.2fs "
+        "arr=%.2fs req=%.2fs",
+        refresh_prof_.calls_full, refresh_prof_.calls_arr_only,
+        refresh_prof_.calls_par_only, refresh_prof_.supply_ms / 1000.0,
+        refresh_prof_.sync_geom_ms / 1000.0,
+        refresh_prof_.parasitics_ms / 1000.0,
+        refresh_prof_.arrivals_ms / 1000.0,
+        refresh_prof_.requireds_ms / 1000.0);
+    return std::string(buf);
+}
+
+void DesignSession::refreshIncremental(bool update_arrivals,
+                                       bool update_requireds,
+                                       bool check_supplies) {
+    using Clock = std::chrono::steady_clock;
+    auto elapsedMs = [](Clock::time_point t0) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - t0)
+            .count();
+    };
+
+    if (update_requireds) {
+        ++refresh_prof_.calls_full;
+    } else if (update_arrivals) {
+        ++refresh_prof_.calls_arr_only;
+    } else {
+        ++refresh_prof_.calls_par_only;
     }
+
+    if (check_supplies) {
+        const bool need_supplies =
+            (gr_move_observer_ && gr_move_observer_->takeInstsCreated()) ||
+            (!gr_move_observer_ &&
+             block()->getInsts().size() != last_supply_inst_count_);
+        if (need_supplies) {
+            const auto t0 = Clock::now();
+            reconnectSupplies();
+            refresh_prof_.supply_ms += elapsedMs(t0);
+        }
+    }
+
     auto* estimator = design_->getOpenRoad()->getEstimateParasitics();
     auto* resizer = design_->getResizer();
     if (hasExtractedParasitics()) {
-        resizer->updateParasiticsAndTiming();
+        const auto t0 = Clock::now();
+        if (estimator->isIncrementalParasiticsEnabled()) {
+            estimator->updateParasitics();
+        } else {
+            estimator->estimateParasitics(estimator->getParasiticsSrc());
+        }
         estimator->refreshNonSpefParasitics(inputs_.global_routing);
+        refresh_prof_.parasitics_ms += elapsedMs(t0);
     } else if (inputs_.global_routing) {
         if (!gr_initialized_) {
             runFullGlobalRouting(/*attach_incremental_guard=*/true);
             return;
         }
         if (gr_move_observer_) {
+            const auto tg0 = Clock::now();
             gr_move_observer_->syncGeometryChanges();
             (void)gr_move_observer_->takeDirtyClockNets();
+            refresh_prof_.sync_geom_ms += elapsedMs(tg0);
         }
-        resizer->updateParasiticsAndTiming();
+        const auto tp0 = Clock::now();
+        if (estimator->isIncrementalParasiticsEnabled()) {
+            estimator->updateParasitics();
+        } else {
+            estimator->estimateParasitics(estimator->getParasiticsSrc());
+        }
+        refresh_prof_.parasitics_ms += elapsedMs(tp0);
     } else {
+        const auto tp0 = Clock::now();
         command({"estimate_parasitics", "-placement"});
+        refresh_prof_.parasitics_ms += elapsedMs(tp0);
     }
-    resizer->invalidateVertexOrdering();
-    timing()->findRequireds();
+
+    if (update_requireds) {
+        const auto tr0 = Clock::now();
+        resizer->invalidateVertexOrdering();
+        timing()->findRequireds();
+        refresh_prof_.requireds_ms += elapsedMs(tr0);
+    } else if (update_arrivals) {
+        const auto ta0 = Clock::now();
+        timing()->updateTiming(false);
+        refresh_prof_.arrivals_ms += elapsedMs(ta0);
+    }
+}
+
+void DesignSession::refresh() {
+    refreshIncremental(/*update_arrivals=*/true, /*update_requireds=*/true,
+                       /*check_supplies=*/true);
 }
 
 void DesignSession::write(const std::string& prefix) const {

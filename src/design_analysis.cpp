@@ -757,12 +757,15 @@ void DesignAnalysis::expandSlewConeChanges(
         }
     };
 
-    if (!vertex_slew_cache_valid_ || cached_vertex_slew_.size() < vcount) {
+    if (!vertex_slew_cache_valid_) {
         for (sta::Vertex* v : timingCone(sta_, seed_nets)) {
             record_vertex(v);
         }
         refreshVertexSlewCache();
         return;
+    }
+    if (cached_vertex_slew_.size() < vcount) {
+        cached_vertex_slew_.resize(vcount, {kInf, kInf});
     }
 
     if (cone_visit_gen_.size() < vcount) {

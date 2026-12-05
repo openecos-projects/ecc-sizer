@@ -48,6 +48,7 @@ struct ConeOptSettings {
     unsigned wide_band_max_trials = 130;
     unsigned tns_band_max_trials = 115;
     unsigned wns_focus_max_trials = 135;
+    bool wns_vg_hold_roi = false;
     unsigned detour_max_trials = 55;
     unsigned polish_max_trials = 40;
 
@@ -73,6 +74,14 @@ struct ConeOptOptions : ConeOptSettings {
 struct ConeOptRuntime : RepairRuntime {
     // Fast STA-only update used when incremental parasitics are not active.
     std::function<void()> fast_refresh;
+    // Granular incremental refresh: (update_arrivals, update_requireds, check_supplies).
+    // Allows speculative trials to skip full-chip findRequireds() and supply scans,
+    // and immediate-retry rollbacks to sync parasitics/GR without recomputing STA!
+    std::function<void(bool, bool, bool)> incremental_refresh;
+    // Reconnect supply pins for newly committed instances.
+    std::function<void()> reconnect_supplies;
+    // Optional sub-timer breakdown string for ConeOpt summary logging.
+    std::function<std::string()> refresh_profile_summary;
     // Authoritative parasitic + STA update (e.g. full global routing) invoked
     // after full-chip DreamPlace legalization.
     std::function<void()> authoritative_refresh;

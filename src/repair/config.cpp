@@ -272,6 +272,7 @@ static void visitSettings(Config& c, Visitor&& visit) {
     visit("setup.max_trials", c.setup.max_trials, 1.0);
     visit("setup.max_path_ends", c.setup.max_path_ends, 1.0);
     visit("setup.paths_per_endpoint", c.setup.paths_per_endpoint, 1.0);
+    visit("cone_opt.wns_vg_hold_roi", c.wns_vg_hold_roi, 1.0);
     visit("setup.max_candidates", c.setup.max_candidates, 1.0);
     visit("setup.batch_size", c.setup.batch_size, 1.0);
     visit("setup.batch_backoff", c.setup.batch_backoff, 1.0);

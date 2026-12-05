@@ -3004,6 +3004,16 @@ bool analyticSizeRepeaterTree(const ExtractedRepeaterTree& tree,
         if (!pin) {
             return;
         }
+        if (auto* g = sta->graph()) {
+            sta::Vertex *pv = nullptr, *pbv = nullptr;
+            g->pinVertices(pin, pv, pbv);
+            if (pv) {
+                sta->findDelays(pv);
+            }
+            if (pbv) {
+                sta->findDelays(pbv);
+            }
+        }
         sta::Slew sl;
         const sta::RiseFall* rf = nullptr;
         const sta::Scene* sc = nullptr;
@@ -3975,6 +3985,7 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
     const unsigned max_to_try =
         std::min<unsigned>(opts.max_trees, static_cast<unsigned>(seeds.size()));
     unsigned monster_diag_logged = 0u;
+    const bool trace_misses = std::getenv("ECC_TREE_MISS_TRACE") != nullptr;
     unsigned consecutive_misses = 0u;
     unsigned giant_consecutive_misses = 0u;
     constexpr unsigned kGiantLeafThreshold = 64u;
@@ -4172,7 +4183,8 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
         bool requireds_dirty = false;
         if (evaluator.hasGrRoutes()) {
             LocalConeEvaluator::TrialScope base_probe(evaluator, orig_nets);
-            base_probe.refreshLocal({}, /*update_requireds=*/false);
+            base_probe.refreshLocal({}, /*update_requireds=*/false,
+                                    /*run_find_all_arrivals=*/false);
             frozen_base = base_probe.measureFrozen(frozen_bound);
             steiner_baseline.cone_worst_slack = frozen_base.cone_worst_slack;
             steiner_baseline.cone_tns = frozen_base.cone_tns;
@@ -4183,7 +4195,8 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             steiner_baseline.worst_cap_ratio = frozen_base.worst_cap_ratio;
             steiner_baseline.worst_fanout_ratio =
                 frozen_base.worst_fanout_ratio;
-            base_probe.rollback(/*update_requireds=*/false);
+            base_probe.rollback(/*update_requireds=*/false,
+                                /*run_find_all_arrivals=*/false);
             requireds_dirty = true;
         }
 
@@ -4247,10 +4260,21 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
                            : (static_cast<int>(cand.plan.nodes.size()) -
                               static_cast<int>(
                                   tree.internal_repeaters.size())));
+            auto traceCandidate = [&](const char* why, float dc = 0, float dw = 0,
+                                      float dt = 0) {
+                if (trace_misses) {
+                    spdlog::info("TREE_GATE trial={} kind={} delta_buf={} reason={} "
+                                 "dc_ps={:.2f} dw_ps={:.2f} dt_ps={:.2f}",
+                                 res.trees_attempted, topologyName(cand.kind), net_buf_delta,
+                                 why, dc * 1e12, dw * 1e12, dt * 1e12);
+                }
+            };
             if (opts.dissolve_only && net_buf_delta > 0) {
+                traceCandidate("dissolve_only");
                 continue;
             }
             if (net_buf_delta > eff_max_growth) {
+                traceCandidate("growth_cap");
                 if (diag_dcone < -1e8f) {
                     diag_kind = topologyName(cand.kind);
                     diag_reason = "buf_growth_cap";
@@ -4281,25 +4305,29 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
                                            /*destroy_removed=*/false);
             }
             if (!ok) {
+                traceCandidate("apply_fail");
                 if (diag_dcone < -1e8f) {
                     diag_kind = topologyName(cand.kind);
                     diag_reason = "apply_fail";
                 }
-                trial.rollback(/*update_requireds=*/false);
+                trial.rollback(/*update_requireds=*/false,
+                               /*run_find_all_arrivals=*/false);
                 requireds_dirty = true;
                 continue;
             }
 
             // Refresh #1: exact live Steiner loadCap & forward slew for
-            // analytic sizing (skip backward findRequireds until final check!).
-            trial.refreshLocal({}, /*update_requireds=*/false);
+            // analytic sizing (skip backward findRequireds & full-chip arrivals!).
+            trial.refreshLocal({}, /*update_requireds=*/false,
+                               /*run_find_all_arrivals=*/false);
 
             // Fast 0.1ms NLDM analytic logical-effort co-sizing of repeaters + root.
             const bool sized_any = analyticSizeRepeaterTree(
                 tree, new_reps, trial, evaluator, rlib,
                 common->allow_sequential_resize);
             if (sized_any) {
-                trial.refreshLocal({}, /*update_requireds=*/false);
+                trial.refreshLocal({}, /*update_requireds=*/false,
+                                   /*run_find_all_arrivals=*/false);
             }
 
             // Stage-1 fast O(cone) frozen-boundary filter (<0.3ms, zero
@@ -4396,6 +4424,7 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
                  (f_dcone >= -noise && f_dctns >= 6.0f * d_fo4) ||
                  (net_buf_delta <= -2 && f_dcone >= -1.5f * noise));
             if (!pass_fast_cone) {
+                traceCandidate(!f_hold_ok ? "hold" : !f_drv_ok ? "drv" : "fast_cone", f_dcone, 0, f_dctns);
                 if (f_dcone > diag_dcone) {
                     diag_dcone = f_dcone;
                     diag_dwns = 0.0f;
@@ -4405,7 +4434,8 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
                                 : !f_drv_ok  ? "drv"
                                              : "fast_cone";
                 }
-                trial.rollback(/*update_requireds=*/false);
+                trial.rollback(/*update_requireds=*/false,
+                               /*run_find_all_arrivals=*/false);
                 requireds_dirty = true;
                 continue;
             }
@@ -4449,10 +4479,12 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             cand_snap.root_master =
                 tree.root_inst ? tree.root_inst->getMaster() : nullptr;
 
+            sta->updateTiming(false);
             sta->findRequireds();
             const LocalConeMetrics m =
                 trial.measure(watched_iterms, watched_bterms);
-            trial.rollback(/*update_requireds=*/false);
+            trial.rollback(/*update_requireds=*/false,
+                           /*run_find_all_arrivals=*/false);
             requireds_dirty = true;
 
             if (!have_exact_steiner_global) {
@@ -4461,7 +4493,8 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
                 exact_base_probe.refreshLocal({}, /*update_requireds=*/true);
                 steiner_baseline =
                     exact_base_probe.measure(watched_iterms, watched_bterms);
-                exact_base_probe.rollback(/*update_requireds=*/false);
+                exact_base_probe.rollback(/*update_requireds=*/false,
+                                          /*run_find_all_arrivals=*/false);
                 have_exact_steiner_global = true;
             }
 
@@ -4515,6 +4548,10 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
                 }
             }
 
+            traceCandidate(!hold_ok ? "hold" : !drv_ok ? "drv" : !global_safe
+                               ? "global_wns" : !growth_roi_ok ? "growth_roi"
+                               : !local_improved ? "no_gain" : "passed",
+                           d_cone_wns, d_glob_wns, d_glob_tns);
             if (hold_ok && drv_ok && global_safe && local_improved) {
                 const double net_area_delta =
                     (is_bypass ? new_rep_area
@@ -4540,12 +4577,22 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
 
         if (!best_win) {
             if (requireds_dirty) {
+                sta->updateTiming(false);
                 sta->findRequireds();
             }
             if (is_giant_tree) {
                 ++giant_consecutive_misses;
             } else {
                 ++consecutive_misses;
+            }
+            if (trace_misses) {
+                spdlog::info("TREE_MISS trial={} streak={} giant={} root={} depth={} "
+                             "leaves={} plans={} best={} reason={} dc_ps={:.2f} "
+                             "dw_ps={:.2f} dt_ps={:.2f} base_tns_ps={:.2f}", res.trees_attempted,
+                             consecutive_misses, is_giant_tree, tree.root_net->getName(),
+                             tree.max_depth, tree.leaves.size(), portfolio.size(), diag_kind,
+                             diag_reason, diag_dcone * 1e12, diag_dwns * 1e12,
+                             diag_dtns * 1e12, steiner_baseline.global_tns * 1e12);
             }
             if (tree.max_depth >= 3u && monster_diag_logged < 6u) {
                 ++monster_diag_logged;

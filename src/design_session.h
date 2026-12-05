@@ -78,6 +78,10 @@ class DesignSession {
     rsz::BufferedNetPtr makeBufferedNet(const sta::Pin* drvr_pin,
                                         const sta::Scene* scene = nullptr) const;
     void refresh();
+    void refreshIncremental(bool update_arrivals, bool update_requireds,
+                            bool check_supplies);
+    void resetRefreshProfile();
+    std::string formatRefreshProfile() const;
     void refreshTimingOnly();
     void refreshPlacementQuick();
     void refreshFullGlobalRouting(int min_congestion_iters = 0);
@@ -112,6 +116,18 @@ class DesignSession {
     bool opendp_grid_initialized_ = false;
     bool skip_clock_nets_in_gr_ = true;
     unsigned baseline_missing_supplies_ = 0;
+    size_t last_supply_inst_count_ = 0;
+    struct RefreshProfile {
+        double supply_ms = 0.0;
+        double sync_geom_ms = 0.0;
+        double parasitics_ms = 0.0;
+        double arrivals_ms = 0.0;
+        double requireds_ms = 0.0;
+        unsigned calls_full = 0;
+        unsigned calls_arr_only = 0;
+        unsigned calls_par_only = 0;
+    };
+    RefreshProfile refresh_prof_;
 };
 
 } // namespace ecc

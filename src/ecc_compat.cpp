@@ -146,6 +146,12 @@ LegacyEccOptions parseLegacyEccFiles(const std::string& env_path,
         }
         if (opt.key == "-useOpenSTA") {
             // Always uses embedded OpenSTA.
+        } else if (opt.key == "-wns_vg_hold_roi") {
+            const int val = parseStrictInt(opt.key, opt.value);
+            if (val != 0 && val != 1) {
+                throw std::invalid_argument("-wns_vg_hold_roi must be 0 or 1");
+            }
+            result.repair.wns_vg_hold_roi = val == 1;
         } else if (opt.key == "-use_gr_rc" && opt.has_value) {
             const int val = parseStrictInt(opt.key, opt.value);
             if (val != 0 && val != 1) {
@@ -349,7 +355,7 @@ LegacyEccOptions parseLegacyEccFiles(const std::string& env_path,
         result.repair.buffer.path.placement = PathPlacement::Final;
         if (result.inputs.global_routing) {
             result.repair.buffer.path.verification = PathVerification::Final;
-            result.inputs.gr_adjustment = gr_adjustment_override.value_or(0.5);
+            result.inputs.gr_adjustment = gr_adjustment_override.value_or(0.1);
         }
     }
     if (gr_adjustment_override && result.inputs.global_routing) {

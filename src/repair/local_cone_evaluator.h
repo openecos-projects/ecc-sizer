@@ -42,6 +42,7 @@ struct LocalConeMetrics {
     float global_hold_tns = 0.0f;
     float cone_worst_slack = std::numeric_limits<float>::infinity();
     float cone_tns = 0.0f;
+    std::vector<float> hold_at_boundary;
     unsigned local_slew_vios = 0;
     unsigned local_cap_vios = 0;
     unsigned local_fanout_vios = 0;
@@ -141,7 +142,8 @@ class LocalConeEvaluator {
     // EstimateParasitics instance is attached).
     void refreshLocalNets(const std::vector<odb::dbNet*>& nets,
                           bool topology_changed = true,
-                          bool update_requireds = true) const;
+                          bool update_requireds = true,
+                          bool run_find_all_arrivals = true) const;
 
     // Fast sizing-only incremental update: re-estimates Steiner RC ONLY on
     // geometry-changed nets (when width changed or neighbors shifted), marks
@@ -156,7 +158,8 @@ class LocalConeEvaluator {
     // Restore original GR (or Steiner) parasitics on the supplied live nets
     // and run live incremental OpenSTA.
     void restoreOriginalNets(const std::vector<odb::dbNet*>& nets,
-                             bool update_requireds = true) const;
+                             bool update_requireds = true,
+                             bool run_find_all_arrivals = true) const;
 
     // Measure live global + local cone setup/hold timing and local DRV ratios.
     LocalConeMetrics
@@ -176,9 +179,9 @@ class LocalConeEvaluator {
 
     // Fast O(cone) forward-arrival + local-DRV measurement against a frozen
     // boundary snapshot (never calls full-chip findRequireds()).
-    LocalConeMetrics
-    measureFrozenCone(const FrozenConeBoundary& boundary,
-                      const std::vector<odb::dbNet*>& local_nets) const;
+    LocalConeMetrics measureFrozenCone(const FrozenConeBoundary& boundary,
+                                       const std::vector<odb::dbNet*>& local_nets,
+                                       bool collect_hold = false) const;
 
     // Helper: delete OpenSTA parasitic network & reduced PiElmore for a net.
     void deleteNetParasitics(odb::dbNet* net) const;
@@ -246,7 +249,8 @@ class LocalConeEvaluator::TrialScope {
     // Legalize pending moves and refresh Steiner RC + live STA on all tracked
     // nets plus any extra_nets.
     void refreshLocal(const std::vector<odb::dbNet*>& extra_nets = {},
-                      bool update_requireds = true);
+                      bool update_requireds = true,
+                      bool run_find_all_arrivals = true);
 
     // Measure live cone metrics across watched pins and all live tracked nets.
     LocalConeMetrics
@@ -255,9 +259,9 @@ class LocalConeEvaluator::TrialScope {
             const std::vector<odb::dbNet*>& extra_nets = {}) const;
 
     // Fast O(cone) measurement against a frozen 2-hop boundary snapshot.
-    LocalConeMetrics
-    measureFrozen(const FrozenConeBoundary& boundary,
-                  const std::vector<odb::dbNet*>& extra_nets = {}) const;
+    LocalConeMetrics measureFrozen(const FrozenConeBoundary& boundary,
+                                   const std::vector<odb::dbNet*>& extra_nets = {},
+                                   bool collect_hold = false) const;
 
     // Run 2-pass exact-STA 1-hop coordinate sizing (Pass 1: local DRV/slew
     // clearance; Pass 2: iterative upsize/VT/sibling-downsize timing polish)
@@ -287,7 +291,8 @@ class LocalConeEvaluator::TrialScope {
     // Atomically undo all OpenDB + Abacus edits, delete temporary created-net
     // parasitics, restore original GR/Steiner RC on pre-existing nets, refresh
     // live STA back to the exact pre-trial state, and unpause GR observers.
-    void rollback(bool update_requireds = true);
+    void rollback(bool update_requireds = true,
+                  bool run_find_all_arrivals = true);
 
     bool active() const { return active_; }
 

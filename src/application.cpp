@@ -940,6 +940,7 @@ class ApplicationFlow {
         }
         case Stage::ConeOpt: {
             ConeOptOptions cone_options;
+            cone_options.wns_vg_hold_roi = options.repair.wns_vg_hold_roi;
             cone_options.common = options.repair.common;
             cone_options.side_load_slack_margin =
                 options.repair.common.load_downsize_slack_margin;
@@ -957,6 +958,19 @@ class ApplicationFlow {
                     session.refreshTimingOnly();
                 };
             }
+            session.resetRefreshProfile();
+            cone_runtime.incremental_refresh =
+                [this](bool update_arrivals, bool update_requireds,
+                       bool check_supplies) {
+                    session.refreshIncremental(update_arrivals, update_requireds,
+                                               check_supplies);
+                };
+            cone_runtime.reconnect_supplies = [this]() {
+                session.reconnectSupplies();
+            };
+            cone_runtime.refresh_profile_summary = [this]() {
+                return session.formatRefreshProfile();
+            };
             cone_runtime.authoritative_refresh = [this]() {
                 if (options.inputs.global_routing &&
                     !session.hasExtractedParasitics()) {

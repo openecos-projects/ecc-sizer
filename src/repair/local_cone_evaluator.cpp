@@ -259,7 +259,7 @@ void LocalConeEvaluator::markNetsDirtyForGr(
 
 void LocalConeEvaluator::refreshLocalNets(
     const std::vector<odb::dbNet*>& nets, bool topology_changed,
-    bool update_requireds) const {
+    bool update_requireds, bool run_find_all_arrivals) const {
     if (!sta_) {
         return;
     }
@@ -288,7 +288,9 @@ void LocalConeEvaluator::refreshLocalNets(
         fallback_refresh_();
         return;
     }
-    sta_->updateTiming(false);
+    if (run_find_all_arrivals || update_requireds) {
+        sta_->updateTiming(false);
+    }
     if (update_requireds) {
         sta_->findRequireds();
     }
@@ -340,7 +342,8 @@ void LocalConeEvaluator::refreshLocalSizing(
 }
 
 void LocalConeEvaluator::restoreOriginalNets(
-    const std::vector<odb::dbNet*>& nets, bool update_requireds) const {
+    const std::vector<odb::dbNet*>& nets, bool update_requireds,
+    bool run_find_all_arrivals) const {
     if (!sta_) {
         return;
     }
@@ -377,7 +380,9 @@ void LocalConeEvaluator::restoreOriginalNets(
         fallback_refresh_();
         return;
     }
-    sta_->updateTiming(false);
+    if (run_find_all_arrivals || update_requireds) {
+        sta_->updateTiming(false);
+    }
     if (update_requireds) {
         sta_->findRequireds();
     }
@@ -760,9 +765,10 @@ FrozenConeBoundary LocalConeEvaluator::snapshotConeBoundary(
     return out;
 }
 
-LocalConeMetrics LocalConeEvaluator::measureFrozenCone(
-    const FrozenConeBoundary& boundary,
-    const std::vector<odb::dbNet*>& local_nets) const {
+LocalConeMetrics
+LocalConeEvaluator::measureFrozenCone(const FrozenConeBoundary& boundary,
+                                      const std::vector<odb::dbNet*>& local_nets,
+                                      bool collect_hold) const {
     LocalConeMetrics m;
     if (!sta_ || !sta_->graph()) {
         return m;
@@ -858,7 +864,10 @@ LocalConeMetrics LocalConeEvaluator::measureFrozenCone(
 
     float cone_hold_worst = std::numeric_limits<float>::infinity();
     for (const auto& pr : boundary.pins) {
+        float pin_hold = std::numeric_limits<float>::infinity();
         if (!pr.vertex) {
+            if (collect_hold)
+                m.hold_at_boundary.push_back(pin_hold);
             continue;
         }
         const float setup_s = evalSetupPin(pr);
@@ -873,9 +882,8 @@ LocalConeMetrics LocalConeEvaluator::measureFrozenCone(
                 pr.vertex, sta::RiseFallBoth::rise(), scenes,
                 sta::MinMax::min()));
             if (std::isfinite(ar_min) && std::abs(ar_min) < 1.0e18f) {
-                cone_hold_worst = std::min(
-                    cone_hold_worst,
-                    pr.orig_slk_min_r + (ar_min - pr.orig_arr_min_r));
+                pin_hold = std::min(pin_hold,
+                                    pr.orig_slk_min_r + (ar_min - pr.orig_arr_min_r));
             }
         }
         if (std::isfinite(pr.orig_slk_min_f)) {
@@ -883,11 +891,13 @@ LocalConeMetrics LocalConeEvaluator::measureFrozenCone(
                 pr.vertex, sta::RiseFallBoth::fall(), scenes,
                 sta::MinMax::min()));
             if (std::isfinite(af_min) && std::abs(af_min) < 1.0e18f) {
-                cone_hold_worst = std::min(
-                    cone_hold_worst,
-                    pr.orig_slk_min_f + (af_min - pr.orig_arr_min_f));
+                pin_hold = std::min(pin_hold,
+                                    pr.orig_slk_min_f + (af_min - pr.orig_arr_min_f));
             }
         }
+        cone_hold_worst = std::min(cone_hold_worst, pin_hold);
+        if (collect_hold)
+            m.hold_at_boundary.push_back(pin_hold);
     }
     if (!std::isfinite(m.cone_worst_slack)) {
         m.cone_worst_slack = boundary.ref_global_wns;
@@ -1110,13 +1120,15 @@ std::vector<odb::dbNet*> LocalConeEvaluator::TrialScope::collectLiveTrackedNets(
 }
 
 void LocalConeEvaluator::TrialScope::refreshLocal(
-    const std::vector<odb::dbNet*>& extra_nets, bool update_requireds) {
+    const std::vector<odb::dbNet*>& extra_nets, bool update_requireds,
+    bool run_find_all_arrivals) {
     legalizePending();
     for (auto* net : extra_nets) {
         trackOriginalNet(net);
     }
     eval_.refreshLocalNets(collectLiveTrackedNets(extra_nets),
-                           /*topology_changed=*/true, update_requireds);
+                           /*topology_changed=*/true, update_requireds,
+                           run_find_all_arrivals);
 }
 
 LocalConeMetrics LocalConeEvaluator::TrialScope::measure(
@@ -1128,10 +1140,10 @@ LocalConeMetrics LocalConeEvaluator::TrialScope::measure(
 }
 
 LocalConeMetrics LocalConeEvaluator::TrialScope::measureFrozen(
-    const FrozenConeBoundary& boundary,
-    const std::vector<odb::dbNet*>& extra_nets) const {
-    return eval_.measureFrozenCone(boundary,
-                                   collectLiveTrackedNets(extra_nets));
+    const FrozenConeBoundary& boundary, const std::vector<odb::dbNet*>& extra_nets,
+    bool collect_hold) const {
+    return eval_.measureFrozenCone(boundary, collectLiveTrackedNets(extra_nets),
+                                   collect_hold);
 }
 
 LocalTuneStats LocalConeEvaluator::TrialScope::tuneNeighborhood(
@@ -2121,7 +2133,8 @@ std::vector<odb::dbNet*> LocalConeEvaluator::TrialScope::commit() {
     return dirty_nets;
 }
 
-void LocalConeEvaluator::TrialScope::rollback(bool update_requireds) {
+void LocalConeEvaluator::TrialScope::rollback(bool update_requireds,
+                                              bool run_find_all_arrivals) {
     if (!active_) {
         return;
     }
@@ -2154,7 +2167,8 @@ void LocalConeEvaluator::TrialScope::rollback(bool update_requireds) {
             live_orig_nets.push_back(net);
         }
     }
-    eval_.restoreOriginalNets(live_orig_nets, update_requireds);
+    eval_.restoreOriginalNets(live_orig_nets, update_requireds,
+                              run_find_all_arrivals);
 
     active_ = false;
     if (paused_ && eval_.set_local_eval_paused_) {

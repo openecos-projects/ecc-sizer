@@ -3,6 +3,7 @@
 // executable compiles this TU. Link its definitions instead of the archive member.
 #include "repair/repeater_tree_opt.cpp"
 #include "candidate_tree_audit.h"
+#include "repair/hold_price.h"
 
 namespace ecc::audit {
 namespace {
@@ -21,7 +22,7 @@ struct TreeContext {
 std::vector<TreeCandidate> treeCandidates(odb::dbBlock* b, sta::dbSta* sta,
                                           est::EstimateParasitics* ep,
                                           RepairCommonOptions common,
-                                          DesignConstraints guards) {
+                                          DesignConstraints guards, double* frozen_hold_price_ps) {
     auto ctx = std::make_shared<TreeContext>(b, sta, ep, common, guards);
     auto tr = RepeaterTreeOpt::extractTree(b->findNet("q"), sta, ctx->analysis, guards);
     if (!tr)
@@ -57,7 +58,7 @@ std::vector<TreeCandidate> treeCandidates(odb::dbBlock* b, sta::dbSta* sta,
         auto key = name + "#" + std::to_string(result.size()) +
                    "#nodes=" + std::to_string(c.plan.nodes.size());
         result.push_back(
-            {name, key, [ctx, t, c, lib](double& frozen_ps) mutable {
+            {name, key, [ctx, t, c, lib, frozen_hold_price_ps](double& frozen_ps) mutable {
                  auto& e = ctx->evaluator;
                  std::vector<odb::dbITerm*> pins;
                  for (auto& leaf : t.leaves)
@@ -71,7 +72,7 @@ std::vector<TreeCandidate> treeCandidates(odb::dbBlock* b, sta::dbSta* sta,
                              inputs.push_back(p->getNet());
                  auto bound =
                      e.snapshotConeBoundary(pins, {}, inputs, true, t.root_inst);
-                 auto before = e.measureFrozenCone(bound, nets);
+                 auto before = e.measureFrozenCone(bound, nets, frozen_hold_price_ps != nullptr);
                  LocalConeEvaluator::TrialScope trial(e, nets);
                  std::vector<odb::dbInst*> reps;
                  bool ok;
@@ -93,9 +94,12 @@ std::vector<TreeCandidate> treeCandidates(odb::dbBlock* b, sta::dbSta* sta,
                  trial.refreshLocal({}, false);
                  if (analyticSizeRepeaterTree(t, reps, trial, e, lib, true))
                      trial.refreshLocal({}, false);
-                 frozen_ps = (trial.measureFrozen(bound).cone_worst_slack -
-                              before.cone_worst_slack) *
-                             1e12;
+                 auto after = trial.measureFrozen(bound, {}, frozen_hold_price_ps != nullptr);
+                 frozen_ps = (after.cone_worst_slack - before.cone_worst_slack) * 1e12;
+                 if (frozen_hold_price_ps)
+                     *frozen_hold_price_ps = detail::vgHoldPrice(
+                         before.hold_at_boundary, after.hold_at_boundary,
+                         ctx->analysis.techScale().d_fo4) * 1e12;
                  if (c.kind == TopologyKind::InPlacePolaritySwap) {
                      auto* n = e.sta()->getDbNetwork();
                      for (auto* old : t.internal_repeaters)

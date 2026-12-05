@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "sensitivity_fixture.h"
 #include "candidate_tree_audit.h"
+#include "repair/hold_price.h"
 #include <cstdlib>
 #include <functional>
 #include <iomanip>
@@ -441,6 +442,97 @@ TEST_F(CandidateProbeTest, IndependentPlacementSta) {
     ASSERT_EQ(which, "list");
 }
 
+// Each process evaluates exactly one candidate from a fresh copy of the input.
+TEST_F(CandidateProbeTest, IndependentTreeRoiPolicy) {
+    const char* fixture = std::getenv("ECC_ROI_TREE");
+    if (!fixture)
+        GTEST_SKIP() << "Run scripts/audit_tree_roi.py";
+    ASSERT_NO_FATAL_FAILURE(input(fixture));
+    auto* sta = sta_.get();
+    auto* sdc = sta->cmdMode()->sdc();
+    std::vector<sta::Pin*> ports;
+    for (auto* port : block_->getBTerms())
+        if (port->getIoType() == odb::dbIoType::OUTPUT)
+            ports.push_back(db_network_->dbToSta(port));
+    ASSERT_FALSE(ports.empty());
+    auto setMin = [&](sta::Pin* pin, float value) {
+        sta->setOutputDelay(pin, sta::RiseFallBoth::riseFall(), sdc->findClock("clk"),
+                            sta::RiseFall::rise(), nullptr, false, false,
+                            sta::MinMaxAll::min(), false, value, sdc);
+    };
+    auto holdSlacks = [&] {
+        std::vector<float> slacks;
+        for (auto* pin : ports)
+            slacks.push_back(sta->slack(pin, sta::RiseFallBoth::riseFall(),
+                                        sta->scenes(), sta::MinMax::min()));
+        return slacks;
+    };
+    // Place each observed output at the requested initial hold slack.
+    for (auto* pin : ports)
+        setMin(pin, 0);
+    refreshTiming();
+    const auto at_zero = holdSlacks();
+    const char* profile = std::getenv("ECC_ROI_PROFILE");
+    const char* index = std::getenv("ECC_ROI_INDEX");
+    ASSERT_NE(profile, nullptr);
+    ASSERT_NE(index, nullptr);
+    const std::string mode(profile);
+    ASSERT_TRUE(mode == "ample" || mode == "tight" || mode == "one_tight");
+    std::vector<double> reserves;
+    const auto* critical_port = db_network_->dbToSta(block_->findBTerm(watched.c_str()));
+    for (size_t i = 0; i < ports.size(); ++i) {
+        const bool tight = mode == "tight" ||
+                           (mode == "one_tight" && ports[i] == critical_port);
+        reserves.push_back(tight ? 1.0 : (mode == "one_tight" ? 600.0 : 60.0));
+        setMin(ports[i], reserves.back() / ps - at_zero[i]);
+    }
+    refreshTiming();
+    auto hold_before = holdSlacks();
+    for (size_t i = 0; i < ports.size(); ++i)
+        ASSERT_NEAR(hold_before[i] * ps, reserves[i], 0.1);
+    DesignAnalysis analysis(block_, sta, common, runtime_.constraints);
+    const auto& scale = analysis.techScale();
+    auto netlistCost = [&] {
+        double cost = 0;
+        for (auto* inst : block_->getInsts()) {
+            auto* master = inst->getMaster();
+            cost += 0.25 * ecc::detail::area(master) / scale.a_typ_dbu2 +
+                    0.06 * DesignAnalysis::cellLeakage(db_network_->libertyCell(
+                               db_network_->dbToSta(master))) / scale.l_typ_w;
+        }
+        return cost;
+    };
+    double frozen_hold = 0;
+    auto candidates = ecc::audit::treeCandidates(block_, sta, &ep_, common,
+                                                  runtime_.constraints, &frozen_hold);
+    const int pick = std::stoi(index);
+    if (pick < 0) {
+        std::cout << "TREE_COUNT " << candidates.size() << '\n';
+        return;
+    }
+    ASSERT_LT(static_cast<size_t>(pick), candidates.size());
+    const auto before = measure();
+    const double original_cost = netlistCost();
+    auto& candidate = candidates.at(pick);
+    double frozen_setup = 0;
+    ecc::EcoTransaction tx(block_);
+    ASSERT_TRUE(candidate.apply(frozen_setup));
+    const double denominator = ecc::detail::costDenominator(netlistCost() - original_cost);
+    tx.commit();
+    ecc::legalizeRepairPlacement(block_, &dp_);
+    refreshTiming();
+    dp_.checkPlacement(false);
+    db_network_->checkAxioms();
+    auto after = measure();
+    double actual_hold = ecc::detail::vgHoldPrice(hold_before, holdSlacks(), scale.d_fo4) * ps;
+    std::cout << std::setprecision(12) << "TREE_ROI\t" << candidate.key << '\t'
+              << denominator << '\t' << frozen_setup << '\t' << frozen_hold << '\t'
+              << after[1] - before[1] << '\t' << actual_hold;
+    for (int i : {2,3,4,5,6,7,8})
+        std::cout << '\t' << after[i] - before[i];
+    std::cout << '\n';
+}
+
 // These reference cuts come from independent enumeration, not from probe scores.
 // Fixture-specific numerical tolerances are 0.1 ps and 0.001 um^2.
 struct ReferenceCut {
@@ -489,6 +581,103 @@ INSTANTIATE_TEST_SUITE_P(
 // Use the highest predicted candidate on the target net. Better future solutions
 // pass without having to reproduce the old master names, score, or search order.
 class ProductionCandidateTest : public CandidateProbeTest {};
+// Compare the two decoded plans, including full re-estimation after legal placement,
+// at two real min-delay constraints. Reuse only baseline nets/pins across trials.
+TEST_F(ProductionCandidateTest, VgPairTradesHoldHeadroomForSetup) {
+    ASSERT_NO_FATAL_FAILURE(input("wire"));
+    auto* sta = sta_.get();
+    auto* sdc = sta->cmdMode()->sdc();
+    auto* root = block_->findNet("n");
+    for (bool tight : {false, true}) {
+        if (tight) {
+            for (int i = 0; i < 4; ++i) {
+                auto* pin = db_network_->dbToSta(
+                    block_->findBTerm(("y" + std::to_string(i)).c_str()));
+                sta->setOutputDelay(pin, sta::RiseFallBoth::riseFall(),
+                                    sdc->findClock("clk"), sta::RiseFall::rise(),
+                                    nullptr, false, false, sta::MinMaxAll::min(), false,
+                                    -55e-12f, sdc);
+            }
+            refreshTiming();
+        }
+        DesignAnalysis analysis(block_, sta, common, runtime_.constraints);
+        CellCandidates cells(analysis, sta, common);
+        ecc::DesignMetrics dm;
+        auto states = analysis.analyze(dm, true);
+        std::unordered_map<odb::dbNet*, const NetState*> nets;
+        std::unordered_map<odb::dbInst*, const NetState*> drivers;
+        for (const auto& st : states) {
+            nets[st.net] = &st;
+            if (st.driver)
+                drivers[st.driver->getInst()] = &st;
+        }
+        ASSERT_TRUE(nets.contains(root));
+        const auto plans = ops::probeVgRebufferMoves(
+            analysis, cells, sta, &resizer_, *nets.at(root), nets, drivers,
+            [](odb::dbObject*, float s) { return s; }, common, -ecc::detail::kInf, 10,
+            nullptr, true);
+        ASSERT_EQ(plans.size(), 2u);
+        ASSERT_FALSE(plans[1].has_driver_resize);
+        ASSERT_EQ(plans[1].buffer_count, 1u);
+        auto hold = [&] {
+            std::vector<float> slacks;
+            for (int i = 0; i < 4; ++i)
+                slacks.push_back(sta->slack(db_network_->dbToSta(block_->findBTerm(
+                                                ("y" + std::to_string(i)).c_str())),
+                                            sta::RiseFallBoth::riseFall(),
+                                            sta->scenes(), sta::MinMax::min()));
+            return slacks;
+        };
+        auto before = measure();
+        auto original = hold();
+        ecc::LocalConeEvaluator local(block_, sta, &analysis, &cells, nullptr, &ep_,
+                                      &common);
+        std::vector<odb::dbITerm*> sinks;
+        for (auto* it : root->getITerms())
+            if (it->getIoType() == odb::dbIoType::INPUT)
+                sinks.push_back(it);
+        double roi[2], frozen_roi[2];
+        for (unsigned i = 0; i < 2; ++i) {
+            auto boundary = local.snapshotConeBoundary(sinks, {});
+            auto local_before = local.measureFrozenCone(boundary, {root}, true);
+            ASSERT_EQ(local_before.hold_at_boundary.size(), sinks.size());
+            ecc::EcoTransaction tx(block_);
+            auto edit = ecc::applyBufferTree(plans[i].plan);
+            ASSERT_EQ(edit.insertions.size(), plans[i].buffer_count);
+            ecc::legalizeRepairPlacement(block_, &dp_);
+            refreshTiming();
+            auto after = measure();
+            const auto& scale = analysis.techScale();
+            const double cost =
+                ecc::detail::vgHoldPrice(original, hold(), scale.d_fo4) * ps;
+            const double norm_cost = 0.25 * plans[i].added_area / scale.a_typ_dbu2 +
+                                     0.06 * plans[i].added_leakage / scale.l_typ_w;
+            roi[i] = ecc::detail::vgNetRoi(after[1] - before[1], cost, norm_cost, 1.0);
+            const auto local_after = local.measureFrozenCone(boundary, {root}, true);
+            auto frozen_cost = ecc::detail::vgHoldPrice(local_before.hold_at_boundary,
+                                                        local_after.hold_at_boundary,
+                                                        scale.d_fo4) * ps;
+            auto frozen_gain = (local_after.cone_worst_slack -
+                                local_before.cone_worst_slack) * ps;
+            frozen_roi[i] = ecc::detail::vgNetRoi(frozen_gain, frozen_cost, norm_cost, 1.0);
+            std::cout << "VG_CHECK tight=" << tight << " index=" << i
+                      << " before_hold=" << before[3] << " after_hold=" << after[3]
+                      << " probe=" << plans[i].active_slack_gain * ps
+                      << " frozen_gain=" << frozen_gain << " frozen_cost=" << frozen_cost
+                      << " frozen_roi=" << frozen_roi[i]
+                      << " setup=" << after[1] - before[1] << " cost=" << cost
+                      << " roi=" << roi[i] << '\n';
+            EXPECT_GT(after[1] - before[1], 18.9);
+            tx.rollback();
+            refreshTiming();
+            EXPECT_NEAR(measure()[1], before[1], 0.1);
+            EXPECT_NEAR(measure()[3], before[3], 0.1);
+        }
+        EXPECT_GT(roi[tight], roi[!tight]);
+        EXPECT_GT(frozen_roi[tight], frozen_roi[!tight]);
+    }
+}
+
 TEST_F(ProductionCandidateTest, ChainResizeUnderAreaBudget) {
     ASSERT_NO_FATAL_FAILURE(input("chain"));
     collect();
