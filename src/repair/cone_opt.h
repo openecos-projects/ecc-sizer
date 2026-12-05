@@ -107,12 +107,16 @@ struct ConeOptRuntime : RepairRuntime {
     std::function<void(std::unordered_set<uint32_t>&,
                        std::unordered_set<uint32_t>&)>
         drain_dirty_analysis_ids;
+    // Right-side site padding propagated to IncrementalAbacus so live ECO
+    // legalization preserves the same inter-cell spacing as DreamPlace.
+    unsigned dp_padding = 0;
 };
 
 struct ConeOptResult {
     bool ok = false;
     bool converged = false;
     bool final_legalized = false;
+    unsigned final_legalized_pad_sites = 0;
     bool legalize_rolled_back = false;
     std::string message;
 

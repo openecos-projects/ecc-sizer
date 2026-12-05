@@ -799,6 +799,7 @@ class ApplicationFlow {
     void execute(Stage stage, size_t stage_index) {
         if (stage != Stage::Legalize) {
             last_cone_opt_legalized_ = false;
+            last_cone_opt_pad_sites_ = 0;
         }
         switch (stage) {
         case Stage::Drv:
@@ -817,7 +818,8 @@ class ApplicationFlow {
             std::unordered_map<uint32_t, odb::dbMaster*> orig_masters;
             const bool use_inc_abacus =
                 gr_mode && was_gr_clean && !preplace &&
-                fwd_abacus.init(block, runtime.constraints.excluded_instances);
+                fwd_abacus.init(block, runtime.constraints.excluded_instances,
+                                options.dp_padding);
             if (use_inc_abacus) {
                 orig_masters.reserve(block->getInsts().size());
                 for (auto* inst : block->getInsts()) {
@@ -1012,11 +1014,13 @@ class ApplicationFlow {
                        std::unordered_set<uint32_t>& inst_ids) {
                     session.drainDirtyAnalysisIds(net_ids, inst_ids);
                 };
+            cone_runtime.dp_padding = options.dp_padding;
             const auto cone_result =
                 ConeOptRepairer::run(block, sta, refresh,
                                      session.design().getResizer(), cone_options,
                                      cone_runtime);
             last_cone_opt_legalized_ = cone_result.final_legalized;
+            last_cone_opt_pad_sites_ = cone_result.final_legalized_pad_sites;
             report("cone-opt", cone_result);
             break;
         }
@@ -1047,7 +1051,9 @@ class ApplicationFlow {
             rec_opts.common = options.repair.common;
             rec_opts.recover_vt_leakage = true;
             IncrementalAbacus rec_ab;
-            const bool ab_ok = rec_ab.init(block);
+            const bool ab_ok = rec_ab.init(
+                block, runtime.constraints.excluded_instances,
+                options.dp_padding);
             AreaRecoveryRuntime rec_rt;
             rec_rt.base = runtime;
             rec_rt.abacus = ab_ok ? &rec_ab : nullptr;
@@ -1102,7 +1108,8 @@ class ApplicationFlow {
             std::unordered_map<uint32_t, std::pair<std::string, int>> pre_insts;
             const bool use_inc_abacus =
                 gr_mode && !preplace &&
-                ord_abacus.init(block, runtime.constraints.excluded_instances);
+                ord_abacus.init(block, runtime.constraints.excluded_instances,
+                                options.dp_padding);
             if (use_inc_abacus) {
                 pre_insts.reserve(block->getInsts().size());
                 for (auto* inst : block->getInsts()) {
@@ -1254,18 +1261,29 @@ class ApplicationFlow {
             bool moved = false;
             bool already_legal = false;
             if (last_cone_opt_legalized_) {
+                const unsigned pad_done = last_cone_opt_pad_sites_;
                 last_cone_opt_legalized_ = false;
-                try {
-                    session.design().getOpendp()->checkPlacement(false);
-                    already_legal = true;
+                last_cone_opt_pad_sites_ = 0;
+                if (pad_done >= options.dp_padding) {
+                    try {
+                        session.design().getOpendp()->checkPlacement(false);
+                        already_legal = true;
+                        spdlog::info(
+                            "Legalize: cone-opt incremental Abacus placement "
+                            "(right_pad={} sites) passed check_placement; "
+                            "skipping full re-legalization",
+                            pad_done);
+                    } catch (const std::exception& err) {
+                        spdlog::warn(
+                            "Legalize: cone-opt incremental check_placement failed ({}); "
+                            "falling back to full legalizer",
+                            err.what());
+                    }
+                } else {
                     spdlog::info(
-                        "Legalize: cone-opt incremental Abacus placement passed "
-                        "check_placement; skipping full re-legalization");
-                } catch (const std::exception& err) {
-                    spdlog::warn(
-                        "Legalize: cone-opt incremental check_placement failed ({}); "
-                        "falling back to full legalizer",
-                        err.what());
+                        "Legalize: cone-opt adapted right_pad={} < requested "
+                        "dp_padding={}; running full legalizer",
+                        pad_done, options.dp_padding);
                 }
             }
             if (!already_legal) {
@@ -1321,6 +1339,7 @@ class ApplicationFlow {
     float limit = 0;
     bool has_limit = false;
     bool last_cone_opt_legalized_ = false;
+    unsigned last_cone_opt_pad_sites_ = 0;
     const bool preplace;
     const std::function<void()> refresh, placeAndRefresh, placeAndFullRefresh;
 };

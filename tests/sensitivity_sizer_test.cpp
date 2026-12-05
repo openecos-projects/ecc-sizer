@@ -2958,4 +2958,113 @@ endmodule
     }
 }
 
+TEST_F(SensitivitySizerTest,
+       IncrementalAbacusRightPaddingPreservesGapsAndAdaptsDenseLayout) {
+    const std::string verilog = R"(
+module top(
+    input a,
+    output y0,
+    output y1,
+    output y2
+);
+  wire n0, n1;
+  BUF_X1 u0 (.A(a), .Z(n0));
+  BUF_X1 u1 (.A(n0), .Z(n1));
+  BUF_X1 u2 (.A(n1), .Z(y0));
+  BUF_X1 u3 (.A(a), .Z(y1));
+  BUF_X1 u4 (.A(n0), .Z(y2));
+endmodule
+)";
+    readInlineVerilog("inc_abacus_pad", verilog);
+
+    auto* site = lib_->findMaster("BUF_X1")->getSite();
+    const int sw = static_cast<int>(site->getWidth());
+    auto* u0 = block_->findInst("u0");
+    auto* u1 = block_->findInst("u1");
+    auto* u2 = block_->findInst("u2");
+    auto* u3 = block_->findInst("u3");
+    auto* u4 = block_->findInst("u4");
+    ASSERT_NE(u0, nullptr);
+    const int w1 = static_cast<int>(u0->getMaster()->getWidth());
+
+    // Start with all 5 cells packed tightly on row 0 (0-site gap).
+    odb::dbInst* cells[5] = {u0, u1, u2, u3, u4};
+    for (int i = 0; i < 5; ++i) {
+        cells[i]->setOrient(odb::dbOrientType::R0);
+        cells[i]->setLocation(i * w1, 0);
+        cells[i]->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+    }
+
+    auto verifyMinRightGap = [&](int min_gap_dbu) {
+        std::map<int, std::vector<odb::dbInst*>> by_row;
+        for (auto* inst : block_->getInsts()) {
+            if (!inst->getMaster()->isCore()) {
+                continue;
+            }
+            int x = 0, y = 0;
+            inst->getLocation(x, y);
+            by_row[y].push_back(inst);
+        }
+        for (auto& [y, row_insts] : by_row) {
+            std::sort(row_insts.begin(), row_insts.end(),
+                      [](odb::dbInst* a, odb::dbInst* b) {
+                          int ax = 0, ay = 0, bx = 0, by = 0;
+                          a->getLocation(ax, ay);
+                          b->getLocation(bx, by);
+                          return ax < bx;
+                      });
+            for (size_t i = 0; i + 1 < row_insts.size(); ++i) {
+                int ax = 0, ay = 0, bx = 0, by = 0;
+                row_insts[i]->getLocation(ax, ay);
+                row_insts[i + 1]->getLocation(bx, by);
+                const int aw =
+                    static_cast<int>(row_insts[i]->getMaster()->getWidth());
+                EXPECT_GE(bx - (ax + aw), min_gap_dbu)
+                    << "row y=" << y << " cells " << row_insts[i]->getName()
+                    << " and " << row_insts[i + 1]->getName();
+            }
+        }
+    };
+
+    ecc::IncrementalAbacus ab;
+    ASSERT_TRUE(ab.init(block_, {}, /*right_pad_sites=*/1u));
+    EXPECT_EQ(ab.rightPadSites(), 1u);
+    ab.applyPendingToDb();
+    EXPECT_TRUE(ab.verifyLegal());
+    EXPECT_NO_THROW(dp_.checkPlacement(false));
+    verifyMinRightGap(sw);
+
+    // Upsizing u1 must preserve >= 1-site right gap across all neighbors.
+    auto* buf_x8 = lib_->findMaster("BUF_X8");
+    ASSERT_NE(buf_x8, nullptr);
+    ab.beginTx();
+    {
+        ecc::EcoTransaction tx(block_);
+        u1->swapMaster(buf_x8);
+        ASSERT_TRUE(
+            ab.resizeCell(u1, static_cast<int>(buf_x8->getWidth())));
+        auto* extra = odb::dbInst::create(block_, lib_->findMaster("BUF_X2"),
+                                          "u_extra_pad");
+        ASSERT_NE(extra, nullptr);
+        extra->setLocation(0, 0);
+        extra->setPlacementStatus(odb::dbPlacementStatus::PLACED);
+        ASSERT_TRUE(ab.insertCell(extra, 0, 0));
+        ab.applyPendingToDb();
+        EXPECT_TRUE(ab.verifyLegal());
+        EXPECT_NO_THROW(dp_.checkPlacement(false));
+        verifyMinRightGap(sw);
+        tx.rollback();
+    }
+    ab.rollbackTx();
+    EXPECT_TRUE(ab.verifyLegal());
+    verifyMinRightGap(sw);
+
+    // Requesting impossibly large padding adapts gracefully down to a feasible
+    // pad without failing initialization.
+    ecc::IncrementalAbacus ab_dense;
+    ASSERT_TRUE(ab_dense.init(block_, {}, /*right_pad_sites=*/100000u));
+    EXPECT_LT(ab_dense.rightPadSites(), 100000u);
+    EXPECT_TRUE(ab_dense.verifyLegal());
+}
+
 } // namespace

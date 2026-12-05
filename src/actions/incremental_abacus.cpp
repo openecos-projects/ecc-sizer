@@ -28,10 +28,12 @@ int clampSiteX(double q_over_e, int sx_min, int sx_max, int sw) {
 
 bool IncrementalAbacus::init(
     odb::dbBlock* block,
-    const std::vector<odb::dbInst*>& protected_instances) {
+    const std::vector<odb::dbInst*>& protected_instances,
+    unsigned right_pad_sites) {
     active_ = false;
     block_ = nullptr;
     site_ = nullptr;
+    right_pad_sites_ = 0;
     subrows_.clear();
     row_to_subrows_.clear();
     cells_.clear();
@@ -277,132 +279,183 @@ bool IncrementalAbacus::init(
     max_sites_ = max_sites;
 
     // 4. Populate initial movable cells into their containing subrows.
-    cells_.reserve(movable_insts.size() + 256);
-    inst_to_id_.reserve(movable_insts.size() * 2 + 512);
-    std::vector<int> needs_reinsert;
-
+    //    When right_pad_sites > 0, enforce uniform single-sided right padding
+    //    on every movable cell (automatically stepping down to 0 if an
+    //    ultra-dense block cannot accommodate uniform padding).
+    long long total_subrow_cap = 0;
+    for (const auto& sr : subrows_) {
+        total_subrow_cap += std::max(0, sr.sx_max - sr.sx_min);
+    }
+    long long total_raw_sw = 0;
     for (auto* inst : movable_insts) {
-        int ix = 0, iy = 0;
-        inst->getLocation(ix, iy);
-        const int sw = static_cast<int>(inst->getMaster()->getWidth()) / site_w_;
-        const int tsx = static_cast<int>(
-            std::llround(double(ix - base_x_) / double(site_w_)));
-        const int trow = std::clamp(
-            static_cast<int>(
-                std::llround(double(iy - base_y_) / double(site_h_))),
-            0, num_rows_ - 1);
+        total_raw_sw += static_cast<int>(inst->getMaster()->getWidth()) / site_w_;
+    }
+    int max_try_pad = static_cast<int>(right_pad_sites);
+    while (max_try_pad > 0 &&
+           total_raw_sw +
+                   static_cast<long long>(movable_insts.size()) * max_try_pad >
+               total_subrow_cap) {
+        --max_try_pad;
+    }
 
-        const int cid = static_cast<int>(cells_.size());
-        CellRec rec;
-        rec.inst = inst;
-        rec.name = inst->getName();
-        rec.target_sx = tsx;
-        rec.target_row = trow;
-        rec.sw = sw;
-        rec.cur_subrow = -1;
-        rec.cur_sx = tsx;
-        rec.alive = true;
-        cells_.push_back(rec);
-        inst_to_id_.emplace(inst, cid);
+    for (int eff_pad = max_try_pad; eff_pad >= 0; --eff_pad) {
+        right_pad_sites_ = eff_pad;
+        cells_.clear();
+        inst_to_id_.clear();
+        pending_cells_.clear();
+        pending_rebind_.clear();
+        tx_stack_.clear();
+        overflow_failed_ = false;
+        total_moved_cells_ = 0;
+        max_disp_dbu_ = 0.0;
+        for (auto& sr : subrows_) {
+            sr.cells.clear();
+            sr.clusters.clear();
+            sr.used_sites = 0;
+        }
 
-        // Try exact containing subrow on trow:
-        const bool exact_y = (iy == base_y_ + trow * site_h_);
-        const bool exact_x = ((ix - base_x_) % site_w_ == 0);
-        int matched_sr = -1;
-        if (exact_y && exact_x) {
-            for (int sr_id : row_to_subrows_[trow]) {
-                const auto& sr = subrows_[sr_id];
-                if (tsx >= sr.sx_min && tsx + sw <= sr.sx_max) {
-                    matched_sr = sr_id;
+        cells_.reserve(movable_insts.size() + 256);
+        inst_to_id_.reserve(movable_insts.size() * 2 + 512);
+        std::vector<int> needs_reinsert;
+
+        for (auto* inst : movable_insts) {
+            int ix = 0, iy = 0;
+            inst->getLocation(ix, iy);
+            const int sw =
+                static_cast<int>(inst->getMaster()->getWidth()) / site_w_ +
+                right_pad_sites_;
+            const int tsx = static_cast<int>(
+                std::llround(double(ix - base_x_) / double(site_w_)));
+            const int trow = std::clamp(
+                static_cast<int>(
+                    std::llround(double(iy - base_y_) / double(site_h_))),
+                0, num_rows_ - 1);
+
+            const int cid = static_cast<int>(cells_.size());
+            CellRec rec;
+            rec.inst = inst;
+            rec.name = inst->getName();
+            rec.target_sx = tsx;
+            rec.target_row = trow;
+            rec.sw = sw;
+            rec.cur_subrow = -1;
+            rec.cur_sx = tsx;
+            rec.alive = true;
+            cells_.push_back(rec);
+            inst_to_id_.emplace(inst, cid);
+
+            // Try exact containing subrow on trow:
+            const bool exact_y = (iy == base_y_ + trow * site_h_);
+            const bool exact_x = ((ix - base_x_) % site_w_ == 0);
+            int matched_sr = -1;
+            if (exact_y && exact_x) {
+                for (int sr_id : row_to_subrows_[trow]) {
+                    const auto& sr = subrows_[sr_id];
+                    if (tsx >= sr.sx_min && tsx + sw <= sr.sx_max) {
+                        matched_sr = sr_id;
+                        break;
+                    }
+                }
+            }
+            if (matched_sr >= 0 &&
+                subrows_[matched_sr].used_sites + sw <=
+                    subrows_[matched_sr].sx_max - subrows_[matched_sr].sx_min) {
+                auto& sr = subrows_[matched_sr];
+                sr.cells.push_back(cid);
+                sr.used_sites += sw;
+                cells_[cid].cur_subrow = matched_sr;
+                cells_[cid].cur_sx = tsx;
+            } else {
+                needs_reinsert.push_back(cid);
+            }
+        }
+
+        // 5. Sort cells in every subrow and build initial non-overlapping clusters.
+        for (int sr_id = 0; sr_id < static_cast<int>(subrows_.size()); ++sr_id) {
+            auto& sr = subrows_[sr_id];
+            if (sr.cells.empty()) {
+                continue;
+            }
+            std::sort(sr.cells.begin(), sr.cells.end(), [&](int a, int b) {
+                if (cells_[a].cur_sx != cells_[b].cur_sx) {
+                    return cells_[a].cur_sx < cells_[b].cur_sx;
+                }
+                return a < b;
+            });
+
+            // Fast check: already strictly legal in this subrow?
+            bool has_overlap = false;
+            int prev_end = sr.sx_min;
+            for (int cid : sr.cells) {
+                if (cells_[cid].cur_sx < prev_end ||
+                    cells_[cid].cur_sx + cells_[cid].sw > sr.sx_max) {
+                    has_overlap = true;
                     break;
                 }
+                prev_end = cells_[cid].cur_sx + cells_[cid].sw;
+            }
+            if (!has_overlap) {
+                // Preserve exact input positions as 1-cell (or touching) clusters!
+                sr.clusters.reserve(sr.cells.size());
+                for (int i = 0; i < static_cast<int>(sr.cells.size()); ++i) {
+                    const int cid = sr.cells[i];
+                    const auto& c = cells_[cid];
+                    if (!sr.clusters.empty() &&
+                        sr.clusters.back().sx + sr.clusters.back().sw ==
+                            c.cur_sx) {
+                        auto& cl = sr.clusters.back();
+                        cl.q += double(c.target_sx - cl.sw);
+                        cl.e += 1.0;
+                        cl.sw += c.sw;
+                        cl.end_idx = i + 1;
+                    } else {
+                        Cluster cl;
+                        cl.sx = c.cur_sx;
+                        cl.sw = c.sw;
+                        cl.e = 1.0;
+                        cl.q = double(c.target_sx);
+                        cl.begin_idx = i;
+                        cl.end_idx = i + 1;
+                        sr.clusters.push_back(cl);
+                    }
+                }
+            } else {
+                collapseSubrowCells(sr_id, /*record_pending=*/true);
             }
         }
-        if (matched_sr >= 0 &&
-            subrows_[matched_sr].used_sites + sw <=
-                subrows_[matched_sr].sx_max - subrows_[matched_sr].sx_min) {
-            auto& sr = subrows_[matched_sr];
-            sr.cells.push_back(cid);
-            sr.used_sites += sw;
-            cells_[cid].cur_subrow = matched_sr;
-            cells_[cid].cur_sx = tsx;
-        } else {
-            needs_reinsert.push_back(cid);
-        }
-    }
 
-    // 5. Sort cells in every subrow and build initial non-overlapping clusters.
-    for (int sr_id = 0; sr_id < static_cast<int>(subrows_.size()); ++sr_id) {
-        auto& sr = subrows_[sr_id];
-        if (sr.cells.empty()) {
-            continue;
-        }
-        std::sort(sr.cells.begin(), sr.cells.end(), [&](int a, int b) {
-            if (cells_[a].cur_sx != cells_[b].cur_sx) {
-                return cells_[a].cur_sx < cells_[b].cur_sx;
-            }
-            return a < b;
-        });
-
-        // Fast check: already strictly legal in this subrow?
-        bool has_overlap = false;
-        int prev_end = sr.sx_min;
-        for (int cid : sr.cells) {
-            if (cells_[cid].cur_sx < prev_end ||
-                cells_[cid].cur_sx + cells_[cid].sw > sr.sx_max) {
-                has_overlap = true;
+        // 6. Place any initially out-of-subrow / overflowing cells cleanly.
+        bool reinsert_ok = true;
+        for (int cid : needs_reinsert) {
+            const int best_sr = selectBestSubrow(cid, /*prefer_sparse=*/false);
+            if (best_sr < 0) {
+                reinsert_ok = false;
                 break;
             }
-            prev_end = cells_[cid].cur_sx + cells_[cid].sw;
+            placeCellInSubrow(cid, best_sr, /*is_trial=*/false,
+                              /*prefer_sparse=*/false);
         }
-        if (!has_overlap) {
-            // Preserve exact input positions as 1-cell (or touching) clusters!
-            sr.clusters.reserve(sr.cells.size());
-            for (int i = 0; i < static_cast<int>(sr.cells.size()); ++i) {
-                const int cid = sr.cells[i];
-                const auto& c = cells_[cid];
-                if (!sr.clusters.empty() &&
-                    sr.clusters.back().sx + sr.clusters.back().sw == c.cur_sx) {
-                    auto& cl = sr.clusters.back();
-                    cl.q += double(c.target_sx - cl.sw);
-                    cl.e += 1.0;
-                    cl.sw += c.sw;
-                    cl.end_idx = i + 1;
-                } else {
-                    Cluster cl;
-                    cl.sx = c.cur_sx;
-                    cl.sw = c.sw;
-                    cl.e = 1.0;
-                    cl.q = double(c.target_sx);
-                    cl.begin_idx = i;
-                    cl.end_idx = i + 1;
-                    sr.clusters.push_back(cl);
+
+        if (reinsert_ok) {
+            active_ = true;
+            if (verifyLegal()) {
+                if (right_pad_sites > 0 &&
+                    static_cast<unsigned>(right_pad_sites_) < right_pad_sites) {
+                    spdlog::info(
+                        "inc-abacus: dense layout adapted right_pad {} -> {} sites",
+                        right_pad_sites, right_pad_sites_);
                 }
+                spdlog::debug(
+                    "inc-abacus: initialized {} cells across {} subrows "
+                    "({} rows, site {}x{}, right_pad={})",
+                    cells_.size(), subrows_.size(), num_rows_, site_w_, site_h_,
+                    right_pad_sites_);
+                return true;
             }
-        } else {
-            collapseSubrowCells(sr_id, /*record_pending=*/true);
+            active_ = false;
         }
     }
-
-    // 6. Place any initially out-of-subrow / overflowing cells cleanly.
-    for (int cid : needs_reinsert) {
-        const int best_sr = selectBestSubrow(cid, /*prefer_sparse=*/false);
-        if (best_sr < 0) {
-            return false;
-        }
-        placeCellInSubrow(cid, best_sr, /*is_trial=*/false,
-                          /*prefer_sparse=*/false);
-    }
-
-    active_ = true;
-    if (!verifyLegal()) {
-        active_ = false;
-        return false;
-    }
-
-    spdlog::debug("inc-abacus: initialized {} cells across {} subrows ({} rows, site {}x{})",
-                  cells_.size(), subrows_.size(), num_rows_, site_w_, site_h_);
-    return true;
+    return false;
 }
 
 void IncrementalAbacus::flushPendingRebinds() {
@@ -932,7 +985,8 @@ bool IncrementalAbacus::insertCell(odb::dbInst* inst, int target_x_dbu,
         return moveCell(inst, target_x_dbu, target_y_dbu);
     }
 
-    const int sw = static_cast<int>(master->getWidth()) / site_w_;
+    const int sw =
+        static_cast<int>(master->getWidth()) / site_w_ + right_pad_sites_;
     const int tsx = std::clamp(
         static_cast<int>(
             std::llround(double(target_x_dbu - base_x_) / double(site_w_))),
@@ -1009,7 +1063,7 @@ bool IncrementalAbacus::resizeCell(odb::dbInst* inst, int new_width_dbu) {
         return true; // Fixed/locked or untracked cell; nothing to legalize.
     }
     const int cid = it->second;
-    const int new_sw = new_width_dbu / site_w_;
+    const int new_sw = new_width_dbu / site_w_ + right_pad_sites_;
     const int old_sw = cells_[cid].sw;
     if (new_sw == old_sw) {
         return true; // Zero-displacement!
@@ -1395,7 +1449,8 @@ bool IncrementalAbacus::findLowDensityTarget(int target_x_dbu, int target_y_dbu,
     if (!active_ || site_w_ <= 0 || site_h_ <= 0 || num_rows_ <= 0) {
         return true;
     }
-    const int sw = std::max(1, (cell_w_dbu + site_w_ - 1) / site_w_);
+    const int sw =
+        std::max(1, (cell_w_dbu + site_w_ - 1) / site_w_) + right_pad_sites_;
     const int tsx = static_cast<int>(
         std::llround(double(target_x_dbu - base_x_) / double(site_w_)));
     const int trow = std::clamp(

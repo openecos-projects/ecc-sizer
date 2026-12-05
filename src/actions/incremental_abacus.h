@@ -26,9 +26,13 @@ class IncrementalAbacus {
     // multi-row movable cells, or non-uniform rows) so callers fall back cleanly
     // to full legalizeRepairPlacement().
     bool init(odb::dbBlock* block,
-              const std::vector<odb::dbInst*>& protected_instances = {});
+              const std::vector<odb::dbInst*>& protected_instances = {},
+              unsigned right_pad_sites = 0);
 
     bool active() const { return active_; }
+    unsigned rightPadSites() const {
+        return static_cast<unsigned>(right_pad_sites_);
+    }
     int siteWidth() const { return site_w_; }
     int siteHeight() const { return site_h_; }
     int numRows() const { return num_rows_; }
@@ -172,6 +176,7 @@ class IncrementalAbacus {
     int base_y_ = 0;
     int num_rows_ = 0;
     int max_sites_ = 0;
+    int right_pad_sites_ = 0;
 
     std::vector<Subrow> subrows_;
     std::vector<std::vector<int>> row_to_subrows_;

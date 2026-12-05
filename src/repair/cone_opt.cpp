@@ -1444,7 +1444,8 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         };
         if (options.final_legalize && runtime.prepare) {
             ScopedTimer ltimer{result.legalize_ms};
-            if (inc_abacus.init(block, runtime.constraints.excluded_instances)) {
+            if (inc_abacus.init(block, runtime.constraints.excluded_instances,
+                                runtime.dp_padding)) {
                 std::vector<odb::dbInst*> init_moved;
                 if (inc_abacus.applyPendingToDb(&init_moved) > 0u) {
                     for (auto* mi : init_moved) {
@@ -6972,7 +6973,8 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             // Re-sync IncrementalAbacus after fallback prepare().
                             ScopedTimer ltimer{result.legalize_ms};
                             inc_abacus.init(
-                                block, runtime.constraints.excluded_instances);
+                                block, runtime.constraints.excluded_instances,
+                                runtime.dp_padding);
                         }
                     }
                 }
@@ -6985,6 +6987,8 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 }
                 if (abacus_legal_p1) {
                     result.final_legalized = true;
+                    result.final_legalized_pad_sites =
+                        inc_abacus.rightPadSites();
                 }
                 // Live GR guides are already legal when Pass 1 made zero
                 // displacement edits; skip redundant full GR re-route!
@@ -7738,13 +7742,15 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         if (options.final_legalize && inc_abacus.active() &&
             inc_abacus.verifyLegal()) {
             result.final_legalized = true;
+            result.final_legalized_pad_sites = inc_abacus.rightPadSites();
             const double dbu =
                 std::max(1.0, double(block->getDbUnitsPerMicron()));
             spdlog::info(
                 "ConeOpt incremental Abacus summary: moved={} cells, "
-                "max_disp={:.2f}um, legalize={:.1f}ms",
+                "max_disp={:.2f}um, right_pad={} sites, legalize={:.1f}ms",
                 inc_abacus.totalMovedCells(),
-                inc_abacus.maxDisplacementDbu() / dbu, result.legalize_ms);
+                inc_abacus.maxDisplacementDbu() / dbu,
+                inc_abacus.rightPadSites(), result.legalize_ms);
         }
 
         if (result.area_recovery_overdrive + result.area_recovery_resized +
