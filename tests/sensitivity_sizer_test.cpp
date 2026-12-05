@@ -3026,6 +3026,12 @@ endmodule
         }
     };
 
+    ecc::IncrementalAbacus ab0;
+    ASSERT_TRUE(ab0.init(block_, {}, /*right_pad_sites=*/0u));
+    const double phys_avg_util = ab0.averageSubrowUtilization();
+    const double phys_p95_util = ab0.quantileSubrowUtilization(0.95);
+    const double phys_sr_util = ab0.subrowUtilization(u0);
+
     ecc::IncrementalAbacus ab;
     ASSERT_TRUE(ab.init(block_, {}, /*right_pad_sites=*/1u));
     EXPECT_EQ(ab.rightPadSites(), 1u);
@@ -3033,6 +3039,12 @@ endmodule
     EXPECT_TRUE(ab.verifyLegal());
     EXPECT_NO_THROW(dp_.checkPlacement(false));
     verifyMinRightGap(sw);
+    // Utilization & density queries must reflect true physical cell area
+    // (never inflated by right-side padding sites).
+    EXPECT_NEAR(ab.averageSubrowUtilization(), phys_avg_util, 1e-9);
+    EXPECT_NEAR(ab.quantileSubrowUtilization(0.95), phys_p95_util, 1e-9);
+    EXPECT_NEAR(ab.subrowUtilization(u0), phys_sr_util, 1e-9);
+    EXPECT_LE(ab.localDensityAt(0, 0, 10 * w1, 2), 1.0);
 
     // Upsizing u1 must preserve >= 1-site right gap across all neighbors.
     auto* buf_x8 = lib_->findMaster("BUF_X8");

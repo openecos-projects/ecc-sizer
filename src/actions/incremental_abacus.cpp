@@ -291,10 +291,14 @@ bool IncrementalAbacus::init(
         total_raw_sw += static_cast<int>(inst->getMaster()->getWidth()) / site_w_;
     }
     int max_try_pad = static_cast<int>(right_pad_sites);
+    // Require at least 10% chip-wide padded headroom before locking uniform
+    // right-side padding during live ECO search; denser chips step down to 0
+    // here and let Stage::Legalize apply per-subrow adaptive dp_padding.
+    const long long padded_cap_budget = (total_subrow_cap * 9LL) / 10LL;
     while (max_try_pad > 0 &&
            total_raw_sw +
                    static_cast<long long>(movable_insts.size()) * max_try_pad >
-               total_subrow_cap) {
+               padded_cap_budget) {
         --max_try_pad;
     }
 
@@ -1352,7 +1356,9 @@ double IncrementalAbacus::subrowUtilization(odb::dbInst* inst) {
     }
     const auto& sr = subrows_[c.cur_subrow];
     const int cap = sr.sx_max - sr.sx_min;
-    return cap > 0 ? double(sr.used_sites) / double(cap) : 0.0;
+    const int phys_used = std::max(
+        0, sr.used_sites - static_cast<int>(sr.cells.size()) * right_pad_sites_);
+    return cap > 0 ? double(phys_used) / double(cap) : 0.0;
 }
 
 double IncrementalAbacus::averageSubrowUtilization() const {
@@ -1362,7 +1368,11 @@ double IncrementalAbacus::averageSubrowUtilization() const {
     long long used = 0;
     long long cap = 0;
     for (const auto& sr : subrows_) {
-        used += sr.used_sites;
+        const long long phys_used = std::max<long long>(
+            0LL,
+            static_cast<long long>(sr.used_sites) -
+                static_cast<long long>(sr.cells.size()) * right_pad_sites_);
+        used += phys_used;
         cap += std::max(0, sr.sx_max - sr.sx_min);
     }
     return cap > 0 ? double(used) / double(cap) : 0.0;
@@ -1377,8 +1387,11 @@ double IncrementalAbacus::quantileSubrowUtilization(double quantile) const {
     for (const auto& sr : subrows_) {
         const int cap = sr.sx_max - sr.sx_min;
         if (cap >= 8) {
+            const int phys_used = std::max(
+                0, sr.used_sites -
+                       static_cast<int>(sr.cells.size()) * right_pad_sites_);
             utils.push_back(
-                std::clamp(double(sr.used_sites) / double(cap), 0.0, 1.0));
+                std::clamp(double(phys_used) / double(cap), 0.0, 1.0));
         }
     }
     if (utils.empty()) {
@@ -1425,10 +1438,22 @@ double IncrementalAbacus::localDensityAt(int x_dbu, int y_dbu, int half_w_dbu,
                 sr.clusters.begin(), sr.clusters.end(), ov0,
                 [](const Cluster& cl, int x) { return cl.sx + cl.sw <= x; });
             for (auto jt = it; jt != sr.clusters.end() && jt->sx < ov1; ++jt) {
-                const int c0 = std::max(ov0, jt->sx);
-                const int c1 = std::min(ov1, jt->sx + jt->sw);
-                if (c1 > c0) {
-                    occ += (c1 - c0);
+                if (right_pad_sites_ == 0) {
+                    const int c0 = std::max(ov0, jt->sx);
+                    const int c1 = std::min(ov1, jt->sx + jt->sw);
+                    if (c1 > c0) {
+                        occ += (c1 - c0);
+                    }
+                } else {
+                    for (int idx = jt->begin_idx; idx < jt->end_idx; ++idx) {
+                        const auto& cell = cells_[sr.cells[idx]];
+                        const int c0 = std::max(ov0, cell.cur_sx);
+                        const int c1 = std::min(
+                            ov1, cell.cur_sx + cell.sw - right_pad_sites_);
+                        if (c1 > c0) {
+                            occ += (c1 - c0);
+                        }
+                    }
                 }
             }
         }
@@ -1504,8 +1529,11 @@ bool IncrementalAbacus::findLowDensityTarget(int target_x_dbu, int target_y_dbu,
             if (b1 - b0 < sw) {
                 continue;
             }
+            const int phys_used = std::max(
+                0, sr.used_sites -
+                       static_cast<int>(sr.cells.size()) * right_pad_sites_);
             const double sr_u =
-                sr_cap > 0 ? double(sr.used_sites) / double(sr_cap) : 1.0;
+                sr_cap > 0 ? double(phys_used) / double(sr_cap) : 1.0;
             int prev_end = b0;
             const auto it = std::lower_bound(
                 sr.clusters.begin(), sr.clusters.end(), b0,
