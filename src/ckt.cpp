@@ -423,7 +423,9 @@ void Circuit::Parser(string benchmark) {
             // lib_cell_info->isSequential = db_master->isSequential();
             // assert(_ord_design->isSequential(db_master) ==
             // lib_cell_info->isSequential);
-            if(_ord_design->isSequential(db_master) || db_master->isBlock()) {
+            if(_ord_design->isSequential(db_master) || !db_master->isCore() ||
+               db_master->getType() != odb::dbMasterType::CORE ||
+               lib_cell_info->dontTouch) {
                 lib_cell_info->dontTouch = true;
                 _sizer->dontTouchCell.push_back(lib_cell_info->name);
             }
@@ -442,6 +444,9 @@ void Circuit::Parser(string benchmark) {
                 sta::dbNetwork* network = sta->getDbNetwork();
                 sta::Port* port = network->dbToSta(m_term);
                 sta::LibertyPort* lib_port = network->libertyPort(port);
+                if(!lib_port) {
+                    continue;
+                }
                 sta::LibertyLibrary* lib = network->defaultLibertyLibrary();
                 double slew_limit =
                     _sizer->_ckt->_ord_timing->getMaxSlewLimit(m_term) /
@@ -468,7 +473,8 @@ void Circuit::Parser(string benchmark) {
                     partial_count++;
                 }
             }
-            lib_cell_info->partial_order = partial_order / partial_count;
+            lib_cell_info->partial_order =
+                partial_count > 0 ? partial_order / partial_count : 0.0;
             printf("Cell type %s, sum cap %f, cap cnt %d, ",
                    lib_cell_info->name.c_str(), partial_order, partial_count);
             std::cout << "lekage " << lib_cell_info->leakagePower << std::endl;
@@ -683,7 +689,7 @@ void Circuit::Parser(string benchmark) {
             }
             pin_list2.sort();
             if(sink_num != g_nets[corner][i].outpins.size()) {
-                printf("Net %s has %d sinks, but %d outpins\n",
+                printf("Net %s has %d sinks, but %zu outpins\n",
                        g_nets[corner][i].name.c_str(), sink_num,
                        g_nets[corner][i].outpins.size());
             }
@@ -997,6 +1003,10 @@ void Circuit::assignLibCellTables(map< string, unsigned > check_map) {
         if(lib_cell == NULL) {
             continue;
         }
+        if(!lib_cell->isVtCandidate()) {
+            cell->isDontTouch = true;
+            continue;
+        }
         string main_cell_type = lib_cell->footprint;
         cell->c_size = lib_cell->c_size;
         if(VERBOSE >= 4) {
@@ -1020,33 +1030,29 @@ void Circuit::assignLibCellTables(map< string, unsigned > check_map) {
 // vtype as colums. X is the vtype and ZZ is the column
 //
 map< string, unsigned > Circuit::generateLibCellTable() {
-    unordered_map< string, LibCellInfo >::iterator iter;
-    // unsigned count = 0;
     map< string, unsigned > check_map;
 
-    for(unsigned corner = 0; corner < _sizer->numCorners; ++corner) {
-        check_map.clear();
-        for(iter = _sizer->libs[corner].begin();
-            iter != _sizer->libs[corner].end(); ++iter) {
-            string main_cell_type = (iter->second).footprint;
+    // Instances share a table index across corners, even when a corner
+    // excludes every candidate in a family.
+    for(const auto& corner_libs : _sizer->libs) {
+        for(const auto& entry : corner_libs) {
+            const auto& lib_cell = entry.second;
             if(VERBOSE >= 4)
-                report_cell(iter->second);
-            // int m = 0;
-            // if(main_cell_type == "151" || main_cell_type == "152") {
-            //     printf("tetetete");
-            //     m = 1;
-            //     // continue;
-            // }
-            // printf("main_cell_type %s m %d\n", main_cell_type.c_str(), m);
-            if(check_map.find(main_cell_type) == check_map.end()) {
-                LibCellTable* main_lib_cell_table = new LibCellTable;
-                main_lib_cell_table->name = main_cell_type;
-                createLibCellTable(*main_lib_cell_table, corner);
-                check_map[main_cell_type] =
-                    _sizer->main_lib_cell_tables[corner].size();
-                _sizer->main_lib_cell_tables[corner].push_back(
-                    main_lib_cell_table);
+                report_cell(lib_cell);
+            if(lib_cell.isVtCandidate()) {
+                check_map.try_emplace(lib_cell.footprint, check_map.size());
             }
+        }
+    }
+
+    for(unsigned corner = 0; corner < _sizer->numCorners; ++corner) {
+        auto& tables = _sizer->main_lib_cell_tables[corner];
+        tables.resize(check_map.size());
+        for(const auto& [footprint, id] : check_map) {
+            auto* table = new LibCellTable;
+            table->name = footprint;
+            createLibCellTable(*table, corner);
+            tables[id] = table;
         }
     }
 
@@ -1070,6 +1076,10 @@ void Circuit::assign_vt_groups() {
             obs.is_pad = name_cell.second.isPad;
             obs.is_interface_timing = name_cell.second.isInterfaceTiming;
             obs.has_core_master = name_cell.second.hasCoreMaster;
+            obs.is_dont_use = name_cell.second.isDontUseLib;
+            obs.is_physical_or_tie = name_cell.second.isPhysicalOrTie;
+            obs.has_timing_arcs = name_cell.second.hasTimingArcs;
+            obs.is_special_power_cell = name_cell.second.isSpecialPowerCell;
             observations.push_back(std::move(obs));
         }
         if(observations.empty()) {
@@ -1108,16 +1118,14 @@ void Circuit::assign_vt_groups() {
 // pankit 01/22/2013
 void Circuit::createLibCellTable(LibCellTable& lib_cell_table,
                                  unsigned corner) {
-    string type = lib_cell_table.name;
-
-    list< LibCellInfo* >& candidate_list =
-        _sizer->func_lib_cell_list[corner][type];
-
-    if(candidate_list.size() == 0) {
-        printf("Warning: Cell %s has no candidate cell!\n", type.c_str());
+    const auto& families = _sizer->func_lib_cell_list[corner];
+    const auto family_it = families.find(lib_cell_table.name);
+    if(family_it == families.end() || family_it->second.empty()) {
+        printf("Warning: Cell %s has no candidate cell!\n",
+               lib_cell_table.name.c_str());
         return;
-        // exit(0);
     }
+    const auto& candidate_list = family_it->second;
     // If multiple equivalent cells exist, use the configured candidate order.
     std::map< DriveKey, int > lib_cell_size_index;
     printf("sort by %s candidate_cell_info->name list: ",
@@ -1173,7 +1181,7 @@ void Circuit::createLibCellTable(LibCellTable& lib_cell_table,
 
     // test
     if(VERBOSE >= 1) {
-        cout << "LIB CELL TABLE " << type
+        cout << "LIB CELL TABLE " << lib_cell_table.name
              << " #SIZE = " << lib_cell_table.lib_vt_size_table.size()
              << " #VT = ";
         if(lib_cell_table.lib_vt_size_table.size() != 0) {
@@ -2128,7 +2136,8 @@ void Circuit::init_opensta() {
     }
     else {
         for(auto lib_file : _sizer->libLibs) {
-            string lib_file_name = libPath + "/" + lib_file;
+            string lib_file_name =
+                libPath.empty() ? lib_file : (libPath + "/" + lib_file);
             _ord_tech->readLiberty(lib_file_name);
         }
     }

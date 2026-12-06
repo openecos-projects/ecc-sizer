@@ -276,13 +276,39 @@ void Circuit::parse_cell(sta::LibertyLibrary* sta_lib,
     out_cell.name = sta_cell->name();
     out_cell.libname = sta_lib->name();
 
-    auto equiv_iter = _sizer->cellName2EquaivaID.find(out_cell.name);
-    if(equiv_iter == _sizer->cellName2EquaivaID.end()) {
-        cout << "Error: OpenROAD equivalent-cell class not found for "
-             << out_cell.name << endl;
+    auto* master = _ord_tech->getDB()->findMaster(out_cell.name.c_str());
+    out_cell.isMacro = sta_cell->isMacro();
+    out_cell.isMemory = sta_cell->isMemory();
+    out_cell.isPad = sta_cell->isPad();
+    out_cell.isInterfaceTiming = sta_cell->interfaceTiming();
+    out_cell.isDontUseLib = sta_cell->dontUse();
+    out_cell.isSpecialPowerCell = sta_cell->isLevelShifter() ||
+                                  sta_cell->isIsolationCell() ||
+                                  sta_cell->alwaysOn();
+    out_cell.hasCoreMaster = master && master->isCore();
+    out_cell.isPhysicalOrTie =
+        master && master->getType() != odb::dbMasterType::CORE;
+    out_cell.hasTimingArcs = !sta_cell->timingArcSets().empty();
+
+    const bool is_vt_candidate = out_cell.isVtCandidate();
+    out_cell.dontTouch = !is_vt_candidate;
+    out_cell.dontUse = !is_vt_candidate || isDontUse(out_cell.name);
+
+    const auto equiv_iter = _sizer->cellName2EquaivaID.find(out_cell.name);
+    if(equiv_iter != _sizer->cellName2EquaivaID.end()) {
+        out_cell.footprint = std::to_string(equiv_iter->second);
+    }
+    else if(!is_vt_candidate) {
+        std::cerr << "Warning: OpenROAD equivalent-cell class not found for "
+                  << out_cell.name << " in " << out_cell.libname
+                  << "; retaining Liberty data for timing only\n";
+        out_cell.footprint = "__non_sizing__" + out_cell.name;
+    }
+    else {
+        std::cerr << "Error: OpenROAD equivalent-cell class not found for "
+                  << out_cell.name << '\n';
         exit(1);
     }
-    out_cell.footprint = std::to_string(equiv_iter->second);
 
     // Vt Type is assigned by assign_vt_groups() after every library is
     // parsed: the axis is the set of source libraries ranked against each
@@ -310,12 +336,6 @@ void Circuit::parse_cell(sta::LibertyLibrary* sta_lib,
     out_cell.area = sta_cell->area();
     out_cell.width = sta_cell->area();
     out_cell.isSequential = sta_cell->hasSequentials();
-    out_cell.dontTouch = sta_cell->dontUse();
-    out_cell.dontUse = isDontUse(out_cell.name);
-    out_cell.isMacro = sta_cell->isMacro();
-    out_cell.isMemory = sta_cell->isMemory();
-    out_cell.isPad = sta_cell->isPad();
-    out_cell.isInterfaceTiming = sta_cell->interfaceTiming();
 
     float def_slew;
     sta_lib->defaultMaxSlew(def_slew, exists);
@@ -399,16 +419,14 @@ void Circuit::parse_cell(sta::LibertyLibrary* sta_lib,
 
     // A timing cell with unmatched physical pins cannot be a sizing candidate.
     // For example, v2 BENC Liberty names M1/M2 while its LEF names MET1/MET2.
-    auto* master = (_ord_tech && _ord_tech->getDB())
-                       ? _ord_tech->getDB()->findMaster(out_cell.name.c_str())
-                       : nullptr;
-    out_cell.hasCoreMaster = master != nullptr && master->isCore();
-    for(const auto& [id, pin] : out_cell.pins) {
-        if(!master || (!master->findMTerm(pin.name.c_str()) &&
-                       !master->findMTerm((pin.name + "[0]").c_str()))) {
-            out_cell.dontUse = true;
-            std::cerr << "Excluding sizing candidate " << out_cell.name
-                      << ": no physical pin " << pin.name << '\n';
+    if(is_vt_candidate) {
+        for(const auto& [id, pin] : out_cell.pins) {
+            if(!master->findMTerm(pin.name.c_str()) &&
+               !master->findMTerm((pin.name + "[0]").c_str())) {
+                out_cell.dontUse = true;
+                std::cerr << "Excluding sizing candidate " << out_cell.name
+                          << ": no physical pin " << pin.name << '\n';
+            }
         }
     }
 
@@ -499,37 +517,16 @@ void Circuit::lib_parser(string filename, unsigned corner) {
     _sizer->cap_unit = 1e-15;
     _sizer->time_unit = 1e-9;
 
-    LibCellInfo cur_cell;
-
-    for(auto& cell : cells) {
-        _sizer->libs[corner].emplace(cell.name, cell);
-    }
-
-    for(unsigned i = 0; i < cells.size(); i++) {
-        cur_cell = cells[i];
-        map< string, unsigned >::iterator temp_iter;
-        // if(cur_cell.footprint == "152"){
-        //     cout << "152" << endl;
-        // }
-        if((temp_iter = _sizer->func2id.find(cur_cell.footprint)) !=
-           _sizer->func2id.end()) {
-            if(!cur_cell.dontUse) {
-                _sizer->func_lib_cell_list[corner][cur_cell.footprint]
-                    .push_back(
-                        &_sizer->libs[corner].find(cur_cell.name)->second);
-            }
+    for(const auto& cell : cells) {
+        const auto [it, inserted] =
+            _sizer->libs[corner].try_emplace(cell.name, cell);
+        if(!inserted) {
+            continue;
         }
-        else {
-            _sizer->func2id.insert(pair< string, unsigned >(
-                cur_cell.footprint, _sizer->func2id.size()));
-            if(!cur_cell.dontUse) {
-                list< LibCellInfo* > cell_list;
-                cell_list.push_back(
-                    &_sizer->libs[corner].find(cur_cell.name)->second);
-                _sizer->func_lib_cell_list[corner].insert(
-                    std::pair< string, list< LibCellInfo* > >(
-                        cur_cell.footprint, cell_list));
-            }
+        _sizer->func2id.emplace(cell.footprint, _sizer->func2id.size());
+        if(!cell.dontUse) {
+            _sizer->func_lib_cell_list[corner][cell.footprint].push_back(
+                &it->second);
         }
     }
 #if 1
@@ -545,7 +542,8 @@ void Circuit::lib_parser(string filename, unsigned corner) {
                     partial_count++;
                 }
             }
-            lib_cell_info->partial_order = partial_order / partial_count;
+            lib_cell_info->partial_order =
+                partial_count > 0 ? partial_order / partial_count : 0.0;
         }
         (it->second).sort([&](LibCellInfo* c1, LibCellInfo* c2) {
             return _sizer->compareEquivCellsForSizing(c1, c2);

@@ -171,6 +171,94 @@ void check_non_standard_cells_are_excluded_from_vt_groups()
   require(throws([&] { derive_vt_groups_from_cells(four_std_libs, 3); }),
           "four standard-cell VT libraries still exceed a three-slot axis");
 }
+
+const std::vector<VtLibraryCell> ics55_9t_vt_cells{
+    {"ICsprout55_9THVT", 1.6},
+    {"ICsprout55_9TSVT", 2.8},
+    {"ICsprout55_9TLVT", 4.6},
+};
+
+void check_ics55_9t_vt_groups(const std::vector<VtLibraryCell>& extra_cells)
+{
+  auto cells = ics55_9t_vt_cells;
+  cells.insert(cells.end(), extra_cells.begin(), extra_cells.end());
+  const VtGroups groups = derive_vt_groups_from_cells(cells, 3);
+
+  require(groups.count == 3, "ICS55 9T has three VT groups");
+  require(groups.vt_of("ICsprout55_9THVT") == 0, "ICS55 9T HVT takes slot 0");
+  require(groups.vt_of("ICsprout55_9TSVT") == 1, "ICS55 9T SVT takes slot 1");
+  require(groups.vt_of("ICsprout55_9TLVT") == 2, "ICS55 9T LVT takes slot 2");
+  for (const auto& cell : extra_cells) {
+    require(groups.rank.count(cell.libname) == 0,
+            cell.libname + " does not contribute a VT group");
+    require(groups.vt_of(cell.libname) == 0,
+            cell.libname + " falls back to slot 0");
+  }
+}
+
+void check_ics55_9t_with_io_and_macros()
+{
+  VtLibraryCell io{"ICsprout_55LLULP1225_IO_0901", 0.0};
+  io.is_pad = true;
+  io.has_core_master = false;
+
+  VtLibraryCell sram{"sram_256x64", 50000.0};
+  sram.is_memory = true;
+  sram.is_interface_timing = true;
+  sram.has_core_master = false;
+
+  VtLibraryCell pll{"PLL_TOP", 12000.0};
+  pll.is_macro = true;
+  pll.is_dont_use = true;
+  pll.has_core_master = false;
+
+  // LEF defaults to CORE when CLASS is omitted.
+  VtLibraryCell pll_without_lef_class{"PLL_TOP_no_class", 12000.0};
+  pll_without_lef_class.is_dont_use = true;
+  pll_without_lef_class.has_timing_arcs = false;
+
+  VtLibraryCell harden_mpc{"Harden_MPC", 8000.0};
+  harden_mpc.is_interface_timing = true;
+  harden_mpc.has_core_master = false;
+
+  check_ics55_9t_vt_groups({io, sram, pll, pll_without_lef_class, harden_mpc});
+}
+
+void check_ics55_9t_with_auxiliary_libraries()
+{
+  VtLibraryCell physical_or_tie{"core_physical_and_tie", 0.0};
+  physical_or_tie.is_physical_or_tie = true;
+  check_ics55_9t_vt_groups({physical_or_tie});
+
+  VtLibraryCell special_power{"special_power", 6.0};
+  special_power.is_special_power_cell = true;
+  check_ics55_9t_vt_groups({special_power});
+
+  VtLibraryCell blackbox{"blackbox", 0.0};
+  blackbox.has_timing_arcs = false;
+  check_ics55_9t_vt_groups({blackbox});
+
+  VtLibraryCell dont_use{"dont_use", 6.0};
+  dont_use.is_dont_use = true;
+  check_ics55_9t_vt_groups({dont_use});
+}
+
+void check_ics55_9t_rejects_four_logic_libraries()
+{
+  auto cells = ics55_9t_vt_cells;
+  cells.push_back({"ICsprout55_9TULVT", 8.0});
+
+  std::string error;
+  try {
+    derive_vt_groups_from_cells(cells, 3);
+  } catch (const std::runtime_error& ex) {
+    error = ex.what();
+  }
+  require(error.find(
+              "more threshold-voltage libraries than the sizer can represent")
+              != std::string::npos,
+          "four CORE logic libraries exceed the sizer's VT capacity");
+}
 }  // namespace
 
 int main()
@@ -182,6 +270,9 @@ int main()
   check_drive_keys_separate_equal_area_cells();
   check_drive_keys_are_stable_for_equal_leakage();
   check_non_standard_cells_are_excluded_from_vt_groups();
+  check_ics55_9t_with_io_and_macros();
+  check_ics55_9t_with_auxiliary_libraries();
+  check_ics55_9t_rejects_four_logic_libraries();
   if (failures != 0) {
     std::cerr << failures << " check(s) failed" << std::endl;
     return 1;
