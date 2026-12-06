@@ -489,5 +489,102 @@ read_spef {{{spef}}}
         self.assertTrue((self.work / "shim_out.odb").is_file())
 
 
+    def test_remove_buffers_and_midplace_spatial_hfn(self):
+        # Reject invalid stage compositions and non-placement RC for midplace.
+        for args in (
+            (self.script, "--flow", "drv,remove-buffers"),
+            (self.script, "--flow", "midplace,setup"),
+            (self.script, "--flow", "midplace", "--global-routing"),
+        ):
+            with self.subTest(args=args):
+                self.run_sizer(*args, ok=False)
+
+        # Build a 40-sink 2D-placed design with a blind 4-stage serial buffer
+        # chain on a high-fanout net, plus deliberately overlapping cells to
+        # verify midplace operates on unlegalized GP coordinates.
+        n_sinks = 40
+        v_lines = [
+            "module hfn_top (input clk, input d, output [" + str(n_sinks - 1) + ":0] q);",
+            "  wire r0, b0, b1, b2, b3;",
+            "  DFF_X1 src (.D(d), .CK(clk), .Q(r0));",
+            "  BUF_X1 sbuf0 (.A(r0), .Z(b0));",
+            "  BUF_X1 sbuf1 (.A(b0), .Z(b1));",
+            "  BUF_X1 sbuf2 (.A(b1), .Z(b2));",
+            "  BUF_X1 sbuf3 (.A(b2), .Z(b3));",
+        ]
+        for i in range(n_sinks):
+            v_lines.append(f"  DFF_X1 dst_{i} (.D(b3), .CK(clk), .Q(q[{i}]));")
+        v_lines.append("endmodule")
+        hfn_v = self.work / "hfn_top.v"
+        hfn_v.write_text("\n".join(v_lines) + "\n")
+
+        hfn_sdc = self.work / "hfn_top.sdc"
+        hfn_sdc.write_text(
+            "create_clock -name clk -period 2.0 [get_ports clk]\n"
+            "set_input_delay 0.1 -clock clk [get_ports d]\n"
+            "set_output_delay 0.1 -clock clk [get_ports q*]\n"
+        )
+
+        # Seed DEF via TCL with overlapping coordinates (non-legalized GP).
+        seed_tcl = self.work / "hfn_seed.tcl"
+        place_cmds = [
+            "set b [ord::get_db_block]",
+            "[$b findInst src] setLocation 10000 10000",
+            "[$b findInst src] setPlacementStatus PLACED",
+        ]
+        for j in range(4):
+            place_cmds.append(f"[$b findInst sbuf{j}] setLocation 10000 10000")
+            place_cmds.append(f"[$b findInst sbuf{j}] setPlacementStatus PLACED")
+        for i in range(n_sinks):
+            gx = 15000 + (i % 8) * 10000
+            gy = 15000 + (i // 8) * 15000
+            # Deliberately overlap pairs on identical coordinates.
+            if i % 2 == 1:
+                gx -= 10000
+            place_cmds.append(f"[$b findInst dst_{i}] setLocation {gx} {gy}")
+            place_cmds.append(f"[$b findInst dst_{i}] setPlacementStatus PLACED")
+        seed_tcl.write_text(
+            f"read_lef {{{TECH}}}\n"
+            f"read_liberty {{{LIB}}}\n"
+            f"read_verilog {{{hfn_v}}}\n"
+            f"link_design hfn_top\n"
+            f"add_global_connection -net VDD -inst_pattern .* -pin_pattern VDD -power\n"
+            f"add_global_connection -net VSS -inst_pattern .* -pin_pattern VSS -ground\n"
+            f"global_connect\n"
+            f"initialize_floorplan -die_area {{0 0 100 100}} -core_area {{5 5 95 95}} "
+            f"-site FreePDK45_38x28_10R_NP_162NW_34O\n"
+            + "\n".join(place_cmds) + "\n"
+            f"read_sdc {{{hfn_sdc}}}\n"
+        )
+
+        # Step 1: strip blind synthesis buffers with --flow remove-buffers.
+        clean_prefix = self.work / "hfn_clean"
+        out_rm = self.run_sizer(
+            seed_tcl, "--flow", "remove-buffers", "--threads", "1",
+            "--output", clean_prefix,
+        )
+        self.assertIn("remove-buffers finished", out_rm)
+        clean_v = (self.work / "hfn_clean.v").read_text()
+        self.assertNotIn("sbuf0", clean_v)
+        self.assertNotIn("sbuf3", clean_v)
+
+        # Step 2: run --flow midplace directly on unlegalized DEF with placement RC.
+        mid_prefix = self.work / "hfn_mid"
+        out_mid = self.run_sizer(
+            "--def", str(clean_prefix) + ".def",
+            "--lef", TECH, "--lib", LIB, "--sdc", hfn_sdc,
+            "--min-route-layer", "metal2", "--max-route-layer", "metal6",
+            "--flow", "midplace", "--threads", "1",
+            "--output", mid_prefix,
+        )
+        self.assertIn("Placement RC from LEF layer metal2", out_mid)
+        self.assertIn("midplace-hfn: rebuilt 1 high-fanout nets", out_mid)
+        self.assertIn("midplace finished", out_mid)
+        self.assertIn("slew=0 cap=0 fanout=0", out_mid)
+        mid_def = (self.work / "hfn_mid.def").read_text()
+        self.assertIn("midhfn", mid_def)
+        self.assertTrue((self.work / "hfn_mid.odb").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

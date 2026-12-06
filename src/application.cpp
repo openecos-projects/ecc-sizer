@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
@@ -71,7 +72,9 @@ enum class Stage {
     Legalize,
     Hold,
     Preplace,
-    PreplaceGain
+    PreplaceGain,
+    RemoveBuffers,
+    Midplace
 };
 struct StageName {
     std::string_view name;
@@ -88,7 +91,8 @@ constexpr StageName stage_names[] = {
     {"ord-design", Stage::OrdDesign},  {"ord-setup", Stage::OrdSetup},
     {"power", Stage::Power},           {"fanout", Stage::Fanout},
     {"legalize", Stage::Legalize},     {"hold", Stage::Hold},
-    {"preplace", Stage::Preplace},     {"preplace-gain", Stage::PreplaceGain}};
+    {"preplace", Stage::Preplace},     {"preplace-gain", Stage::PreplaceGain},
+    {"remove-buffers", Stage::RemoveBuffers}, {"midplace", Stage::Midplace}};
 
 struct Options {
     DesignInputs inputs;
@@ -113,7 +117,7 @@ The default flow is drv,setup (electrical repair followed by setup repair).
 --flow accepts comma-separated stages, e.g. path,drv,setup,power.
 Stages: drv, setup, fwd-slew, sens-setup, sens-power, area-recovery, cone-opt,
         path, vg, gobi, pbbi, ord, ord-design, ord-setup, power, fanout,
-        legalize, hold, preplace, preplace-gain.
+        legalize, hold, preplace, preplace-gain, remove-buffers, midplace.
 Inputs are loaded once; every stage sees the preceding committed design.
 
 Options:
@@ -166,11 +170,17 @@ static std::vector<Stage> parseStages(const std::string& value) {
 }
 
 static bool isPreplacement(Stage stage) {
-    return stage == Stage::Preplace || stage == Stage::PreplaceGain;
+    return stage == Stage::Preplace || stage == Stage::PreplaceGain ||
+           stage == Stage::RemoveBuffers;
+}
+
+static bool isMidplace(Stage stage) {
+    return stage == Stage::Midplace;
 }
 
 static bool requiresPlacementRc(Stage stage) {
-    return stage == Stage::Vg || stage == Stage::Gobi || stage == Stage::Pbbi;
+    return stage == Stage::Vg || stage == Stage::Gobi || stage == Stage::Pbbi ||
+           stage == Stage::Midplace;
 }
 
 static bool hasPathStage(const std::vector<Stage>& stages) {
@@ -187,6 +197,12 @@ static void validateFlow(const Options& options) {
     if (preplace && (!options.inputs.spef.empty() || options.inputs.global_routing)) {
         throw std::invalid_argument(
             "preplace uses zero wire RC, without SPEF or global routing");
+    }
+    const bool midplace =
+        std::any_of(options.stages.begin(), options.stages.end(), isMidplace);
+    if (midplace && options.stages.size() != 1) {
+        throw std::invalid_argument(
+            "midplace is an independent flow on an unlegalized mid-placement design");
     }
     const bool placement_only =
         std::any_of(options.stages.begin(), options.stages.end(), requiresPlacementRc);
@@ -476,6 +492,7 @@ class ApplicationFlow {
     explicit ApplicationFlow(const Options& policy)
         : options(policy), session(options.inputs), block(session.block()),
           sta(session.timing()), preplace(isPreplacement(options.stages.front())),
+          midplace(isMidplace(options.stages.front())),
           refresh([this]() { session.refresh(); }),
           placeAndRefresh([this]() {
               runtime.prepare();
@@ -522,7 +539,8 @@ class ApplicationFlow {
             std::all_of(options.stages.begin(), options.stages.end(), [](Stage s) {
                 return s == Stage::Hold || s == Stage::Legalize ||
                        s == Stage::OrdDesign || s == Stage::OrdSetup ||
-                       s == Stage::Preplace || s == Stage::PreplaceGain;
+                       s == Stage::Preplace || s == Stage::PreplaceGain ||
+                       s == Stage::RemoveBuffers || s == Stage::Midplace;
             });
         if (sta->scenes().size() != 1 && !allows_multi_scene) {
             throw std::runtime_error("repair currently requires one STA scene");
@@ -581,7 +599,13 @@ class ApplicationFlow {
                             sta->cmdSdc());
         if (!preplace) {
             session.initializeParasitics();
-            if (session.hasExtractedParasitics()) {
+            if (midplace) {
+                const std::string clocks = session.command({"all_clocks"});
+                if (!clocks.empty()) {
+                    session.command({"unset_propagated_clock", clocks});
+                }
+                refresh();
+            } else if (session.hasExtractedParasitics()) {
                 refresh();
             } else {
                 placeAndRefresh();
@@ -724,6 +748,456 @@ class ApplicationFlow {
                                             session.design().getResizer(), path,
                                             buffer_runtime));
         }
+    }
+
+    void buildMidplaceSpatialHfnTrees() {
+        auto* network = sta->getDbNetwork();
+        struct BufChoice {
+            odb::dbMaster* master = nullptr;
+            double r_drv = 0.0;
+            double in_cap = 0.0;
+            double intrinsic = 0.0;
+            double trunk_delay = 0.0;
+            double leaf_delay = 0.0;
+        };
+        auto* resizer = session.design().getResizer();
+        std::vector<BufChoice> bufs;
+        for (auto* lib : block->getDataBase()->getLibs()) {
+            for (auto* master : lib->getMasters()) {
+                auto* cell = network->libertyCell(network->dbToSta(master));
+                if (!master->isFrozen() || !master->isCore() || !cell ||
+                    cell->dontUse() || !cell->isBuffer() ||
+                    (resizer && resizer->dontUse(cell)) ||
+                    std::find(runtime.constraints.excluded_masters.begin(),
+                              runtime.constraints.excluded_masters.end(),
+                              master) != runtime.constraints.excluded_masters.end()) {
+                    continue;
+                }
+                const std::string name = master->getName();
+                if (name.find("DLY") != std::string::npos ||
+                    name.find("DEL") != std::string::npos ||
+                    name.find("HOLD") != std::string::npos) {
+                    continue;
+                }
+                sta::LibertyPort* in_port = nullptr;
+                sta::LibertyPort* out_port = nullptr;
+                cell->bufferPorts(in_port, out_port);
+                if (!in_port || !out_port) {
+                    continue;
+                }
+                const double r_drv = out_port->driveResistance();
+                const double in_cap = in_port->capacitance();
+                const double intrinsic =
+                    static_cast<double>(out_port->intrinsicDelay(sta));
+                if (!std::isfinite(r_drv) || r_drv <= 0.0 ||
+                    !std::isfinite(in_cap) || in_cap <= 0.0 ||
+                    !std::isfinite(intrinsic) || intrinsic <= 0.0) {
+                    continue;
+                }
+                // Evaluate linearized Liberty stage delay at representative
+                // trunk (150 fF) and leaf (70 fF) loads, including a mild
+                // upstream input-cap penalty for leaf selection so leaf buffers
+                // stay compact while keeping stage delay minimal.
+                const double trunk_delay = intrinsic + r_drv * 150e-15;
+                const double leaf_delay =
+                    intrinsic + r_drv * 70e-15 + 150.0 * in_cap;
+                bufs.push_back({master, r_drv, in_cap, intrinsic, trunk_delay,
+                                leaf_delay});
+            }
+        }
+        if (bufs.empty()) {
+            spdlog::warn("midplace-hfn: no usable buffer masters found");
+            return;
+        }
+        // Trunk buffer: fastest stage delay at heavy 150 fF trunk load.
+        const BufChoice trunk_choice = *std::min_element(
+            bufs.begin(), bufs.end(),
+            [](const BufChoice& a, const BufChoice& b) {
+                if (a.trunk_delay != b.trunk_delay) {
+                    return a.trunk_delay < b.trunk_delay;
+                }
+                return a.master->getName() < b.master->getName();
+            });
+        // Leaf buffer: smallest-area fast buffer within 1.25x of best delay at
+        // a 60 fF local leaf cluster load, avoiding unnecessary area bloat in
+        // dense datapaths while keeping leaf slew tight.
+        double min_leaf_delay = bufs.front().leaf_delay;
+        for (const auto& b : bufs) {
+            min_leaf_delay = std::min(min_leaf_delay, b.leaf_delay);
+        }
+        const auto master_area = [](odb::dbMaster* m) {
+            return uint64_t(m->getWidth()) * m->getHeight();
+        };
+        BufChoice leaf_choice = trunk_choice;
+        bool has_leaf = false;
+        for (const auto& b : bufs) {
+            if (b.leaf_delay > min_leaf_delay * 1.25) {
+                continue;
+            }
+            if (!has_leaf ||
+                master_area(b.master) < master_area(leaf_choice.master) ||
+                (master_area(b.master) == master_area(leaf_choice.master) &&
+                 b.leaf_delay < leaf_choice.leaf_delay)) {
+                leaf_choice = b;
+                has_leaf = true;
+            }
+        }
+
+        const std::unordered_set<odb::dbInst*> excluded_insts(
+            runtime.constraints.excluded_instances.begin(),
+            runtime.constraints.excluded_instances.end());
+        const odb::Rect core = block->getCoreArea();
+        const int dbu = std::max(1, block->getDbUnitsPerMicron());
+        const auto clamp_core = [&](int x, int y) -> BufferLocation {
+            return {std::clamp(x, core.xMin(), core.xMax()),
+                    std::clamp(y, core.yMin(), core.yMax())};
+        };
+        const auto obj_center = [&](odb::dbObject* obj) -> std::pair<int, int> {
+            if (obj->getObjectType() == odb::dbITermObj) {
+                auto* iterm = static_cast<odb::dbITerm*>(obj);
+                auto* inst = iterm->getInst();
+                const odb::Rect box = inst->getBBox()->getBox();
+                return {(box.xMin() + box.xMax()) / 2,
+                        (box.yMin() + box.yMax()) / 2};
+            }
+            if (obj->getObjectType() == odb::dbBTermObj) {
+                auto* bterm = static_cast<odb::dbBTerm*>(obj);
+                const odb::Rect box = bterm->getBBox();
+                return {(box.xMin() + box.xMax()) / 2,
+                        (box.yMin() + box.yMax()) / 2};
+            }
+            return {(core.xMin() + core.xMax()) / 2,
+                    (core.yMin() + core.yMax()) / 2};
+        };
+
+        // Precompute per-net load counts so we can promote cascade-HFN loads
+        // (e.g., an inverter or gate that itself drives a high-fanout net).
+        constexpr size_t kHfnNetThreshold = 32;
+        constexpr size_t kLeafMaxFanout = 18;
+        constexpr size_t kTrunkMaxFanout = 12;
+        constexpr size_t kCascadeHfnThreshold = 24;
+        const int64_t kLeafMaxHpwl = int64_t(400) * dbu;
+        const int64_t kTrunkMaxHpwl = int64_t(700) * dbu;
+
+        auto collect_driver_and_loads =
+            [](odb::dbNet* net, odb::dbObject*& driver,
+               std::vector<odb::dbObject*>& loads) -> bool {
+            driver = nullptr;
+            loads.clear();
+            for (auto* iterm : net->getITerms()) {
+                const auto io = iterm->getIoType();
+                if (io == odb::dbIoType::OUTPUT) {
+                    if (driver) {
+                        return false;
+                    }
+                    driver = iterm;
+                } else if (io == odb::dbIoType::INPUT) {
+                    loads.push_back(iterm);
+                } else {
+                    return false;
+                }
+            }
+            for (auto* bterm : net->getBTerms()) {
+                const auto io = bterm->getIoType();
+                if (io == odb::dbIoType::INPUT) {
+                    if (driver) {
+                        return false;
+                    }
+                    driver = bterm;
+                } else if (io == odb::dbIoType::OUTPUT) {
+                    loads.push_back(bterm);
+                } else {
+                    return false;
+                }
+            }
+            return driver != nullptr;
+        };
+
+        std::unordered_map<odb::dbNet*, size_t> initial_load_counts;
+        std::vector<odb::dbNet*> hfn_nets;
+        for (auto* net : block->getNets()) {
+            if (net->isSpecial() || net->getSigType().isSupply() ||
+                net->isDoNotTouch() ||
+                sta->isClock(network->dbToSta(net), sta->cmdMode())) {
+                continue;
+            }
+            odb::dbObject* drv = nullptr;
+            std::vector<odb::dbObject*> net_loads;
+            if (!collect_driver_and_loads(net, drv, net_loads)) {
+                continue;
+            }
+            if (drv->getObjectType() == odb::dbITermObj &&
+                excluded_insts.count(
+                    static_cast<odb::dbITerm*>(drv)->getInst())) {
+                continue;
+            }
+            initial_load_counts[net] = net_loads.size();
+            if (net_loads.size() > kHfnNetThreshold) {
+                hfn_nets.push_back(net);
+            }
+        }
+        if (hfn_nets.empty()) {
+            return;
+        }
+        std::sort(hfn_nets.begin(), hfn_nets.end(),
+                  [&](odb::dbNet* a, odb::dbNet* b) {
+                      const size_t ca = initial_load_counts[a];
+                      const size_t cb = initial_load_counts[b];
+                      if (ca != cb) {
+                          return ca > cb;
+                      }
+                      return a->getName() < b->getName();
+                  });
+
+        struct PlacedPin {
+            odb::dbObject* pin = nullptr;
+            int x = 0;
+            int y = 0;
+            uint32_t id = 0;
+        };
+        std::function<void(std::vector<PlacedPin>&, size_t, size_t, size_t,
+                           int64_t, std::vector<std::vector<PlacedPin>>&)>
+            partition_rec = [&](std::vector<PlacedPin>& items, size_t begin,
+                                size_t end, size_t max_group, int64_t max_hpwl,
+                                std::vector<std::vector<PlacedPin>>& out) {
+                const size_t n = end - begin;
+                if (n == 0) {
+                    return;
+                }
+                int min_x = items[begin].x, max_x = items[begin].x;
+                int min_y = items[begin].y, max_y = items[begin].y;
+                for (size_t i = begin + 1; i < end; ++i) {
+                    min_x = std::min(min_x, items[i].x);
+                    max_x = std::max(max_x, items[i].x);
+                    min_y = std::min(min_y, items[i].y);
+                    max_y = std::max(max_y, items[i].y);
+                }
+                const int64_t dx = int64_t(max_x) - min_x;
+                const int64_t dy = int64_t(max_y) - min_y;
+                if (n <= max_group && (n <= 4 || dx + dy <= max_hpwl)) {
+                    out.emplace_back(items.begin() + begin,
+                                     items.begin() + end);
+                    return;
+                }
+                const bool split_x = (dx >= dy);
+                const size_t mid = begin + n / 2;
+                std::nth_element(
+                    items.begin() + begin, items.begin() + mid,
+                    items.begin() + end,
+                    [split_x](const PlacedPin& a, const PlacedPin& b) {
+                        const int pa = split_x ? a.x : a.y;
+                        const int pb = split_x ? b.x : b.y;
+                        if (pa != pb) {
+                            return pa < pb;
+                        }
+                        const int sa = split_x ? a.y : a.x;
+                        const int sb = split_x ? b.y : b.x;
+                        if (sa != sb) {
+                            return sa < sb;
+                        }
+                        return a.id < b.id;
+                    });
+                partition_rec(items, begin, mid, max_group, max_hpwl, out);
+                partition_rec(items, mid, end, max_group, max_hpwl, out);
+            };
+
+        const auto insert_cluster =
+            [&](odb::dbNet* net, const std::vector<PlacedPin>& cluster,
+                odb::dbMaster* master, int& out_x,
+                int& out_y) -> odb::dbITerm* {
+            int64_t sx = 0, sy = 0;
+            std::vector<odb::dbObject*> pins;
+            pins.reserve(cluster.size());
+            for (const auto& item : cluster) {
+                sx += item.x;
+                sy += item.y;
+                pins.push_back(item.pin);
+            }
+            const BufferLocation loc = clamp_core(
+                int(sx / int64_t(cluster.size())),
+                int(sy / int64_t(cluster.size())));
+            out_x = loc.x;
+            out_y = loc.y;
+            BufferInsertionOptions opts;
+            opts.location = loc;
+            opts.buffer_name_prefix = "midhfn";
+            opts.net_name_prefix = "midhfn_net";
+            auto res = OpenDbBufferInserter::insertBufferBeforeLoads(
+                net, pins, master, opts);
+            if (!res) {
+                throw std::runtime_error("midplace-hfn: " + res.message);
+            }
+            return res.input_pin;
+        };
+
+        const auto is_cascade_hfn_sink = [&](odb::dbObject* obj) -> bool {
+            if (obj->getObjectType() != odb::dbITermObj) {
+                return false;
+            }
+            auto* iterm = static_cast<odb::dbITerm*>(obj);
+            auto* inst = iterm->getInst();
+            for (auto* pin : inst->getITerms()) {
+                if (pin->getIoType() == odb::dbIoType::OUTPUT) {
+                    if (auto* out_net = pin->getNet()) {
+                        auto it = initial_load_counts.find(out_net);
+                        if (it != initial_load_counts.end() &&
+                            it->second >= kCascadeHfnThreshold) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        };
+
+        unsigned nets_rebuilt = 0;
+        unsigned bufs_inserted = 0;
+        unsigned max_depth = 0;
+        EcoTransaction tx(block);
+        for (auto* net : hfn_nets) {
+            odb::dbObject* driver = nullptr;
+            std::vector<odb::dbObject*> net_loads;
+            if (!collect_driver_and_loads(net, driver, net_loads) ||
+                net_loads.size() <= kLeafMaxFanout) {
+                continue;
+            }
+            std::vector<PlacedPin> normal_loads;
+            std::vector<PlacedPin> priority_loads;
+            normal_loads.reserve(net_loads.size());
+            uint32_t seq_id = 0;
+            for (auto* load : net_loads) {
+                const auto [lx, ly] = obj_center(load);
+                PlacedPin pp{load, lx, ly, seq_id++};
+                if (is_cascade_hfn_sink(load)) {
+                    priority_loads.push_back(pp);
+                } else {
+                    normal_loads.push_back(pp);
+                }
+            }
+
+            std::vector<PlacedPin> level_nodes;
+            unsigned depth = 0;
+            if (!normal_loads.empty()) {
+                std::vector<std::vector<PlacedPin>> leaf_clusters;
+                partition_rec(normal_loads, 0, normal_loads.size(),
+                              kLeafMaxFanout, kLeafMaxHpwl, leaf_clusters);
+                level_nodes.reserve(leaf_clusters.size());
+                uint32_t next_id = 0;
+                for (const auto& cluster : leaf_clusters) {
+                    int cx = 0, cy = 0;
+                    auto* in_pin = insert_cluster(net, cluster,
+                                                  leaf_choice.master, cx, cy);
+                    level_nodes.push_back({in_pin, cx, cy, next_id++});
+                    ++bufs_inserted;
+                }
+                depth = 1;
+                while (level_nodes.size() > kTrunkMaxFanout) {
+                    std::vector<std::vector<PlacedPin>> trunk_clusters;
+                    partition_rec(level_nodes, 0, level_nodes.size(),
+                                  kTrunkMaxFanout, kTrunkMaxHpwl,
+                                  trunk_clusters);
+                    std::vector<PlacedPin> next_level;
+                    next_level.reserve(trunk_clusters.size());
+                    uint32_t tid = 0;
+                    for (const auto& cluster : trunk_clusters) {
+                        int cx = 0, cy = 0;
+                        auto* in_pin = insert_cluster(
+                            net, cluster, trunk_choice.master, cx, cy);
+                        next_level.push_back({in_pin, cx, cy, tid++});
+                        ++bufs_inserted;
+                    }
+                    level_nodes = std::move(next_level);
+                    ++depth;
+                }
+            }
+
+            // If there are many cascade-HFN priority sinks (e.g., 40+ decoder
+            // gates on a wide bus), cluster them into a shallow trunk layer so
+            // the root buffer never exceeds kTrunkMaxFanout.
+            std::vector<PlacedPin> priority_nodes = std::move(priority_loads);
+            while (priority_nodes.size() > 4) {
+                std::vector<std::vector<PlacedPin>> prio_clusters;
+                partition_rec(priority_nodes, 0, priority_nodes.size(),
+                              kTrunkMaxFanout, kTrunkMaxHpwl, prio_clusters);
+                std::vector<PlacedPin> next_prio;
+                next_prio.reserve(prio_clusters.size());
+                uint32_t pid = 0;
+                for (const auto& cluster : prio_clusters) {
+                    int cx = 0, cy = 0;
+                    auto* in_pin = insert_cluster(
+                        net, cluster, trunk_choice.master, cx, cy);
+                    next_prio.push_back({in_pin, cx, cy, pid++});
+                    ++bufs_inserted;
+                }
+                priority_nodes = std::move(next_prio);
+                depth = std::max(depth, 1u);
+            }
+
+            // Merge remaining top-level nodes and ensure root fanout stays
+            // strictly <= kTrunkMaxFanout.
+            std::vector<PlacedPin> top_nodes = std::move(level_nodes);
+            for (const auto& item : priority_nodes) {
+                top_nodes.push_back(item);
+            }
+            while (top_nodes.size() > kTrunkMaxFanout) {
+                std::vector<std::vector<PlacedPin>> top_clusters;
+                partition_rec(top_nodes, 0, top_nodes.size(), kTrunkMaxFanout,
+                              kTrunkMaxHpwl, top_clusters);
+                std::vector<PlacedPin> next_top;
+                next_top.reserve(top_clusters.size());
+                uint32_t tid = 0;
+                for (const auto& cluster : top_clusters) {
+                    int cx = 0, cy = 0;
+                    auto* in_pin = insert_cluster(
+                        net, cluster, trunk_choice.master, cx, cy);
+                    next_top.push_back({in_pin, cx, cy, tid++});
+                    ++bufs_inserted;
+                }
+                top_nodes = std::move(next_top);
+                ++depth;
+            }
+
+            // Protect weak root drivers (e.g., DFFQX0P5 or small gates) with a
+            // single root trunk buffer placed right at the driver.
+            double drv_r = 0.0;
+            if (driver->getObjectType() == odb::dbITermObj) {
+                auto* drv_iterm = static_cast<odb::dbITerm*>(driver);
+                if (auto* lp = network->libertyPort(network->dbToSta(drv_iterm))) {
+                    drv_r = lp->driveResistance();
+                }
+            }
+            const size_t root_fanout = top_nodes.size();
+            const bool weak_driver =
+                (drv_r <= 0.0) || (drv_r > trunk_choice.r_drv * 2.5);
+            if (root_fanout > 2 && (weak_driver || root_fanout > 6)) {
+                std::vector<odb::dbObject*> root_loads;
+                root_loads.reserve(root_fanout);
+                for (const auto& item : top_nodes) {
+                    root_loads.push_back(item.pin);
+                }
+                const auto [dx, dy] = obj_center(driver);
+                BufferInsertionOptions opts;
+                opts.location = clamp_core(dx, dy);
+                opts.buffer_name_prefix = "midhfn_root";
+                opts.net_name_prefix = "midhfn_rnet";
+                auto res = OpenDbBufferInserter::insertBufferBeforeLoads(
+                    net, root_loads, trunk_choice.master, opts);
+                if (!res) {
+                    throw std::runtime_error("midplace-hfn root: " +
+                                             res.message);
+                }
+                ++bufs_inserted;
+                ++depth;
+            }
+            max_depth = std::max(max_depth, depth);
+            ++nets_rebuilt;
+        }
+        tx.commit();
+        spdlog::info(
+            "midplace-hfn: rebuilt {} high-fanout nets with {} buffers "
+            "(max_depth={}, leaf={}, trunk={})",
+            nets_rebuilt, bufs_inserted, max_depth,
+            leaf_choice.master->getName(), trunk_choice.master->getName());
     }
 
     void runFanout() {
@@ -1492,6 +1966,54 @@ class ApplicationFlow {
             session.reconnectSupplies();
             break;
         }
+        case Stage::RemoveBuffers: {
+            session.command({"set_wire_rc"});
+            const std::string clocks = session.command({"all_clocks"});
+            if (!clocks.empty()) {
+                session.command({"unset_propagated_clock", clocks});
+            }
+            session.command({"remove_buffers"});
+            session.reconnectSupplies();
+            break;
+        }
+        case Stage::Midplace: {
+            // Mid-placement physical HFN tree rebuild + DRV + sensitivity sizing
+            // using real placement RC on an unlegalized coarse-GP layout (no
+            // legalization or check_placement so cells keep GP coordinates and
+            // newly inserted tree buffers stay at spatial cluster centroids).
+            const std::string clocks = session.command({"all_clocks"});
+            if (!clocks.empty()) {
+                session.command({"unset_propagated_clock", clocks});
+            }
+            buildMidplaceSpatialHfnTrees();
+            refresh();
+            runOrdDesign(session, options.repair.ord, refresh);
+            SensitivitySetupOptions sens_options;
+            sens_options.common = options.repair.common;
+            sens_options.common.allow_sequential_resize = true;
+            sens_options.side_load_slack_margin =
+                options.repair.common.load_downsize_slack_margin;
+            sens_options.drive_upsize_slack_fraction = 0.25f;
+            sens_options.max_drive_upsizes = 1200;
+            sens_options.final_legalize = false;
+            report("midplace-sens",
+                   SensitivitySetupRepairer::run(
+                       block, sta, [this]() { session.refreshTimingOnly(); },
+                       sens_options, runtime));
+            refresh();
+            sta->checkSlewsPreamble();
+            sta->checkCapacitancesPreamble(sta->scenes());
+            sta->checkFanoutPreamble();
+            const unsigned residual_drv =
+                sta->maxSlewViolationCount() +
+                sta->maxCapacitanceViolationCount() +
+                sta->fanoutViolationCount(sta::MinMax::max(), sta->modes());
+            if (residual_drv > 0) {
+                runOrdDesign(session, options.repair.ord, refresh);
+            }
+            session.reconnectSupplies();
+            break;
+        }
         case Stage::Legalize: {
             const bool was_gr_clean = session.isGrClean();
             bool moved = false;
@@ -1552,7 +2074,7 @@ class ApplicationFlow {
 
     void reportStage(std::string_view name,
                      std::chrono::steady_clock::time_point begin) {
-        if (!preplace) {
+        if (!preplace && !midplace) {
             session.command({"check_placement"});
         }
         sta->checkFanoutPreamble();
@@ -1577,6 +2099,7 @@ class ApplicationFlow {
     bool last_cone_opt_legalized_ = false;
     unsigned last_cone_opt_pad_sites_ = 0;
     const bool preplace;
+    const bool midplace;
     const std::function<void()> refresh, placeAndRefresh, placeAndFullRefresh;
 };
 
