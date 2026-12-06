@@ -31,6 +31,7 @@
 #include "repair/ord_flow.h"
 #include "repair/useful_skew.h"
 #include "sta/Units.hh"
+#include "repair/abc_resyn.h"
 #include "repair/area_recovery.h"
 #include "repair/cone_opt.h"
 #include "repair/sensitivity.h"
@@ -74,7 +75,8 @@ enum class Stage {
     Preplace,
     PreplaceGain,
     RemoveBuffers,
-    Midplace
+    Midplace,
+    Resyn
 };
 struct StageName {
     std::string_view name;
@@ -92,7 +94,8 @@ constexpr StageName stage_names[] = {
     {"power", Stage::Power},           {"fanout", Stage::Fanout},
     {"legalize", Stage::Legalize},     {"hold", Stage::Hold},
     {"preplace", Stage::Preplace},     {"preplace-gain", Stage::PreplaceGain},
-    {"remove-buffers", Stage::RemoveBuffers}, {"midplace", Stage::Midplace}};
+    {"remove-buffers", Stage::RemoveBuffers}, {"midplace", Stage::Midplace},
+    {"resyn", Stage::Resyn}};
 
 struct Options {
     DesignInputs inputs;
@@ -117,7 +120,8 @@ The default flow is drv,setup (electrical repair followed by setup repair).
 --flow accepts comma-separated stages, e.g. path,drv,setup,power.
 Stages: drv, setup, fwd-slew, sens-setup, sens-power, area-recovery, cone-opt,
         path, vg, gobi, pbbi, ord, ord-design, ord-setup, power, fanout,
-        legalize, hold, preplace, preplace-gain, remove-buffers, midplace.
+        legalize, hold, preplace, preplace-gain, remove-buffers, midplace,
+        resyn.
 Inputs are loaded once; every stage sees the preceding committed design.
 
 Options:
@@ -259,6 +263,15 @@ static Options parseOptions(int argc, char** argv) {
             break;
         case LegacyEccMode::PreplaceGain:
             result.stages = {Stage::PreplaceGain};
+            break;
+        case LegacyEccMode::RemoveBuffers:
+            result.stages = {Stage::RemoveBuffers};
+            break;
+        case LegacyEccMode::Midplace:
+            result.stages = {Stage::Midplace};
+            break;
+        case LegacyEccMode::Resyn:
+            result.stages = {Stage::Resyn};
             break;
         case LegacyEccMode::HoldOnly:
             result.stages = {Stage::Hold};
@@ -1976,31 +1989,62 @@ class ApplicationFlow {
             session.reconnectSupplies();
             break;
         }
+        case Stage::Resyn: {
+            ResynSettings resyn_opts = options.repair.resyn;
+            resyn_opts.force = true;
+            const ResynResult res = AbcResynRepairer::run(
+                block, sta, session.design().getResizer(),
+                session.design().getLogger(), resyn_opts);
+            if (res.committed) {
+                session.reconnectSupplies();
+                placeAndRefresh();
+            }
+            break;
+        }
         case Stage::Midplace: {
             // Mid-placement physical HFN tree rebuild + DRV + sensitivity sizing
             // using real placement RC on an unlegalized coarse-GP layout (no
             // legalization or check_placement so cells keep GP coordinates and
             // newly inserted tree buffers stay at spatial cluster centroids).
+            // After the initial HFN+sizing pass exposes true logic-topology
+            // bottlenecks, diagnostic-gated ABC critical-cone resynthesis runs
+            // when needed, followed by a clean HFN+sizing pass for Phase-2 GP.
             const std::string clocks = session.command({"all_clocks"});
             if (!clocks.empty()) {
                 session.command({"unset_propagated_clock", clocks});
             }
-            buildMidplaceSpatialHfnTrees();
-            refresh();
-            runOrdDesign(session, options.repair.ord, refresh);
-            SensitivitySetupOptions sens_options;
-            sens_options.common = options.repair.common;
-            sens_options.common.allow_sequential_resize = true;
-            sens_options.side_load_slack_margin =
-                options.repair.common.load_downsize_slack_margin;
-            sens_options.drive_upsize_slack_fraction = 0.25f;
-            sens_options.max_drive_upsizes = 1200;
-            sens_options.final_legalize = false;
-            report("midplace-sens",
-                   SensitivitySetupRepairer::run(
-                       block, sta, [this]() { session.refreshTimingOnly(); },
-                       sens_options, runtime));
-            refresh();
+            auto runMidplacePass = [&]() {
+                buildMidplaceSpatialHfnTrees();
+                refresh();
+                runOrdDesign(session, options.repair.ord, refresh);
+                SensitivitySetupOptions sens_options;
+                sens_options.common = options.repair.common;
+                sens_options.common.allow_sequential_resize = true;
+                sens_options.side_load_slack_margin =
+                    options.repair.common.load_downsize_slack_margin;
+                sens_options.drive_upsize_slack_fraction = 0.25f;
+                sens_options.max_drive_upsizes = 1200;
+                sens_options.final_legalize = false;
+                report("midplace-sens",
+                       SensitivitySetupRepairer::run(
+                           block, sta, [this]() { session.refreshTimingOnly(); },
+                           sens_options, runtime));
+                refresh();
+            };
+
+            runMidplacePass();
+
+            if (options.repair.resyn.enable || options.repair.resyn.force) {
+                const ResynResult resyn_res = AbcResynRepairer::run(
+                    block, sta, session.design().getResizer(),
+                    session.design().getLogger(), options.repair.resyn);
+                if (resyn_res.committed) {
+                    session.reconnectSupplies();
+                    session.command({"remove_buffers"});
+                    runMidplacePass();
+                }
+            }
+
             sta->checkSlewsPreamble();
             sta->checkCapacitancesPreamble(sta->scenes());
             sta->checkFanoutPreamble();

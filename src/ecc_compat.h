@@ -12,6 +12,9 @@ enum class LegacyEccMode {
     PreflightNoop,
     Preplace,
     PreplaceGain,
+    RemoveBuffers,
+    Midplace,
+    Resyn,
     HoldOnly,
     LegalizeOnly,
     PostCtsSetup

@@ -527,3 +527,66 @@ TEST(RepairConfig, OrdFlowHoldAndDapKeysRoundTripAndValidate) {
     EXPECT_THROW(config.set(key, value), std::invalid_argument) << key;
   }
 }
+
+TEST(RepairConfig, ResynSettingsRoundTripAndValidation) {
+  ecc::RepairConfig config;
+  EXPECT_TRUE(config.resyn.enable);
+  EXPECT_FALSE(config.resyn.force);
+  EXPECT_TRUE(config.resyn.forbid_complex_gates);
+  EXPECT_TRUE(config.resyn.lvt_only_map);
+  EXPECT_TRUE(config.resyn.verify_cec);
+  EXPECT_DOUBLE_EQ(config.resyn.min_delay_gain_pct, 3.0);
+  EXPECT_DOUBLE_EQ(config.resyn.max_utilization, 0.88);
+
+  std::istringstream input(
+      "[resyn]\n"
+      "enable=false\n"
+      "force=true\n"
+      "forbid_complex_gates=false\n"
+      "lvt_only_map=false\n"
+      "slack_threshold_ns=-0.05\n"
+      "min_delay_gain_pct=5.5\n"
+      "max_utilization=0.82\n"
+      "verify_cec=false\n"
+      "diag_min_lvt_ratio=0.8\n"
+      "diag_max_wire_ratio=0.15\n"
+      "diag_min_complex_delay_ratio=0.35\n"
+      "diag_min_depth_clock_ratio=0.65\n");
+  config.read(input);
+  EXPECT_FALSE(config.resyn.enable);
+  EXPECT_TRUE(config.resyn.force);
+  EXPECT_FALSE(config.resyn.forbid_complex_gates);
+  EXPECT_FALSE(config.resyn.lvt_only_map);
+  EXPECT_NEAR(config.resyn.slack_threshold, -5e-11f, 1e-14f);
+  EXPECT_DOUBLE_EQ(config.resyn.min_delay_gain_pct, 5.5);
+  EXPECT_DOUBLE_EQ(config.resyn.max_utilization, 0.82);
+  EXPECT_FALSE(config.resyn.verify_cec);
+  EXPECT_DOUBLE_EQ(config.resyn.diag_min_lvt_ratio, 0.8);
+  EXPECT_DOUBLE_EQ(config.resyn.diag_max_wire_ratio, 0.15);
+  EXPECT_DOUBLE_EQ(config.resyn.diag_min_complex_delay_ratio, 0.35);
+  EXPECT_DOUBLE_EQ(config.resyn.diag_min_depth_clock_ratio, 0.65);
+
+  const auto text = serialized(config);
+  ecc::RepairConfig restored;
+  std::istringstream saved(text);
+  restored.read(saved);
+  EXPECT_EQ(serialized(restored), text);
+
+  const std::pair<const char*, const char*> invalid[] = {
+      {"resyn.min_delay_gain_pct", "-1"},
+      {"resyn.min_delay_gain_pct", "100"},
+      {"resyn.min_delay_gain_pct", "nan"},
+      {"resyn.max_utilization", "0"},
+      {"resyn.max_utilization", "1.05"},
+      {"resyn.slack_threshold_ns", "inf"},
+      {"resyn.diag_min_lvt_ratio", "-0.1"},
+      {"resyn.diag_min_lvt_ratio", "1.1"},
+      {"resyn.diag_max_wire_ratio", "-0.05"},
+      {"resyn.diag_max_wire_ratio", "1.5"},
+      {"resyn.diag_min_complex_delay_ratio", "-0.1"},
+      {"resyn.diag_min_depth_clock_ratio", "2.5"},
+  };
+  for (const auto& [key, value] : invalid) {
+    EXPECT_THROW(config.set(key, value), std::invalid_argument) << key;
+  }
+}

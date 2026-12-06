@@ -131,6 +131,9 @@ LegacyEccOptions parseLegacyEccFiles(const std::string& env_path,
 
     bool preplace = false;
     bool preplace_gain = false;
+    bool remove_buffers = false;
+    bool midplace = false;
+    bool resyn = false;
     bool legalize_only = false;
     bool hold_only = false;
     bool placement_wire_rc_explicit = false;
@@ -204,6 +207,30 @@ LegacyEccOptions parseLegacyEccFiles(const std::string& env_path,
             preplace_gain = true;
         } else if (opt.key == "-preplace") {
             preplace = true;
+        } else if (opt.key == "-remove_buffers") {
+            remove_buffers = true;
+        } else if (opt.key == "-midplace") {
+            midplace = true;
+        } else if (opt.key == "-resyn") {
+            resyn = true;
+        } else if (opt.key == "-resyn_enable" && opt.has_value) {
+            const int val = parseStrictInt(opt.key, opt.value);
+            if (val != 0 && val != 1) {
+                throw std::invalid_argument("-resyn_enable must be 0 or 1");
+            }
+            result.repair.resyn.enable = (val == 1);
+        } else if (opt.key == "-resyn_force" && opt.has_value) {
+            const int val = parseStrictInt(opt.key, opt.value);
+            if (val != 0 && val != 1) {
+                throw std::invalid_argument("-resyn_force must be 0 or 1");
+            }
+            result.repair.resyn.force = (val == 1);
+        } else if (opt.key == "-resyn_max_util" && opt.has_value) {
+            const double val = parseStrictDouble(opt.key, opt.value);
+            if (val <= 0.0 || val > 1.0) {
+                throw std::invalid_argument("-resyn_max_util must be in (0, 1]");
+            }
+            result.repair.resyn.max_utilization = val;
         } else if (opt.key == "-legalize_only") {
             legalize_only = true;
         } else if (opt.key == "-hold_only") {
@@ -261,7 +288,8 @@ LegacyEccOptions parseLegacyEccFiles(const std::string& env_path,
     // opened cleanly and supplied no design inputs. Exit 0 cleanly.
     if (result.inputs.def.empty() && result.inputs.lef.empty() &&
         result.inputs.liberty.empty() && result.inputs.min_liberty.empty() &&
-        result.inputs.sdc.empty() && !preplace && !hold_only && !legalize_only &&
+        result.inputs.sdc.empty() && !preplace && !remove_buffers &&
+        !midplace && !resyn && !hold_only && !legalize_only &&
         !placement_wire_rc_explicit) {
         result.mode = LegacyEccMode::PreflightNoop;
         return result;
@@ -277,10 +305,12 @@ LegacyEccOptions parseLegacyEccFiles(const std::string& env_path,
     }
 
     const unsigned exclusive_modes =
-        unsigned(preplace) + unsigned(hold_only) + unsigned(legalize_only);
+        unsigned(preplace) + unsigned(remove_buffers) + unsigned(midplace) +
+        unsigned(resyn) + unsigned(hold_only) + unsigned(legalize_only);
     if (exclusive_modes > 1) {
         throw std::invalid_argument(
-            "-preplace, -hold_only, and -legalize_only are mutually exclusive");
+            "-preplace, -remove_buffers, -midplace, -resyn, -hold_only, and "
+            "-legalize_only are mutually exclusive");
     }
 
     if (result.inputs.def.empty()) {
@@ -336,6 +366,14 @@ LegacyEccOptions parseLegacyEccFiles(const std::string& env_path,
             preplace_gain ? LegacyEccMode::PreplaceGain : LegacyEccMode::Preplace;
         result.inputs.global_routing = false;
         result.repair.common.max_fanout = 32;
+    } else if (remove_buffers) {
+        result.mode = LegacyEccMode::RemoveBuffers;
+        result.inputs.global_routing = false;
+    } else if (midplace) {
+        result.mode = LegacyEccMode::Midplace;
+        result.inputs.global_routing = false;
+    } else if (resyn) {
+        result.mode = LegacyEccMode::Resyn;
     } else if (hold_only) {
         result.mode = LegacyEccMode::HoldOnly;
     } else if (legalize_only) {

@@ -22,6 +22,7 @@ set(SOURCES
     repair/area_recovery.cpp
     repair/local_cone_evaluator.cpp
     repair/repeater_tree_opt.cpp
+    repair/abc_resyn.cpp
     repair/setup_ops.cpp repair/cone_opt.cpp repair/buffer.cpp
     algorithms/path.cpp algorithms/pbbi.cpp algorithms/van_ginneken.cpp algorithms/vg_cuda.cpp
     algorithms/gobi.cpp algorithms/gobi_cuda.cpp)

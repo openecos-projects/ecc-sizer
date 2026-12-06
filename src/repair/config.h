@@ -244,6 +244,34 @@ struct HoldRepairSettings {
     void validate() const;
 };
 
+struct ResynSettings {
+    // Enable diagnostic-gated critical-cone resynthesis inside --flow midplace.
+    bool enable = true;
+    // Bypass the diagnostic gate and always run resynthesis when invoked.
+    bool force = false;
+    // Exclude high-stack (>= 4 input, >= 3 transistor stack) combinational gates
+    // during critical-cone technology mapping so ABC builds shallow low-stack trees.
+    bool forbid_complex_gates = true;
+    // Restrict critical-cone technology mapping to the fastest VT library when
+    // multiple VT libraries are loaded.
+    bool lvt_only_map = true;
+    // Endpoints with max setup slack below this threshold (seconds) seed the cut.
+    float slack_threshold = 0.0f;
+    // Minimum relative ABC static-timing delay improvement (%) required to commit.
+    double min_delay_gain_pct = 3.0;
+    // Maximum allowed post-resynthesis standard-cell core utilization (0, 1].
+    // Rejects netlist expansion if projected utilization exceeds this ceiling.
+    double max_utilization = 0.88;
+    // Run in-memory ABC combinational equivalence checking before committing.
+    bool verify_cec = true;
+    // Diagnostic thresholds for automatic triggering inside midplace.
+    double diag_min_lvt_ratio = 0.85;
+    double diag_max_wire_ratio = 0.12;
+    double diag_min_complex_delay_ratio = 0.40;
+    double diag_min_depth_clock_ratio = 0.70;
+    void validate() const;
+};
+
 struct BufferSettings {
     std::optional<unsigned> max_inserted_buffers;
     PathSearchSettings path;
@@ -262,6 +290,7 @@ struct RepairConfig {
     PowerRepairSettings power;
     OrdFlowSettings ord;
     HoldRepairSettings hold;
+    ResynSettings resyn;
     bool wns_vg_hold_roi = false;
     unsigned sta_threads = 8;
 

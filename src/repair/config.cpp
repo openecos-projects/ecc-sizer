@@ -317,6 +317,20 @@ static void visitSettings(Config& c, Visitor&& visit) {
     visit("ord.setup_margin", c.ord.setup_margin, 1.0);
     visit("hold.margin", c.hold.margin, 1.0);
     visit("hold.useful_skew", c.hold.useful_skew, 1.0);
+    visit("resyn.enable", c.resyn.enable, 1.0);
+    visit("resyn.force", c.resyn.force, 1.0);
+    visit("resyn.forbid_complex_gates", c.resyn.forbid_complex_gates, 1.0);
+    visit("resyn.lvt_only_map", c.resyn.lvt_only_map, 1.0);
+    visit("resyn.slack_threshold_ns", c.resyn.slack_threshold, 1e9);
+    visit("resyn.min_delay_gain_pct", c.resyn.min_delay_gain_pct, 1.0);
+    visit("resyn.max_utilization", c.resyn.max_utilization, 1.0);
+    visit("resyn.verify_cec", c.resyn.verify_cec, 1.0);
+    visit("resyn.diag_min_lvt_ratio", c.resyn.diag_min_lvt_ratio, 1.0);
+    visit("resyn.diag_max_wire_ratio", c.resyn.diag_max_wire_ratio, 1.0);
+    visit("resyn.diag_min_complex_delay_ratio",
+          c.resyn.diag_min_complex_delay_ratio, 1.0);
+    visit("resyn.diag_min_depth_clock_ratio",
+          c.resyn.diag_min_depth_clock_ratio, 1.0);
     visit("tolerances.wns_absolute_ns", c.common.tolerances.wns_absolute, 1e9);
     visit("tolerances.tns_absolute_ns", c.common.tolerances.tns_absolute, 1e9);
     visit("tolerances.tns_relative", c.common.tolerances.tns_relative, 1.0);
@@ -497,6 +511,29 @@ void PbbiOptions::validate() const {
 PbbiOptions RepairConfig::pbbiOptions() const {
     return {buffer.pbbi, common, buffer.max_inserted_buffers};
 }
+void ResynSettings::validate() const {
+    require(std::isfinite(slack_threshold), "resyn.slack_threshold_ns must be finite");
+    require(std::isfinite(min_delay_gain_pct) && min_delay_gain_pct >= 0.0 &&
+                min_delay_gain_pct < 100.0,
+            "resyn.min_delay_gain_pct in [0, 100)");
+    require(std::isfinite(max_utilization) && max_utilization > 0.0 &&
+                max_utilization <= 1.0,
+            "resyn.max_utilization in (0, 1]");
+    require(std::isfinite(diag_min_lvt_ratio) && diag_min_lvt_ratio >= 0.0 &&
+                diag_min_lvt_ratio <= 1.0,
+            "resyn.diag_min_lvt_ratio in [0, 1]");
+    require(std::isfinite(diag_max_wire_ratio) && diag_max_wire_ratio >= 0.0 &&
+                diag_max_wire_ratio <= 1.0,
+            "resyn.diag_max_wire_ratio in [0, 1]");
+    require(std::isfinite(diag_min_complex_delay_ratio) &&
+                diag_min_complex_delay_ratio >= 0.0 &&
+                diag_min_complex_delay_ratio <= 1.0,
+            "resyn.diag_min_complex_delay_ratio in [0, 1]");
+    require(std::isfinite(diag_min_depth_clock_ratio) &&
+                diag_min_depth_clock_ratio >= 0.0 &&
+                diag_min_depth_clock_ratio <= 2.0,
+            "resyn.diag_min_depth_clock_ratio in [0, 2]");
+}
 void RepairConfig::validate() const {
     common.validate();
     drv.validate();
@@ -505,6 +542,7 @@ void RepairConfig::validate() const {
     power.validate();
     ord.validate();
     hold.validate();
+    resyn.validate();
     buffer.vg.validate();
     buffer.pbbi.validate();
     require(sta_threads > 0 && sta_threads <= unsigned(std::numeric_limits<int>::max()),

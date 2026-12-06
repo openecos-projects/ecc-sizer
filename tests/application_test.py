@@ -585,6 +585,95 @@ read_spef {{{spef}}}
         self.assertIn("midhfn", mid_def)
         self.assertTrue((self.work / "hfn_mid.odb").is_file())
 
+    def test_resyn_stage_and_midplace_resyn_integration(self):
+        # Build a deep chain of 4-input high-stack gates (NAND4_X1 / AOI211_X1)
+        # between flip-flops with a tight clock so setup violates and ABC
+        # resynthesis restructures & passes in-memory CEC.
+        resyn_v = self.work / "resyn_top.v"
+        lines = [
+            "module resyn_top(input clk, input [7:0] a, output y);",
+            "  wire [7:0] q;",
+            "  wire d_out;",
+        ]
+        for i in range(8):
+            lines.append(f"  DFF_X1 src_{i} (.CK(clk), .D(a[{i}]), .Q(q[{i}]));")
+        # 10-level intentionally deep chain of 4-input complex gates
+        lines.append("  wire n0, n1, n2, n3, n4, n5, n6, n7, n8, n9;")
+        lines.append("  NAND4_X1 g0 (.A1(q[0]), .A2(q[1]), .A3(q[2]), .A4(q[3]), .ZN(n0));")
+        lines.append("  AOI211_X1 g1 (.A(n0), .B(q[4]), .C1(q[5]), .C2(q[6]), .ZN(n1));")
+        lines.append("  NAND4_X1 g2 (.A1(n1), .A2(q[0]), .A3(q[2]), .A4(q[7]), .ZN(n2));")
+        lines.append("  AOI211_X1 g3 (.A(n2), .B(q[1]), .C1(q[3]), .C2(q[4]), .ZN(n3));")
+        lines.append("  NAND4_X1 g4 (.A1(n3), .A2(q[5]), .A3(q[6]), .A4(q[7]), .ZN(n4));")
+        lines.append("  AOI211_X1 g5 (.A(n4), .B(q[0]), .C1(q[1]), .C2(q[2]), .ZN(n5));")
+        lines.append("  NAND4_X1 g6 (.A1(n5), .A2(q[3]), .A3(q[4]), .A4(q[5]), .ZN(n6));")
+        lines.append("  AOI211_X1 g7 (.A(n6), .B(q[6]), .C1(q[7]), .C2(q[0]), .ZN(n7));")
+        lines.append("  NAND4_X1 g8 (.A1(n7), .A2(q[1]), .A3(q[2]), .A4(q[3]), .ZN(n8));")
+        lines.append("  AOI211_X1 g9 (.A(n8), .B(q[4]), .C1(q[5]), .C2(q[6]), .ZN(d_out));")
+        lines.append("  DFF_X1 dst (.CK(clk), .D(d_out), .Q(y));")
+        lines.append("endmodule")
+        resyn_v.write_text("\n".join(lines) + "\n")
+
+        resyn_sdc = self.work / "resyn_top.sdc"
+        resyn_sdc.write_text(
+            "create_clock -name clk -period 0.25 [get_ports clk]\n"
+            "set_input_delay 0.02 -clock clk [get_ports a*]\n"
+            "set_output_delay 0.02 -clock clk [get_ports y]\n"
+        )
+
+        resyn_tcl = self.work / "resyn_seed.tcl"
+        resyn_tcl.write_text(
+            f"read_lef {{{TECH}}}\n"
+            f"read_liberty {{{LIB}}}\n"
+            f"read_verilog {{{resyn_v}}}\n"
+            f"link_design resyn_top\n"
+            f"add_global_connection -net VDD -inst_pattern .* -pin_pattern VDD -power\n"
+            f"add_global_connection -net VSS -inst_pattern .* -pin_pattern VSS -ground\n"
+            f"global_connect\n"
+            f"initialize_floorplan -die_area {{0 0 80 80}} -core_area {{5 5 75 75}} "
+            f"-site FreePDK45_38x28_10R_NP_162NW_34O\n"
+            f"set x 10000\n"
+            f"foreach inst [[ord::get_db_block] getInsts] {{\n"
+            f"  $inst setLocation $x 10000\n"
+            f"  $inst setPlacementStatus PLACED\n"
+            f"  incr x 2500\n"
+            f"}}\n"
+            f"read_sdc {{{resyn_sdc}}}\n"
+        )
+
+        # 1. Standalone --flow resyn,legalize must commit and pass CEC.
+        out_resyn = self.run_sizer(
+            resyn_tcl, "--flow", "resyn,legalize", "--threads", "1",
+            "--output", self.work / "resyn_out",
+        )
+        self.assertIn("resyn-diag:", out_resyn)
+        self.assertIn("resyn: committed", out_resyn)
+        self.assertIn("cec=pass", out_resyn)
+        self.assertIn("resyn finished", out_resyn)
+        self.assertIn("legalize finished", out_resyn)
+        self.assertTrue((self.work / "resyn_out.odb").is_file())
+        out_v = (self.work / "resyn_out.v").read_text()
+        self.assertNotIn("NAND4_X1", out_v)
+        self.assertNotIn("AOI211_X1", out_v)
+
+        # 2. --flow midplace with resyn.enable=false must skip resyn.
+        out_no = self.run_sizer(
+            resyn_tcl, "--flow", "midplace", "--set", "resyn.enable=false",
+            "--threads", "1", "--output", self.work / "mid_no_resyn",
+        )
+        self.assertNotIn("resyn: committed", out_no)
+        self.assertIn("midplace finished", out_no)
+
+        # 3. --flow midplace with default auto-trigger must detect complex gates and commit.
+        out_auto = self.run_sizer(
+            resyn_tcl, "--flow", "midplace", "--threads", "1",
+            "--output", self.work / "mid_auto_resyn",
+        )
+        self.assertIn("resyn-diag:", out_auto)
+        self.assertIn("-> TRIGGER", out_auto)
+        self.assertIn("resyn: committed", out_auto)
+        self.assertIn("cec=pass", out_auto)
+        self.assertIn("midplace finished", out_auto)
+
 
 if __name__ == "__main__":
     unittest.main()
