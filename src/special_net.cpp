@@ -59,18 +59,28 @@ int connectMissingWildcardSpecialNetPins(odb::dbBlock* block) {
 
     int connected = 0;
     for (odb::dbNet* net : block->getNets()) {
-        if (!net->isSpecial() || !net->isWildConnected() || net->isDoNotTouch()) {
+        if (!net->isSpecial() || net->isDoNotTouch()) {
+            continue;
+        }
+        const bool is_wildcard = net->isWildConnected();
+        const bool is_supply = net->getSigType().isSupply();
+        if (!is_wildcard && !is_supply) {
             continue;
         }
 
-        std::unordered_set<std::string> wildcard_mterm_names;
+        std::unordered_set<std::string> candidate_mterm_names;
         for (odb::dbITerm* iterm : net->getITerms()) {
-            if (iterm->isSpecial()) {
-                wildcard_mterm_names.insert(iterm->getMTerm()->getName());
+            if (!iterm->isSpecial()) {
+                continue;
             }
+            if (!is_wildcard &&
+                iterm->getMTerm()->getSigType() != net->getSigType()) {
+                continue;
+            }
+            candidate_mterm_names.insert(iterm->getMTerm()->getName());
         }
 
-        for (const std::string& mterm_name : wildcard_mterm_names) {
+        for (const std::string& mterm_name : candidate_mterm_names) {
             const auto found = iterms_by_mterm_name.find(mterm_name);
             if (found == iterms_by_mterm_name.end()) {
                 continue;
@@ -81,6 +91,11 @@ int connectMissingWildcardSpecialNetPins(odb::dbBlock* block) {
                 odb::dbNet* current_net = iterm->getNet();
                 if ((current_net != nullptr && current_net != net) ||
                     (current_net == nullptr && iterm->getInst()->isDoNotTouch())) {
+                    has_conflict = true;
+                    break;
+                }
+                if (!is_wildcard &&
+                    iterm->getMTerm()->getSigType() != net->getSigType()) {
                     has_conflict = true;
                     break;
                 }

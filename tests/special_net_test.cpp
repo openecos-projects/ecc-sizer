@@ -139,5 +139,34 @@ int main()
 
     std::filesystem::remove(output_path);
     odb::dbDatabase::destroy(db);
+
+    // Explicit (non-wildcard) unique supply SPECIALNETs should also connect
+    // newly inserted buffer PG pins when unambiguous.
+    odb::dbDatabase* db2 = odb::dbDatabase::create();
+    db2->setLogger(logger);
+    odb::dbTech* tech2 = odb::dbTech::create(db2, "tech2");
+    odb::dbLib* lib2 = odb::dbLib::create(db2, "lib2", tech2, '/');
+    odb::dbMaster* master2 = makeBufferMaster(lib2);
+    odb::dbChip* chip2 = odb::dbChip::create(db2, tech2);
+    odb::dbBlock* block2 = odb::dbBlock::create(chip2, "top2");
+    odb::dbInst* inst_a = odb::dbInst::create(block2, master2, "inst_a");
+    odb::dbNet* vdd2 = odb::dbNet::create(block2, "VDD");
+    vdd2->setSpecial();
+    vdd2->setSigType(odb::dbSigType::POWER);
+    inst_a->findITerm("VDD")->connect(vdd2);
+    inst_a->findITerm("VDD")->setSpecial();
+    odb::dbNet* vss2 = odb::dbNet::create(block2, "VSS");
+    vss2->setSpecial();
+    vss2->setSigType(odb::dbSigType::GROUND);
+    inst_a->findITerm("VSS")->connect(vss2);
+    inst_a->findITerm("VSS")->setSpecial();
+
+    odb::dbInst* inserted2 = odb::dbInst::create(block2, master2, "hold_buf1");
+    passed &= expect(ecc::connectMissingWildcardSpecialNetPins(block2) == 2,
+                     "explicit unique supply SPECIALNETs connect inserted PG pins");
+    passed &= expect(inserted2->findITerm("VDD")->getNet() == vdd2 &&
+                         inserted2->findITerm("VSS")->getNet() == vss2,
+                     "inserted PG pins match explicit supply nets");
+    odb::dbDatabase::destroy(db2);
     return passed ? 0 : 1;
 }
