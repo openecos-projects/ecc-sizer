@@ -74,11 +74,15 @@ void runOrdSetup(DesignSession& session, const OrdFlowSettings& settings,
 }
 
 void runOrdHold(DesignSession& session, const HoldRepairSettings& settings,
-                const std::function<void()>& place_and_refresh) {
+                const std::function<void()>& place_and_refresh,
+                const std::function<void()>& before_pass) {
     settings.validate();
     const std::string margin = formatMargin(settings.margin);
     reportHoldSlacks(session, "before");
     for (unsigned pass = 0; pass < 2; ++pass) {
+        if (before_pass) {
+            before_pass();
+        }
         session.prepareForOpenRoadRepair();
         session.command({"repair_timing", "-hold", "-hold_margin", margin,
                          "-skip_pin_swap", "-verbose"});

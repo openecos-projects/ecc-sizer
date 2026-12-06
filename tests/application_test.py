@@ -380,6 +380,11 @@ read_spef {{{spef}}}
         output = self.run_sizer("-env", "hold.env_file", "-f", "hold.cmd_file")
         self.assertIn("hold finished", output)
         self.assertIn("dual_corner_slack", output)
+        self.assertTrue(
+            "hold: incremental Abacus legalized" in output
+            or "hold: pass made 0 netlist/placement edits; skipping legalization" in output,
+            output,
+        )
         self.assertNotIn("  BUF_X1\n", output)
         self.assertTrue((self.work / "hold_out.def.gz").is_file())
         self.assertTrue((self.work / "hold_out.v.gz").is_file())

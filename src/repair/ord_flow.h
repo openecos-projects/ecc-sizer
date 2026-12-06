@@ -19,9 +19,10 @@ void runOrdSetup(DesignSession& session, const OrdFlowSettings& settings,
                  const std::function<void()>& place_and_refresh);
 
 // Run dual-pass OpenROAD hold repair:
-//   2x (repair_timing -hold -hold_margin <M> -skip_pin_swap -verbose
+//   2x (before_pass + repair_timing -hold -hold_margin <M> -skip_pin_swap -verbose
 //       + reconnect supplies + legalize + parasitics/STA refresh)
 // Logs dual-corner (typ setup + min hold) slacks when both scenes exist.
 void runOrdHold(DesignSession& session, const HoldRepairSettings& settings,
-                const std::function<void()>& place_and_refresh);
+                const std::function<void()>& place_and_refresh,
+                const std::function<void()>& before_pass = {});
 } // namespace ecc

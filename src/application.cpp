@@ -1238,9 +1238,229 @@ class ApplicationFlow {
         case Stage::Fanout:
             runFanout();
             break;
-        case Stage::Hold:
-            runOrdHold(session, options.repair.hold, placeAndFullRefresh);
+        case Stage::Hold: {
+            const bool gr_mode =
+                options.inputs.global_routing && !session.hasExtractedParasitics();
+            if (gr_mode && !session.isGrClean()) {
+                session.refreshFullGlobalRouting();
+            }
+            bool placement_known_legal = false;
+            if (!preplace && !block->getRows().empty()) {
+                try {
+                    session.design().getOpendp()->checkPlacement(false);
+                    placement_known_legal = true;
+                } catch (const std::exception&) {
+                    placement_known_legal = false;
+                }
+            }
+
+            struct HoldInstSnap {
+                std::string name;
+                int width = 0;
+                int x = 0;
+                int y = 0;
+            };
+            std::unordered_map<uint32_t, HoldInstSnap> pre_insts;
+            IncrementalAbacus hold_abacus;
+            bool use_inc_abacus =
+                !preplace &&
+                hold_abacus.init(block, runtime.constraints.excluded_instances,
+                                 options.dp_padding);
+
+            auto snapshot_before_pass = [&]() {
+                pre_insts.clear();
+                pre_insts.reserve(block->getInsts().size());
+                for (auto* inst : block->getInsts()) {
+                    if (!inst || !inst->getMaster()) {
+                        continue;
+                    }
+                    int x = 0, y = 0;
+                    inst->getLocation(x, y);
+                    pre_insts.emplace(
+                        inst->getId(),
+                        HoldInstSnap{
+                            inst->getName(),
+                            static_cast<int>(inst->getMaster()->getWidth()),
+                            x, y});
+                }
+            };
+
+            auto hold_place_and_refresh = [&]() {
+                std::vector<odb::dbInst*> inserted;
+                std::vector<odb::dbInst*> resized;
+                std::vector<odb::dbInst*> moved_by_rsz;
+                size_t matched_pre = 0;
+                bool id_reused_or_removed = false;
+
+                for (auto* inst : block->getInsts()) {
+                    if (!inst || !inst->getMaster()) {
+                        continue;
+                    }
+                    const int cur_w =
+                        static_cast<int>(inst->getMaster()->getWidth());
+                    int cur_x = 0, cur_y = 0;
+                    inst->getLocation(cur_x, cur_y);
+                    const auto it = pre_insts.find(inst->getId());
+                    if (it == pre_insts.end()) {
+                        inserted.push_back(inst);
+                    } else if (it->second.name != inst->getName()) {
+                        id_reused_or_removed = true;
+                    } else {
+                        ++matched_pre;
+                        if (it->second.width != cur_w) {
+                            resized.push_back(inst);
+                        }
+                        if (it->second.x != cur_x || it->second.y != cur_y) {
+                            moved_by_rsz.push_back(inst);
+                        }
+                    }
+                }
+                if (matched_pre != pre_insts.size()) {
+                    id_reused_or_removed = true;
+                }
+
+                const bool zero_edits =
+                    inserted.empty() && resized.empty() &&
+                    moved_by_rsz.empty() && !id_reused_or_removed;
+                if (zero_edits && placement_known_legal) {
+                    if (gr_mode) {
+                        session.resumeIncrementalGr();
+                        session.markGrClean();
+                    }
+                    spdlog::info(
+                        "hold: pass made 0 netlist/placement edits; skipping "
+                        "legalization");
+                    return;
+                }
+
+                bool inc_ok = false;
+                if (use_inc_abacus && !id_reused_or_removed) {
+                    if (gr_mode) {
+                        session.resumeIncrementalGr();
+                    }
+                    hold_abacus.beginTx();
+                    bool tx_open = true;
+                    bool ok = true;
+                    for (auto* inst : inserted) {
+                        int x = 0, y = 0;
+                        inst->getLocation(x, y);
+                        if (!hold_abacus.insertCell(inst, x, y)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) {
+                        for (auto* inst : resized) {
+                            const int cur_w = static_cast<int>(
+                                inst->getMaster()->getWidth());
+                            if (!hold_abacus.resizeCell(inst, cur_w)) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (ok) {
+                        for (auto* inst : moved_by_rsz) {
+                            int x = 0, y = 0;
+                            inst->getLocation(x, y);
+                            if (!hold_abacus.moveCell(inst, x, y)) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    std::vector<odb::dbInst*> moved_insts;
+                    if (ok) {
+                        hold_abacus.applyPendingToDb(&moved_insts);
+                        ok = hold_abacus.verifyLegal();
+                    }
+                    if (ok) {
+                        try {
+                            session.design().getOpendp()->checkPlacement(false);
+                        } catch (const std::exception& err) {
+                            spdlog::warn(
+                                "hold: incremental Abacus check_placement "
+                                "failed ({}); retrying/falling back",
+                                err.what());
+                            ok = false;
+                        }
+                    }
+                    if (!ok) {
+                        hold_abacus.rollbackTx();
+                        tx_open = false;
+                        if (hold_abacus.rightPadSites() > 0 &&
+                            hold_abacus.init(
+                                block, runtime.constraints.excluded_instances,
+                                /*right_pad_sites=*/0)) {
+                            moved_insts.clear();
+                            hold_abacus.applyPendingToDb(&moved_insts);
+                            ok = hold_abacus.verifyLegal();
+                            if (ok) {
+                                try {
+                                    session.design().getOpendp()->checkPlacement(
+                                        false);
+                                } catch (const std::exception& err) {
+                                    spdlog::warn(
+                                        "hold: pad=0 incremental Abacus "
+                                        "check_placement failed ({}); falling "
+                                        "back to full legalizer",
+                                        err.what());
+                                    ok = false;
+                                }
+                            }
+                        }
+                    }
+                    if (ok) {
+                        if (tx_open) {
+                            hold_abacus.commitTx();
+                        }
+                        placement_known_legal = true;
+                        inc_ok = true;
+                        if (gr_mode) {
+                            std::vector<odb::dbInst*> dirty_insts = moved_insts;
+                            dirty_insts.insert(dirty_insts.end(),
+                                               inserted.begin(),
+                                               inserted.end());
+                            dirty_insts.insert(dirty_insts.end(),
+                                               resized.begin(), resized.end());
+                            dirty_insts.insert(dirty_insts.end(),
+                                               moved_by_rsz.begin(),
+                                               moved_by_rsz.end());
+                            session.markInstancesDirtyForIncrementalGr(
+                                dirty_insts);
+                        }
+                        session.refresh();
+                        if (gr_mode) {
+                            session.markGrClean();
+                        }
+                        const double dbu = std::max(
+                            1.0, double(block->getDbUnitsPerMicron()));
+                        spdlog::info(
+                            "hold: incremental Abacus legalized (+{} bufs, {} "
+                            "resized, {} moved, right_pad={}, max_disp={:.2f}um)",
+                            inserted.size(), resized.size(), moved_insts.size(),
+                            hold_abacus.rightPadSites(),
+                            hold_abacus.maxDisplacementDbu() / dbu);
+                    } else {
+                        use_inc_abacus = false;
+                    }
+                }
+
+                if (!inc_ok) {
+                    placeAndFullRefresh();
+                    placement_known_legal = true;
+                    use_inc_abacus =
+                        !preplace &&
+                        hold_abacus.init(
+                            block, runtime.constraints.excluded_instances,
+                            options.dp_padding);
+                }
+            };
+
+            runOrdHold(session, options.repair.hold, hold_place_and_refresh,
+                       snapshot_before_pass);
             break;
+        }
         case Stage::Preplace:
         case Stage::PreplaceGain: {
             session.command({"set_wire_rc"});
