@@ -60,7 +60,7 @@ else()
 endif()
 
 add_library(sizer_algorithms STATIC ${SOURCES})
-add_executable(Sizer application.cpp design_session.cpp ecc_compat.cpp repair/ord_flow.cpp)
+add_executable(Sizer application.cpp design_session.cpp ecc_compat.cpp repair/ord_flow.cpp repair/useful_skew.cpp)
 target_include_directories(sizer_algorithms PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(sizer_algorithms PUBLIC openroad sizer_placement)
 target_link_libraries(Sizer sizer_algorithms)

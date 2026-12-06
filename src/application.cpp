@@ -28,6 +28,8 @@
 #include "repair/config.h"
 #include "repair/drv.h"
 #include "repair/ord_flow.h"
+#include "repair/useful_skew.h"
+#include "sta/Units.hh"
 #include "repair/area_recovery.h"
 #include "repair/cone_opt.h"
 #include "repair/sensitivity.h"
@@ -1266,6 +1268,20 @@ class ApplicationFlow {
                 !preplace &&
                 hold_abacus.init(block, runtime.constraints.excluded_instances,
                                  options.dp_padding);
+
+            if (options.repair.hold.useful_skew && use_inc_abacus) {
+                UsefulSkewSettings uskew_cfg;
+                uskew_cfg.enabled = true;
+                uskew_cfg.hold_margin_s =
+                    sta->units()->timeUnit()->userToSta(
+                        options.repair.hold.margin);
+                const auto uskew_res = runDualCornerUsefulSkew(
+                    session, uskew_cfg, &hold_abacus,
+                    runtime.constraints.excluded_instances, gr_mode);
+                if (uskew_res.placement_legalized) {
+                    placement_known_legal = true;
+                }
+            }
 
             auto snapshot_before_pass = [&]() {
                 pre_insts.clear();

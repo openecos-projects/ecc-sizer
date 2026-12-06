@@ -316,6 +316,7 @@ static void visitSettings(Config& c, Visitor&& visit) {
     visit("ord.cap_margin", c.ord.cap_margin, 1.0);
     visit("ord.setup_margin", c.ord.setup_margin, 1.0);
     visit("hold.margin", c.hold.margin, 1.0);
+    visit("hold.useful_skew", c.hold.useful_skew, 1.0);
     visit("tolerances.wns_absolute_ns", c.common.tolerances.wns_absolute, 1e9);
     visit("tolerances.tns_absolute_ns", c.common.tolerances.tns_absolute, 1e9);
     visit("tolerances.tns_relative", c.common.tolerances.tns_relative, 1.0);

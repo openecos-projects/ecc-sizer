@@ -239,6 +239,8 @@ struct OrdFlowSettings {
 struct HoldRepairSettings {
     // OpenROAD repair_timing -hold margin (OpenROAD UI time units, >= 0).
     double margin = 0.0;
+    // Run dual-corner post-CTS useful clock skew optimization before hold repair.
+    bool useful_skew = true;
     void validate() const;
 };
 
