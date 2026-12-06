@@ -760,7 +760,12 @@ ResynDiagnostics AbcResynRepairer::diagnose(odb::dbBlock* /*block*/,
         diag.clock_period > 0.0 ? (diag.avg_stages * diag.d_fo4) / diag.clock_period
                                 : 0.0;
 
+    const bool nontrivial_violation =
+        diag.wns <= -0.12e-9f ||
+        (diag.clock_period > 0.0 &&
+         static_cast<double>(-diag.wns) >= 0.05 * diag.clock_period);
     const bool sizing_saturated =
+        nontrivial_violation &&
         diag.lvt_ratio >= options.diag_min_lvt_ratio &&
         diag.wire_delay_ratio <= options.diag_max_wire_ratio;
     const bool topology_bound =
@@ -1000,6 +1005,7 @@ ResynResult AbcResynRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             abc::Abc_NtkToLogic(mapped_in.get()), &abc::Abc_NtkDelete);
         if (!before_logic) {
             result.message = "ABC Abc_NtkToLogic failed";
+            spdlog::warn("resyn: aborted ({})", result.message);
             return result;
         }
         // Abc_NtkToLogic does not propagate pManFunc from mapped netlists.
@@ -1018,6 +1024,7 @@ ResynResult AbcResynRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             &abc::Abc_NtkDelete);
         if (!before_aig) {
             result.message = "ABC baseline strash failed";
+            spdlog::warn("resyn: aborted ({})", result.message);
             return result;
         }
 
@@ -1034,10 +1041,8 @@ ResynResult AbcResynRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         abc::Abc_FrameReplaceCurrentNetwork(
             frame, abc::Abc_NtkDup(before_aig.get()));
 
-        // Proven timing-restructuring recipe:
-        //   resyn2 -> 2x SOP-balancing (if -g -K 6) -> dch -f ->
-        //   map -D 1.0 -M 0.0 -> buffer -c -> upsize -> dnsize -> topo.
-        const char* commands[] = {
+        // Stage A: Technology-independent AIG depth & SOP balancing.
+        const char* aig_commands[] = {
             "balance; rewrite; refactor; balance; rewrite; rewrite -z; "
             "balance; refactor -z; rewrite -z; balance",
             "if -g -K 6",
@@ -1045,41 +1050,70 @@ ResynResult AbcResynRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             "balance",
             "if -g -K 6",
             "strash",
-            "dch -f",
-            "map -D 1.0 -M 0.0",
-            "buffer -c",
-            "upsize",
-            "dnsize",
-            "topo",
         };
-
-        for (const char* cmd : commands) {
+        for (const char* cmd : aig_commands) {
             if (abc::Cmd_CommandExecute(frame, cmd) != 0) {
-                result.message = std::string("ABC command failed: ") + cmd;
+                result.message = std::string("ABC AIG command failed: ") + cmd;
+                spdlog::warn("resyn: aborted ({})", result.message);
                 return result;
             }
+        }
+
+        // Keep balanced AIG snapshot so we can retry with area-aware delay
+        // relaxation if aggressive timing mapping exceeds max_utilization.
+        utl::UniquePtrWithDeleter<abc::Abc_Ntk_t> balanced_aig(
+            abc::Abc_NtkDup(abc::Abc_FrameReadNtk(frame)), &abc::Abc_NtkDelete);
+
+        // Stage B: Timing technology mapping + buffering/upsizing.
+        // Intentionally omit zero-wireload `dnsize` so gates are not shrunk to
+        // sub-1x minimum drive before Phase-2 placement spreads wireloads.
+        auto runMapAndSize = [&](const std::string& map_cmd) -> bool {
+            // Best-effort dch -f (may skip/fail on rare huge choice graphs).
+            (void)abc::Cmd_CommandExecute(frame, "dch -f");
+            if (abc::Cmd_CommandExecute(frame, map_cmd.c_str()) != 0) {
+                result.message = "ABC map failed: " + map_cmd;
+                return false;
+            }
+            // Save valid mapped network before optional SCL buffer/upsize.
+            abc::Abc_Ntk_t* mapped_cur = abc::Abc_FrameReadNtk(frame);
+            if (!mapped_cur || !abc::Abc_NtkHasMapping(mapped_cur)) {
+                result.message = "ABC map produced unmapped network";
+                return false;
+            }
+            utl::UniquePtrWithDeleter<abc::Abc_Ntk_t> mapped_backup(
+                abc::Abc_NtkDup(mapped_cur), &abc::Abc_NtkDelete);
+            if (mapped_backup) {
+                mapped_backup->pManFunc = mapped_cur->pManFunc;
+            }
+            // Abc_SclCheckNtk inside buffer/upsize requires strict topological order.
+            const bool scl_ok =
+                abc::Cmd_CommandExecute(frame, "topo") == 0 &&
+                abc::Cmd_CommandExecute(frame, "buffer -c") == 0 &&
+                abc::Cmd_CommandExecute(frame, "upsize") == 0 &&
+                abc::Cmd_CommandExecute(frame, "topo") == 0;
+            abc::Abc_Ntk_t* after_scl = abc::Abc_FrameReadNtk(frame);
+            if (!scl_ok || !after_scl || !abc::Abc_NtkHasMapping(after_scl)) {
+                if (mapped_backup) {
+                    abc::Abc_FrameReplaceCurrentNetwork(
+                        frame, mapped_backup.release());
+                    (void)abc::Cmd_CommandExecute(frame, "topo");
+                }
+            }
+            return true;
+        };
+
+        if (!runMapAndSize("map -D 1.0 -M 0.0")) {
+            spdlog::warn("resyn: aborted ({})", result.message);
+            return result;
         }
 
         abc::Abc_Ntk_t* opt_logic = abc::Abc_FrameReadNtk(frame);
         if (!opt_logic || !abc::Abc_NtkHasMapping(opt_logic)) {
             result.message = "ABC produced unmapped or empty network";
+            spdlog::warn("resyn: aborted ({})", result.message);
             return result;
         }
 
-        result.abc_delay_after_ps =
-            measureSclDelayPs(map_lib.abc_library(), opt_logic);
-        result.abc_levels_after = abc::Abc_NtkLevel(opt_logic);
-        result.cut_instances_after =
-            static_cast<unsigned>(abc::Abc_NtkNodeNum(opt_logic));
-
-        const double gain_pct =
-            result.abc_delay_before_ps > 0.0
-                ? 100.0 *
-                      (result.abc_delay_before_ps - result.abc_delay_after_ps) /
-                      result.abc_delay_before_ps
-                : 0.0;
-
-        // Guard against excessive utilization growth on already-dense layouts.
         const double core_area_um2 = computeCoreAreaUm2(block);
         const double existing_area_um2 = computeStdCellAreaUm2(block);
         double cut_before_area = 0.0;
@@ -1089,14 +1123,58 @@ ResynResult AbcResynRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 cut_before_area += static_cast<double>(lcell->area());
             }
         }
-        const double cut_after_area = measureMappedAbcArea(opt_logic);
-        if (core_area_um2 > 0.0) {
-            result.util_before = existing_area_um2 / core_area_um2;
-            result.util_after =
-                std::max(0.0, existing_area_um2 +
-                                  (cut_after_area - cut_before_area)) /
-                core_area_um2;
+        auto evaluateMapped = [&](abc::Abc_Ntk_t* ntk) {
+            result.abc_delay_after_ps =
+                measureSclDelayPs(map_lib.abc_library(), ntk);
+            result.abc_levels_after = abc::Abc_NtkLevel(ntk);
+            result.cut_instances_after =
+                static_cast<unsigned>(abc::Abc_NtkNodeNum(ntk));
+            const double cut_after_area = measureMappedAbcArea(ntk);
+            if (core_area_um2 > 0.0) {
+                result.util_before = existing_area_um2 / core_area_um2;
+                result.util_after =
+                    std::max(0.0, existing_area_um2 +
+                                      (cut_after_area - cut_before_area)) /
+                    core_area_um2;
+            }
+        };
+        evaluateMapped(opt_logic);
+
+        // If aggressive min-delay mapping exceeds max_utilization, retry with
+        // progressively relaxed delay targets (+15%, +25%) to reclaim area.
+        const double min_delay_ps = result.abc_delay_after_ps;
+        for (double relax_factor : {1.15, 1.25}) {
+            if (options.force || core_area_um2 <= 0.0 || !balanced_aig ||
+                result.util_after <= options.max_utilization ||
+                result.util_after <= result.util_before + 0.005 ||
+                min_delay_ps <= 0.0) {
+                break;
+            }
+            const double relaxed_delay_ps = min_delay_ps * relax_factor;
+            abc::Abc_FrameReplaceCurrentNetwork(
+                frame, abc::Abc_NtkDup(balanced_aig.get()));
+            const std::string relaxed_cmd =
+                "map -D " + std::to_string(relaxed_delay_ps) + " -M 0.0";
+            if (runMapAndSize(relaxed_cmd)) {
+                abc::Abc_Ntk_t* relaxed_logic = abc::Abc_FrameReadNtk(frame);
+                if (relaxed_logic && abc::Abc_NtkHasMapping(relaxed_logic)) {
+                    opt_logic = relaxed_logic;
+                    evaluateMapped(opt_logic);
+                    spdlog::info(
+                        "resyn: retried with area-relaxed map ({}) -> "
+                        "util={:.1f}% delay={:.1f}ps",
+                        relaxed_cmd, 100.0 * result.util_after,
+                        result.abc_delay_after_ps);
+                }
+            }
         }
+
+        const double gain_pct =
+            result.abc_delay_before_ps > 0.0
+                ? 100.0 *
+                      (result.abc_delay_before_ps - result.abc_delay_after_ps) /
+                      result.abc_delay_before_ps
+                : 0.0;
 
         if (!options.force && result.abc_delay_before_ps > 0.0 &&
             gain_pct < options.min_delay_gain_pct) {

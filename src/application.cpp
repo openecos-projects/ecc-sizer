@@ -1980,12 +1980,33 @@ class ApplicationFlow {
             break;
         }
         case Stage::RemoveBuffers: {
+            std::vector<std::pair<odb::dbNet*, bool>> saved_inout_dt;
+            auto* resizer = session.design().getResizer();
+            auto* netw = sta->getDbNetwork();
+            for (odb::dbBTerm* bterm : block->getBTerms()) {
+                if (bterm->getIoType() == odb::dbIoType::INOUT) {
+                    if (odb::dbNet* dnet = bterm->getNet()) {
+                        const bool prev = dnet->isDoNotTouch();
+                        saved_inout_dt.emplace_back(dnet, prev);
+                        dnet->setDoNotTouch(true);
+                        if (resizer) {
+                            resizer->setDontTouch(netw->dbToSta(dnet), true);
+                        }
+                    }
+                }
+            }
             session.command({"set_wire_rc"});
             const std::string clocks = session.command({"all_clocks"});
             if (!clocks.empty()) {
                 session.command({"unset_propagated_clock", clocks});
             }
             session.command({"remove_buffers"});
+            for (const auto& [dnet, prev] : saved_inout_dt) {
+                dnet->setDoNotTouch(prev);
+                if (resizer) {
+                    resizer->setDontTouch(netw->dbToSta(dnet), prev);
+                }
+            }
             session.reconnectSupplies();
             break;
         }
@@ -2009,6 +2030,22 @@ class ApplicationFlow {
             // After the initial HFN+sizing pass exposes true logic-topology
             // bottlenecks, diagnostic-gated ABC critical-cone resynthesis runs
             // when needed, followed by a clean HFN+sizing pass for Phase-2 GP.
+            // Protect bidirectional INOUT port nets from unidirectional buffering.
+            std::vector<std::pair<odb::dbNet*, bool>> saved_inout_dt;
+            auto* resizer = session.design().getResizer();
+            auto* netw = sta->getDbNetwork();
+            for (odb::dbBTerm* bterm : block->getBTerms()) {
+                if (bterm->getIoType() == odb::dbIoType::INOUT) {
+                    if (odb::dbNet* dnet = bterm->getNet()) {
+                        const bool prev = dnet->isDoNotTouch();
+                        saved_inout_dt.emplace_back(dnet, prev);
+                        dnet->setDoNotTouch(true);
+                        if (resizer) {
+                            resizer->setDontTouch(netw->dbToSta(dnet), true);
+                        }
+                    }
+                }
+            }
             const std::string clocks = session.command({"all_clocks"});
             if (!clocks.empty()) {
                 session.command({"unset_propagated_clock", clocks});
@@ -2054,6 +2091,12 @@ class ApplicationFlow {
                 sta->fanoutViolationCount(sta::MinMax::max(), sta->modes());
             if (residual_drv > 0) {
                 runOrdDesign(session, options.repair.ord, refresh);
+            }
+            for (const auto& [dnet, prev] : saved_inout_dt) {
+                dnet->setDoNotTouch(prev);
+                if (resizer) {
+                    resizer->setDontTouch(netw->dbToSta(dnet), prev);
+                }
             }
             session.reconnectSupplies();
             break;
