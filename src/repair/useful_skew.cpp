@@ -1932,7 +1932,9 @@ UsefulSkewResult runDualCornerUsefulSkew(
         session.reconnectSupplies();
         sta->clkPinsInvalid(cmd_mode);
         sta->ensureClkNetwork(cmd_mode);
+        std::vector<odb::dbNet*> round_ecc_nets;
         if (gr_mode) {
+            round_ecc_nets = session.collectEccGrNetsForInstances(moved_insts);
             session.markInstancesDirtyForIncrementalGr(moved_insts);
         }
         tx.suspend();
@@ -2020,7 +2022,24 @@ UsefulSkewResult runDualCornerUsefulSkew(
             sta->clkPinsInvalid(cmd_mode);
             sta->ensureClkNetwork(cmd_mode);
             if (gr_mode) {
-                session.markInstancesDirtyForIncrementalGr(surviving_moved);
+                const auto restored = session.restoreEccGrNets(round_ecc_nets);
+                std::vector<odb::dbNet*> non_restored;
+                std::unordered_set<odb::dbNet*> seen_nr;
+                for (auto* inst : surviving_moved) {
+                    if (!inst) {
+                        continue;
+                    }
+                    for (auto* it : inst->getITerms()) {
+                        auto* n = it->getNet();
+                        if (n && !restored.contains(n->getId()) &&
+                            seen_nr.insert(n).second) {
+                            non_restored.push_back(n);
+                        }
+                    }
+                }
+                if (!non_restored.empty()) {
+                    session.markNetsDirtyForIncrementalGr(non_restored);
+                }
             }
             session.refresh();
             break;
@@ -2268,10 +2287,12 @@ UsefulSkewResult runDualCornerUsefulSkew(
             }
 
             session.reconnectSupplies();
+            std::vector<odb::dbNet*> polish_ecc_nets;
             if (gr_mode) {
                 std::vector<odb::dbInst*> dirty = pmoved;
                 dirty.insert(dirty.end(), resized_insts.begin(),
                              resized_insts.end());
+                polish_ecc_nets = session.collectEccGrNetsForInstances(dirty);
                 session.markInstancesDirtyForIncrementalGr(dirty);
             }
             ptx.suspend();
@@ -2323,10 +2344,28 @@ UsefulSkewResult runDualCornerUsefulSkew(
                 abacus->rollbackTx();
                 ptx.rollback();
                 if (gr_mode) {
+                    const auto restored =
+                        session.restoreEccGrNets(polish_ecc_nets);
                     std::vector<odb::dbInst*> dirty = pmoved;
                     dirty.insert(dirty.end(), resized_insts.begin(),
                                  resized_insts.end());
-                    session.markInstancesDirtyForIncrementalGr(dirty);
+                    std::vector<odb::dbNet*> non_restored;
+                    std::unordered_set<odb::dbNet*> seen_nr;
+                    for (auto* inst : dirty) {
+                        if (!inst) {
+                            continue;
+                        }
+                        for (auto* it : inst->getITerms()) {
+                            auto* n = it->getNet();
+                            if (n && !restored.contains(n->getId()) &&
+                                seen_nr.insert(n).second) {
+                                non_restored.push_back(n);
+                            }
+                        }
+                    }
+                    if (!non_restored.empty()) {
+                        session.markNetsDirtyForIncrementalGr(non_restored);
+                    }
                 }
                 session.refresh();
                 break;

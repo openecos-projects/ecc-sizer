@@ -95,6 +95,10 @@ class DesignSession {
     void markInstancesDirtyForIncrementalGr(const std::vector<odb::dbInst*>& insts);
     void markNetsDirtyForIncrementalGr(const std::vector<odb::dbNet*>& nets,
                                        bool created_instances = false);
+    std::vector<odb::dbNet*> collectEccGrNetsForInstances(
+        const std::vector<odb::dbInst*>& insts) const;
+    std::unordered_set<uint32_t> restoreEccGrNets(
+        const std::vector<odb::dbNet*>& nets);
     void drainDirtyAnalysisIds(std::unordered_set<uint32_t>& net_ids,
                                std::unordered_set<uint32_t>& inst_ids);
     void markGrClean();
@@ -109,9 +113,11 @@ class DesignSession {
     void runFullGlobalRouting(bool attach_incremental_guard,
                               int min_congestion_iters = 0);
     class GrMoveObserver;
+    struct EccGrCache;
     std::unique_ptr<ord::Tech> tech_;
     std::unique_ptr<ord::Design> design_;
     std::unique_ptr<GrMoveObserver> gr_move_observer_;
+    std::unique_ptr<EccGrCache> ecc_gr_cache_;
     std::unique_ptr<est::IncrementalParasiticsGuard> incremental_gr_guard_;
     std::unordered_set<uint32_t> skipped_clock_net_ids_;
     DesignInputs inputs_;
