@@ -2001,6 +2001,7 @@ void DesignSession::runFullGlobalRouting(bool attach_incremental_guard,
     auto* sta = timing();
     auto* network = sta->getDbNetwork();
 
+    estimator->clearSpefNets();
     command({"estimate_parasitics", "-placement"});
     router->clear();
     router->clearNetsToRoute();

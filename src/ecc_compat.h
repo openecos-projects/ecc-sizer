@@ -17,7 +17,8 @@ enum class LegacyEccMode {
     Resyn,
     HoldOnly,
     LegalizeOnly,
-    PostCtsSetup
+    PostCtsSetup,
+    SetupPolish
 };
 
 struct LegacyEccOptions {

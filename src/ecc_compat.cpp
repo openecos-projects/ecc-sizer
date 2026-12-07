@@ -137,6 +137,7 @@ LegacyEccOptions parseLegacyEccFiles(const std::string& env_path,
     bool resyn = false;
     bool legalize_only = false;
     bool hold_only = false;
+    bool setup_polish = false;
     bool placement_wire_rc_explicit = false;
     std::optional<unsigned> dp_padding_override;
     std::optional<double> hold_margin_override;
@@ -251,6 +252,8 @@ LegacyEccOptions parseLegacyEccFiles(const std::string& env_path,
             legalize_only = true;
         } else if (opt.key == "-hold_only") {
             hold_only = true;
+        } else if (opt.key == "-setup_polish") {
+            setup_polish = true;
         } else if (opt.key == "-hold_margin" && opt.has_value) {
             const double val = parseStrictDouble(opt.key, opt.value);
             if (val < 0.0) {
@@ -395,6 +398,23 @@ LegacyEccOptions parseLegacyEccFiles(const std::string& env_path,
         result.mode = LegacyEccMode::HoldOnly;
     } else if (legalize_only) {
         result.mode = LegacyEccMode::LegalizeOnly;
+    } else if (setup_polish) {
+        result.mode = LegacyEccMode::SetupPolish;
+        result.repair.common.tolerances.check_hold = false;
+        result.repair.common.tolerances.check_drv = true;
+        result.repair.common.allow_sequential_resize = true;
+        result.repair.setup.max_area_growth.reset();
+        result.repair.buffer.path.max_area_growth.reset();
+        result.repair.buffer.path.rollback_on_final_placement = false;
+        result.repair.buffer.path.use_dap = true;
+        result.repair.buffer.path.max_paths = 32;
+        result.repair.buffer.path.max_trials = 60;
+        result.repair.buffer.path.search_patience = 16;
+        result.repair.buffer.path.placement = PathPlacement::Final;
+        if (result.inputs.global_routing) {
+            result.repair.buffer.path.verification = PathVerification::Final;
+            result.inputs.gr_adjustment = gr_adjustment_override.value_or(0.1);
+        }
     } else {
         result.mode = LegacyEccMode::PostCtsSetup;
         result.repair.common.tolerances.check_hold = false;

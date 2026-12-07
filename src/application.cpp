@@ -108,6 +108,7 @@ struct Options {
     spdlog::level::level_enum level = spdlog::level::info;
     bool help = false;
     bool preflight_noop = false;
+    bool setup_polish = false;
 };
 
 constexpr auto help = R"(Usage:
@@ -282,6 +283,11 @@ static Options parseOptions(int argc, char** argv) {
             result.stages = {Stage::Legalize};
             break;
         case LegacyEccMode::PostCtsSetup:
+            result.stages = {Stage::FwdSlew, Stage::OrdDesign, Stage::ConeOpt,
+                             Stage::Legalize};
+            break;
+        case LegacyEccMode::SetupPolish:
+            result.setup_polish = true;
             result.stages = {Stage::FwdSlew, Stage::OrdDesign, Stage::ConeOpt,
                              Stage::Legalize};
             break;
@@ -1466,6 +1472,19 @@ class ApplicationFlow {
             cone_options.max_inserted_buffers =
                 options.repair.buffer.max_inserted_buffers;
             cone_options.dap_area_weight = options.repair.buffer.path.dap_area_weight;
+            if (options.setup_polish) {
+                cone_options.run_zero_disp_prepass = true;
+                cone_options.run_wide_band = false;
+                cone_options.run_tns_band = true;
+                cone_options.run_wns_focus = true;
+                cone_options.run_area_recovery = false;
+                cone_options.run_post_legalize_polish = true;
+                cone_options.zero_disp_max_trials = 25;
+                cone_options.tns_band_max_trials = 30;
+                cone_options.wns_focus_max_trials = 45;
+                cone_options.polish_max_trials = 20;
+                cone_options.common.tolerances.check_drv = true;
+            }
             if (session.hasExtractedParasitics() &&
                 options.inputs.gr_guide.empty()) {
                 cone_options.common.actions.buffer = false;
