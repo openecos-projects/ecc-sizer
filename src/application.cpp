@@ -621,7 +621,27 @@ class ApplicationFlow {
             } else if (session.hasExtractedParasitics()) {
                 refresh();
             } else {
-                placeAndRefresh();
+                // Skip startup full-chip re-legalization when the input DEF is
+                // already strictly legal (e.g. Hold-only reading a dense Setup
+                // Sizer DEF where ConeOpt adapted right_pad 1 -> 0). Forcing
+                // dp_padding=1 on entry would scramble tens of thousands of
+                // cells before Stage::Hold or UsefulSkew even begins.
+                bool input_legal = false;
+                if (!block->getRows().empty()) {
+                    try {
+                        session.design().getOpendp()->checkPlacement(false);
+                        input_legal = true;
+                    } catch (const std::exception&) {
+                        input_legal = false;
+                    }
+                }
+                if (input_legal) {
+                    spdlog::info("Input placement passed check_placement; "
+                                 "skipping startup re-legalization");
+                    refresh();
+                } else {
+                    placeAndRefresh();
+                }
             }
         } else if (session.hasExtractedParasitics()) {
             throw std::invalid_argument(

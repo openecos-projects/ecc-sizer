@@ -705,6 +705,21 @@ read_spef {{{spef}}}
         self.assertNotIn("running full legalizer", output)
         self.assertIn("legalize finished", output)
 
+        # Feeding that already-legal dense right_pad=0 DEF into a Hold-only run
+        # with --dp-padding 1 must skip startup re-legalization and preserve
+        # cell locations rather than scrambling the dense layout.
+        hold_out = self.run_sizer(
+            "--def", self.work / "adapted_pad_zero.def",
+            "--lef", TECH,
+            "--lib", LIB,
+            "--sdc", SDC,
+            "--legalizer", "abacus", "--dp-padding", "1",
+            "--flow", "hold", "--threads", "1",
+            "--output", self.work / "adapted_pad_zero_hold",
+        )
+        self.assertIn("Input placement passed check_placement; skipping startup re-legalization", hold_out)
+        self.assertIn("hold finished", hold_out)
+
 
 if __name__ == "__main__":
     unittest.main()

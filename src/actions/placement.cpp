@@ -106,11 +106,36 @@ static bool legalizeAbacus(odb::dbBlock* block, unsigned padding_sites) {
         return true;
     }
 
+    // Match IncrementalAbacus::init(): if uniform cell padding would push
+    // padded utilization above 90% of available row sites, adapt padding down
+    // so dense layouts are not scrambled across the die.
+    unsigned eff_padding = padding_sites;
+    if (eff_padding > 0) {
+        long long total_sites = 0;
+        for (const auto& s : segs) {
+            total_sites += std::max(0, s.site_count);
+        }
+        long long raw_sites = 0;
+        for (int i = 0; i < num_movable; ++i) {
+            raw_sites += static_cast<long long>(std::llround(nodes[i].w / site_w));
+        }
+        const long long padded_budget = (total_sites * 9LL) / 10LL;
+        while (eff_padding > 0 &&
+               raw_sites + static_cast<long long>(num_movable) * eff_padding >
+                   padded_budget) {
+            --eff_padding;
+        }
+        if (eff_padding < padding_sites) {
+            spdlog::info("dp-legalize: dense layout adapted padding {} -> {} sites",
+                         padding_sites, eff_padding);
+        }
+    }
+
     std::vector<double> out_x;
     std::vector<int> out_row;
     int base_x = 0, base_y = 0, num_rows = 0;
     if (dpLegalizeCore(segs, site_w, site_h, nodes, num_movable,
-                       static_cast<double>(padding_sites), out_x, out_row,
+                       static_cast<double>(eff_padding), out_x, out_row,
                        base_x, base_y, num_rows) != 0) {
         return false;
     }
