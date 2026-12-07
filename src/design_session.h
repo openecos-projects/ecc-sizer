@@ -76,6 +76,7 @@ class DesignSession {
     void initializeParasitics();
     void loadEccGrGuideParasitics();
     bool hasExtractedParasitics() const;
+    bool hasSeededGlobalRouting() const { return ecc_gr_seeded_; }
     void placeNewInstance(odb::dbInst* inst);
     rsz::BufferedNetPtr makeBufferedNet(const sta::Pin* drvr_pin,
                                         const sta::Scene* scene = nullptr) const;
@@ -115,6 +116,7 @@ class DesignSession {
     std::unordered_set<uint32_t> skipped_clock_net_ids_;
     DesignInputs inputs_;
     bool script_spef_ = false;
+    bool ecc_gr_seeded_ = false;
     bool gr_initialized_ = false;
     bool gr_clean_ = false;
     bool opendp_grid_initialized_ = false;

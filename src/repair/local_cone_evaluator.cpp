@@ -415,10 +415,19 @@ void LocalConeEvaluator::restoreOriginalNets(
             if (!preserve_spef) {
                 deleteNetParasitics(net);
                 if (use_gr && gr_routes) {
+                    auto* grouter = estimator_->getGlobalRouter();
+                    const bool restored_external =
+                        grouter && grouter->isNetRestored(net);
                     const auto it = gr_routes->find(net);
-                    if (it != gr_routes->end() && !it->second.empty()) {
+                    if (!restored_external && it != gr_routes->end() &&
+                        !it->second.empty()) {
                         estimator_->estimateGlobalRouteRC(net);
                     } else {
+                        if (restored_external) {
+                            estimator_->clearSpefNet(net);
+                            grouter->addDirtyNet(net);
+                            estimator_->parasiticsInvalid(net);
+                        }
                         estimator_->estimateWireParasitic(sta_net);
                     }
                 } else {

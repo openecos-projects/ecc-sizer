@@ -386,6 +386,11 @@ class DesignSession::GrMoveObserver : public odb::dbBlockCallBackObj {
             dirty_clock_net_ids_.insert(net->getId());
             return;
         }
+        if (auto* sta_net = estimator_->getDbNetwork()->dbToSta(net);
+            estimator_->isSpefNet(sta_net)) {
+            estimator_->spefNetMasterSwapped(sta_net);
+            return;
+        }
         estimator_->parasiticsInvalid(net);
     }
 
@@ -894,6 +899,10 @@ void DesignSession::loadEccGrGuideParasitics() {
         int gy1 = 0;
         int gx2 = 0;
         int gy2 = 0;
+        double rx1_um = 0.0;
+        double ry1_um = 0.0;
+        double rx2_um = 0.0;
+        double ry2_um = 0.0;
         double len_um = 0.0;
         int layer = 1;
     };
@@ -937,6 +946,10 @@ void DesignSession::loadEccGrGuideParasitics() {
     std::size_t nets_loaded = 0;
     std::size_t total_wires = 0;
     std::size_t total_vias = 0;
+    const bool collect_gr_seed = inputs_.global_routing;
+    grt::NetRouteMap ecc_routes;
+    const double dbu_per_um =
+        static_cast<double>(blk->getDbUnitsPerMicron());
 
     std::string cur_net_name;
     std::vector<GuidePin> cur_pins;
@@ -1151,6 +1164,32 @@ void DesignSession::loadEccGrGuideParasitics() {
             }
         }
 
+        if (collect_gr_seed && !cur_wires.empty() && !db_net->isSpecial() &&
+            !db_net->getSigType().isSupply()) {
+            auto& segs = ecc_routes[db_net];
+            segs.reserve(cur_wires.size());
+            for (const auto& gw : cur_wires) {
+                if (gw.layer < 1) {
+                    continue;
+                }
+                const int x1 =
+                    static_cast<int>(std::llround(gw.rx1_um * dbu_per_um));
+                const int y1 =
+                    static_cast<int>(std::llround(gw.ry1_um * dbu_per_um));
+                const int x2 =
+                    static_cast<int>(std::llround(gw.rx2_um * dbu_per_um));
+                const int y2 =
+                    static_cast<int>(std::llround(gw.ry2_um * dbu_per_um));
+                if (x1 == x2 && y1 == y2) {
+                    continue;
+                }
+                segs.emplace_back(x1, y1, gw.layer, x2, y2, gw.layer);
+            }
+            if (segs.empty()) {
+                ecc_routes.erase(db_net);
+            }
+        }
+
         ++nets_loaded;
         total_wires += cur_wires.size();
         total_vias += cur_vias.size();
@@ -1199,6 +1238,10 @@ void DesignSession::loadEccGrGuideParasitics() {
             std::string lname;
             if (iss >> gw.gx1 >> gw.gy1 >> gw.gx2 >> gw.gy2 >> rx1 >> ry1 >>
                 rx2 >> ry2 >> lname) {
+                gw.rx1_um = rx1;
+                gw.ry1_um = ry1;
+                gw.rx2_um = rx2;
+                gw.ry2_um = ry2;
                 gw.len_um = std::abs(rx2 - rx1) + std::abs(ry2 - ry1);
                 gw.layer = resolveLayerLevel(lname);
                 cur_wires.push_back(gw);
@@ -1226,6 +1269,63 @@ void DesignSession::loadEccGrGuideParasitics() {
         "Loaded ECC GR guide parasitics on {} nets ({} wires, {} vias) from {} "
         "in {:.2f}s",
         nets_loaded, total_wires, total_vias, inputs_.gr_guide, sec);
+
+    estimator->initSpefParasitics();
+    if (!estimator->hasSpefNets()) {
+        throw std::runtime_error(
+            "GR guide contains no usable design parasitics");
+    }
+
+    if (collect_gr_seed && !ecc_routes.empty()) {
+        const auto ts0 = Clock::now();
+        reconnectSupplies();
+        suspendIncrementalGr();
+        auto* router = design_->getGlobalRouter();
+        router->clear();
+        router->clearNetsToRoute();
+        skipped_clock_net_ids_.clear();
+        configureRoutingLayers();
+        if (inputs_.gr_adjustment >= 0.0) {
+            command({"set_global_routing_layer_adjustment", "*",
+                     std::to_string(inputs_.gr_adjustment)});
+        }
+        if (skip_clock_nets_in_gr_) {
+            for (auto* net : blk->getNets()) {
+                if (net->isSpecial() || net->getSigType().isSupply()) {
+                    continue;
+                }
+                const bool is_clk =
+                    net->getSigType() == odb::dbSigType::CLOCK ||
+                    sta->isClock(db_network->dbToSta(net), sta->cmdMode());
+                if (is_clk) {
+                    skipped_clock_net_ids_.insert(net->getId());
+                    continue;
+                }
+                router->addNetToRoute(net);
+            }
+        }
+        const size_t seeded =
+            router->seedRoutesFromExternal(ecc_routes, /*allow_congestion=*/true);
+        estimator->setParasiticsSrc(est::ParasiticsSrc::kGlobalRouting);
+        if (!blk->getRows().empty()) {
+            design_->getOpendp()->initMacrosAndGrid();
+            opendp_grid_initialized_ = true;
+        }
+        gr_initialized_ = true;
+        gr_clean_ = true;
+        ecc_gr_seeded_ = true;
+        gr_move_observer_ = std::make_unique<GrMoveObserver>(
+            blk, estimator, router, skipped_clock_net_ids_, gr_clean_);
+        incremental_gr_guard_ =
+            std::make_unique<est::IncrementalParasiticsGuard>(estimator);
+        design_->getResizer()->invalidateVertexOrdering();
+        const double seed_sec =
+            std::chrono::duration<double>(Clock::now() - ts0).count();
+        spdlog::info(
+            "Seeded FastRoute congestion grid from ECC GR on {} nets in "
+            "{:.2f}s; incremental GR enabled",
+            seeded, seed_sec);
+    }
 }
 
 void DesignSession::initializeParasitics() {
@@ -1340,19 +1440,26 @@ void DesignSession::initializeParasitics() {
     }
     if (!inputs_.spef.empty()) {
         command({"read_spef", inputs_.spef});
-    } else if (!inputs_.gr_guide.empty()) {
-        loadEccGrGuideParasitics();
-    }
-    if (!inputs_.spef.empty() || !inputs_.gr_guide.empty() || script_spef_) {
         estimate_parasitics->initSpefParasitics();
         if (!estimate_parasitics->hasSpefNets()) {
             throw std::runtime_error(
-                "SPEF/GR guide contains no usable design parasitics");
+                "SPEF contains no usable design parasitics");
+        }
+    } else if (!inputs_.gr_guide.empty()) {
+        loadEccGrGuideParasitics();
+    } else if (script_spef_) {
+        estimate_parasitics->initSpefParasitics();
+        if (!estimate_parasitics->hasSpefNets()) {
+            throw std::runtime_error(
+                "SPEF contains no usable design parasitics");
         }
     }
 }
 
 bool DesignSession::hasExtractedParasitics() const {
+    if (ecc_gr_seeded_) {
+        return false;
+    }
     return script_spef_ ||
            design_->getOpenRoad()->getEstimateParasitics()->hasSpefNets();
 }
@@ -1646,6 +1753,11 @@ void DesignSession::prepareForOpenRoadRepair() {
     if (!inputs_.global_routing || hasExtractedParasitics()) {
         return;
     }
+    if (ecc_gr_seeded_) {
+        suspendIncrementalGr();
+        gr_clean_ = false;
+        return;
+    }
     const bool already_clean = gr_clean_ && gr_initialized_;
     suspendIncrementalGr();
     if (!already_clean) {
@@ -1673,6 +1785,18 @@ void DesignSession::refreshPlacementQuick() {
 }
 
 void DesignSession::refreshFullGlobalRouting(int min_congestion_iters) {
+    if (ecc_gr_seeded_) {
+        auto* router = design_->getGlobalRouter();
+        if (router && router->haveRoutes()) {
+            resumeIncrementalGr();
+            refreshIncremental(/*update_arrivals=*/true,
+                               /*update_requireds=*/true,
+                               /*check_supplies=*/true);
+            gr_clean_ = true;
+            return;
+        }
+        ecc_gr_seeded_ = false;
+    }
     if (inputs_.global_routing && !hasExtractedParasitics()) {
         runFullGlobalRouting(/*attach_incremental_guard=*/true,
                              min_congestion_iters);
@@ -1753,6 +1877,9 @@ void DesignSession::refreshIncremental(bool update_arrivals,
             refresh_prof_.sync_geom_ms += elapsedMs(tg0);
         }
         const auto tp0 = Clock::now();
+        if (ecc_gr_seeded_ && !estimator->isIncrementalParasiticsEnabled()) {
+            resumeIncrementalGr();
+        }
         if (estimator->isIncrementalParasiticsEnabled()) {
             estimator->updateParasitics();
         } else {

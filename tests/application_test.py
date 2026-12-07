@@ -553,6 +553,8 @@ read_spef {{{spef}}}
             f"global_connect\n"
             f"initialize_floorplan -die_area {{0 0 100 100}} -core_area {{5 5 95 95}} "
             f"-site FreePDK45_38x28_10R_NP_162NW_34O\n"
+            f"make_tracks\n"
+            f"place_pins -hor_layers metal3 -ver_layers metal2\n"
             + "\n".join(place_cmds) + "\n"
             f"read_sdc {{{hfn_sdc}}}\n"
         )
@@ -786,6 +788,8 @@ read_spef {{{spef}}}
             f"global_connect\n"
             f"initialize_floorplan -die_area {{0 0 100 100}} -core_area {{5 5 95 95}} "
             f"-site FreePDK45_38x28_10R_NP_162NW_34O\n"
+            f"make_tracks\n"
+            f"place_pins -hor_layers metal3 -ver_layers metal2\n"
             f"set x 10000\n"
             f"foreach inst [[ord::get_db_block] getInsts] {{\n"
             f"  $inst setLocation $x 10000\n"
@@ -833,6 +837,21 @@ read_spef {{{spef}}}
         self.assertIn("EST-0200", out_guide)
         self.assertIn("drv finished", out_guide)
         self.assertIn("setup finished", out_guide)
+
+        # 3. --gr-guide combined with --global-routing seeds FastRoute's
+        #    congestion grid from the external GR guide and enables incremental
+        #    FastRoute updates for modified nets.
+        out_seeded = self.run_sizer(
+            no_rc_tcl, "--gr-guide", guide, "--global-routing",
+            "--min-route-layer", "metal2", "--max-route-layer", "metal4",
+            "--flow", "drv,setup", "--threads", "1",
+            "--output", self.work / "gr_guide_seeded_out",
+        )
+        self.assertIn("Loaded ECC GR guide parasitics on 1 nets (2 wires, 1 vias)", out_seeded)
+        self.assertIn("Seeded FastRoute congestion grid from ECC GR on 1 nets", out_seeded)
+        self.assertIn("incremental GR enabled", out_seeded)
+        self.assertIn("drv finished", out_seeded)
+        self.assertIn("setup finished", out_seeded)
 
 
 if __name__ == "__main__":
