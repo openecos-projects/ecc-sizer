@@ -306,6 +306,21 @@ bool testTransactionOwnership()
     transaction.rollback();
   }
   passed &= expect(!fixture.block->findInst("discarded"), "rollback is idempotent");
+  {
+    // A child transaction implicitly suspends its recording parent via
+    // OpenDB beginEco(); calling parent.suspend() afterward must be a safe
+    // no-op rather than pushing a null journal onto the ECO stack.
+    ecc::EcoTransaction parent(fixture.block);
+    {
+      ecc::EcoTransaction child(fixture.block);
+      fixture.makeInst("nested_kept", 400, 100);
+      child.commit();
+    }
+    parent.suspend();
+    parent.rollback();
+  }
+  passed &= expect(!fixture.block->findInst("nested_kept"),
+                   "suspend after child commit rolls back cleanly");
   passed &= expect(odb::dbDatabase::ecoStackEmpty(fixture.block), "no journal remains");
   return passed;
 }

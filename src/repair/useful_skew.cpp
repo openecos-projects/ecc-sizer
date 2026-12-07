@@ -1935,6 +1935,7 @@ UsefulSkewResult runDualCornerUsefulSkew(
         if (gr_mode) {
             session.markInstancesDirtyForIncrementalGr(moved_insts);
         }
+        tx.suspend();
         session.refresh();
 
         double after_setup_wns = 0.0, after_setup_tns = 0.0;
@@ -2273,6 +2274,7 @@ UsefulSkewResult runDualCornerUsefulSkew(
                              resized_insts.end());
                 session.markInstancesDirtyForIncrementalGr(dirty);
             }
+            ptx.suspend();
             session.refresh();
 
             double awns = 0.0, atns = 0.0, ahmin = 0.0, ahtyp = 0.0;

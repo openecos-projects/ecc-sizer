@@ -652,6 +652,8 @@ AreaRecoveryResult AreaRecoveryRepairer::run(
                     abacus->applyPendingToDb();
                 }
 
+                // Suspend BEFORE GR refresh so dbGuide updates never enter the ECO journal.
+                tx.suspend();
                 doRefresh(/*restoring=*/false);
                 const QuickTiming qt = readQuickTiming(sta);
                 const char* rej_reason = "";
@@ -1742,6 +1744,8 @@ AreaRecoveryResult AreaRecoveryRepairer::run(
                         }
                         continue;
                     }
+                    // Suspend BEFORE GR refresh so dbGuide updates never enter the ECO journal.
+                    tx.suspend();
                     doRefresh(/*restoring=*/false);
                     const QuickTiming qt = readQuickTiming(sta);
                     const char* rej_reason = "";

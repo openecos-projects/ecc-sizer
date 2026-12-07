@@ -4822,6 +4822,10 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     if (charge_phase_trial) {
                         ++phase_trial_used;
                     }
+                    // Suspend BEFORE incremental GR refresh so dbGuide create/destroy
+                    // mutations never enter the ECO journal (or merge into pass1/pass2
+                    // parent transactions and dangle after full GR / grt->clear()).
+                    tx.suspend();
                     runRefreshTrial();
 
                     const auto& tol = options.common.tolerances;
@@ -5664,6 +5668,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         flushAbacusMoves();
                         const auto s_dn = dirty_net_ids;
                         const auto s_di = dirty_inst_ids;
+                        drv_tx.suspend();
                         runRefresh(/*restoring=*/false);
                         DesignMetrics m_after;
                         float w_after = raw_wns;
@@ -5779,6 +5784,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                 markInstDirty(s_inst);
                                 const auto sd = dirty_net_ids;
                                 const auto si = dirty_inst_ids;
+                                stx.suspend();
                                 runRefresh(/*restoring=*/false);
                                 DesignMetrics sm;
                                 float sw = raw_wns;
@@ -5972,6 +5978,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             }
                         }
                         flushAbacusMoves();
+                        btx.suspend();
                         runRefresh(/*restoring=*/false);
                         DesignMetrics sm;
                         float sw = raw_wns;
@@ -6401,6 +6408,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     flushAbacusMoves();
                     const auto s_dn = dirty_net_ids;
                     const auto s_di = dirty_inst_ids;
+                    wtx.suspend();
                     runRefresh(/*restoring=*/false);
                     DesignMetrics wm;
                     float ww = raw_wns;

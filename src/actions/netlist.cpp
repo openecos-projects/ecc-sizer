@@ -13,11 +13,28 @@
 #include "odb/geom.h"
 
 namespace ecc {
+namespace {
+// Tracks the single currently-recording EcoTransaction per block on this
+// thread. OpenDB's dbDatabase::beginEco() implicitly calls endEco() on any
+// active parent journal (pushing it onto journal_stack_ and clearing
+// block->journal_), and commitEco()/undoEco() leave block->journal_ == nullptr.
+// Mirroring that state here guarantees EcoTransaction::suspend() never calls
+// endEco() with a null block->journal_ (which would push nullptr onto OpenDB's
+// journal stack and crash on commit/rollback).
+thread_local std::unordered_map<odb::dbBlock*, EcoTransaction*> g_recording_eco;
+} // namespace
+
 EcoTransaction::EcoTransaction(odb::dbBlock* block) : block_(block) {
     if (!block_) {
         throw std::invalid_argument("missing ECO block");
     }
+    auto it = g_recording_eco.find(block_);
+    if (it != g_recording_eco.end() && it->second != nullptr) {
+        it->second->suspended_ = true;
+        it->second = nullptr;
+    }
     odb::dbDatabase::beginEco(block_);
+    g_recording_eco[block_] = this;
 }
 EcoTransaction::~EcoTransaction() {
     rollback();
@@ -39,15 +56,26 @@ void EcoTransaction::preserveNetPinOrder(odb::dbNet* net) {
     }
 }
 void EcoTransaction::suspend() {
-    if (!active_ || suspended_) {
-        throw std::logic_error("ECO is not recording");
+    if (!active_) {
+        throw std::logic_error("ECO is already closed");
+    }
+    if (suspended_) {
+        return;
     }
     odb::dbDatabase::endEco(block_);
+    if (auto it = g_recording_eco.find(block_);
+        it != g_recording_eco.end() && it->second == this) {
+        it->second = nullptr;
+    }
     suspended_ = true;
 }
 void EcoTransaction::commit() {
     if (!active_) {
         throw std::logic_error("ECO is already closed");
+    }
+    if (auto it = g_recording_eco.find(block_);
+        it != g_recording_eco.end() && it->second == this) {
+        it->second = nullptr;
     }
     odb::dbDatabase::commitEco(block_);
     preserved_net_orders_.clear();
@@ -60,6 +88,10 @@ void EcoTransaction::rollback() {
     // Clear ownership first: callbacks invoked by OpenDB must never trigger
     // a second undo of the same journal during exception unwinding.
     active_ = false;
+    if (auto it = g_recording_eco.find(block_);
+        it != g_recording_eco.end() && it->second == this) {
+        it->second = nullptr;
+    }
     odb::dbDatabase::undoEco(block_);
 
     if (!preserved_net_orders_.empty()) {

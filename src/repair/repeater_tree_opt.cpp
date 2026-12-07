@@ -4935,6 +4935,9 @@ RepeaterTreeOptResult RepeaterTreeOpt::run(
             continue;
         }
 
+        // Suspend BEFORE GR refresh so dbGuide updates never enter gr_tx (or merge
+        // into an enclosing pass1/pass2 parent transaction).
+        gr_tx.suspend();
         authoritative_gr_refresh();
 
         const LocalConeMetrics post_gr =
