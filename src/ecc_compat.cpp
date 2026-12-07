@@ -83,6 +83,7 @@ LegacyEccOptions parseLegacyEccFiles(const std::string& env_path,
     std::vector<std::string> raw_min_libs;
     std::string rc_file;
     std::string spef_file;
+    std::string gr_guide_file;
     int num_vt = 1;
     std::string suffix_hvt;
     std::string suffix_nvt;
@@ -184,6 +185,8 @@ LegacyEccOptions parseLegacyEccFiles(const std::string& env_path,
             result.inputs.sdc = opt.value;
         } else if (opt.key == "-spef" && opt.has_value) {
             spef_file = opt.value;
+        } else if (opt.key == "-gr_guide" && opt.has_value) {
+            gr_guide_file = opt.value;
         } else if (opt.key == "-setRCFile" && opt.has_value) {
             rc_file = opt.value;
         } else if (opt.key == "-outputPath" && opt.has_value) {
@@ -296,6 +299,7 @@ LegacyEccOptions parseLegacyEccFiles(const std::string& env_path,
     }
     result.inputs.rc = rc_file;
     result.inputs.spef = spef_file;
+    result.inputs.gr_guide = gr_guide_file;
 
     // ECC preflight probe (`Sizer -env /dev/null -f /dev/null`): both files
     // opened cleanly and supplied no design inputs. Exit 0 cleanly.

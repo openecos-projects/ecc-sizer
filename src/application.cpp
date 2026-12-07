@@ -132,6 +132,7 @@ Options:
   --legalizer NAME       opendp (default) or abacus, with OpenDP fallback
   --dp-padding N         Right-side site padding for DreamPlace legalization
   --spef FILE            Use extracted parasitics (postroute)
+  --gr-guide FILE        Use external 3D global-routing guide for parasitics
   --global-routing       Estimate RC from global routing instead of placement
   --gr-adjustment F      Global routing layer capacity adjustment in [0, 1)
   --gr-congestion-iterations N  Global routing congestion iterations (default: 10)
@@ -198,7 +199,9 @@ static void validateFlow(const Options& options) {
         throw std::invalid_argument(
             "preplace is an independent flow on an unplaced design");
     }
-    if (preplace && (!options.inputs.spef.empty() || options.inputs.global_routing)) {
+    const bool has_external_rc =
+        !options.inputs.spef.empty() || !options.inputs.gr_guide.empty();
+    if (preplace && (has_external_rc || options.inputs.global_routing)) {
         throw std::invalid_argument(
             "preplace uses zero wire RC, without SPEF or global routing");
     }
@@ -210,14 +213,13 @@ static void validateFlow(const Options& options) {
     }
     const bool placement_only =
         std::any_of(options.stages.begin(), options.stages.end(), requiresPlacementRc);
-    if (placement_only &&
-        (!options.inputs.spef.empty() || options.inputs.global_routing)) {
+    if (placement_only && (has_external_rc || options.inputs.global_routing)) {
         throw std::invalid_argument(
             "buffer requires placement RC; use drv, setup, power or hold for "
             "postroute/global-routing repair");
     }
     if (hasPathStage(options.stages) &&
-        (!options.inputs.spef.empty() ||
+        (has_external_rc ||
          (options.inputs.global_routing &&
           options.repair.buffer.path.incremental_parasitics))) {
         throw std::invalid_argument(
@@ -315,6 +317,8 @@ static Options parseOptions(int argc, char** argv) {
             result.inputs.rc = value();
         } else if (arg == "--spef") {
             result.inputs.spef = value();
+        } else if (arg == "--gr-guide") {
+            result.inputs.gr_guide = value();
         } else if (arg == "--global-routing") {
             result.inputs.global_routing = true;
         } else if (arg == "--gr-adjustment") {
@@ -562,11 +566,13 @@ class ApplicationFlow {
             static_cast<int>(options.repair.sta_threads), /*print_info=*/false);
         const bool placement_only = std::any_of(
             options.stages.begin(), options.stages.end(), requiresPlacementRc);
+        const bool has_external_rc =
+            !options.inputs.spef.empty() || !options.inputs.gr_guide.empty();
         if ((placement_only &&
-             (!options.inputs.spef.empty() || options.inputs.global_routing ||
+             (has_external_rc || options.inputs.global_routing ||
               session.hasExtractedParasitics())) ||
             (hasPathStage(options.stages) &&
-             (!options.inputs.spef.empty() || session.hasExtractedParasitics() ||
+             (has_external_rc || session.hasExtractedParasitics() ||
               (options.inputs.global_routing &&
                options.repair.buffer.path.incremental_parasitics)))) {
             throw std::invalid_argument(

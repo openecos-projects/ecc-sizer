@@ -42,6 +42,7 @@ struct DesignInputs {
     std::string sdc;
     std::string rc;
     std::string spef;
+    std::string gr_guide;
     bool global_routing = false;
     double gr_adjustment = -1.0;
     int gr_congestion_iterations = 10;
@@ -73,6 +74,7 @@ class DesignSession {
     std::string command(std::initializer_list<std::string> words) const;
     void initializePlacementRC();
     void initializeParasitics();
+    void loadEccGrGuideParasitics();
     bool hasExtractedParasitics() const;
     void placeNewInstance(odb::dbInst* inst);
     rsz::BufferedNetPtr makeBufferedNet(const sta::Pin* drvr_pin,

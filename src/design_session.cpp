@@ -6,8 +6,11 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -472,8 +475,8 @@ DesignSession::DesignSession(const DesignInputs& inputs) : inputs_(inputs) {
     for (const auto& path : inputs.min_liberty) {
         requireFile(path);
     }
-    for (const auto& path :
-         {inputs.script, inputs.odb, inputs.def, inputs.sdc, inputs.rc, inputs.spef}) {
+    for (const auto& path : {inputs.script, inputs.odb, inputs.def, inputs.sdc,
+                             inputs.rc, inputs.spef, inputs.gr_guide}) {
         if (!path.empty()) {
             requireFile(path);
         }
@@ -744,21 +747,50 @@ void DesignSession::initializePlacementRC() {
             }
         }
         if (!selected_rc) {
+            // Prefer the lowest routing layer at level >= 2 (e.g. MET2) when
+            // min_route_layer is not explicitly specified; level 1 (MET1) is
+            // primarily cell pin access and typically has lower wire cap than
+            // actual signal routing layers. Fall back to level 1 only if no
+            // upper routing layer provides valid RC.
+            odb::dbTechLayer* fallback_m1 = nullptr;
+            std::optional<LefLayerRC> fallback_m1_rc;
             for (auto* layer : tech->getLayers()) {
                 if (layer->getType() != odb::dbTechLayerType::ROUTING) {
                     continue;
                 }
-                const auto rc =
-                    lefLayerRC(double(layer->getWidth()) / tech->getDbUnitsPerMicron(),
-                               layer->getResistance(), layer->getCapacitance(),
-                               layer->getEdgeCapacitance());
-                if (rc && rc->resistance_per_meter > 0 &&
-                    rc->capacitance_per_meter > 0 &&
-                    (!selected ||
-                     layer->getRoutingLevel() < selected->getRoutingLevel())) {
-                    selected = layer;
-                    selected_rc = rc;
+                double layer_r = 0.0;
+                double layer_c = 0.0;
+                estimator->layerRC(layer, scene, layer_r, layer_c);
+                std::optional<LefLayerRC> rc;
+                if (std::isfinite(layer_r) && std::isfinite(layer_c) &&
+                    layer_r > 0.0 && layer_c > 0.0) {
+                    rc = LefLayerRC{layer_r, layer_c};
+                } else {
+                    rc = lefLayerRC(
+                        double(layer->getWidth()) / tech->getDbUnitsPerMicron(),
+                        layer->getResistance(), layer->getCapacitance(),
+                        layer->getEdgeCapacitance());
                 }
+                if (!rc || rc->resistance_per_meter <= 0 ||
+                    rc->capacitance_per_meter <= 0) {
+                    continue;
+                }
+                if (layer->getRoutingLevel() >= 2) {
+                    if (!selected ||
+                        layer->getRoutingLevel() < selected->getRoutingLevel()) {
+                        selected = layer;
+                        selected_rc = rc;
+                    }
+                } else if (!fallback_m1 ||
+                           layer->getRoutingLevel() <
+                               fallback_m1->getRoutingLevel()) {
+                    fallback_m1 = layer;
+                    fallback_m1_rc = rc;
+                }
+            }
+            if (!selected_rc && fallback_m1_rc) {
+                selected = fallback_m1;
+                selected_rc = fallback_m1_rc;
             }
         }
         if (!selected_rc) {
@@ -780,11 +812,428 @@ void DesignSession::initializePlacementRC() {
     }
 }
 
+void DesignSession::loadEccGrGuideParasitics() {
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+
+    std::ifstream fin(inputs_.gr_guide);
+    if (!fin.is_open()) {
+        throw std::runtime_error("cannot open GR guide file: " +
+                                 inputs_.gr_guide);
+    }
+
+    auto* sta = timing();
+    auto* db_network = sta->getDbNetwork();
+    auto* blk = block();
+    auto* tech = tech_->getTech();
+    auto* estimator = design_->getOpenRoad()->getEstimateParasitics();
+
+    // Ensure concrete Parasitics objects exist for every scene before populating.
+    sta->deleteParasitics();
+    for (sta::Scene* scene : sta->scenes()) {
+        sta::Parasitics* p = sta->makeConcreteParasitics(scene->name(), "");
+        scene->setParasitics(p, sta::MinMaxAll::minMax());
+    }
+
+    auto findDbNet = [&](const std::string& raw_name) -> odb::dbNet* {
+        if (odb::dbNet* n = blk->findNet(raw_name.c_str())) {
+            return n;
+        }
+        std::string escaped;
+        escaped.reserve(raw_name.size() + 8);
+        for (char ch : raw_name) {
+            if (ch == '[' || ch == ']') {
+                escaped.push_back('\\');
+            }
+            escaped.push_back(ch);
+        }
+        return blk->findNet(escaped.c_str());
+    };
+
+    auto findStaPin = [&](const std::string& pin_name) -> const sta::Pin* {
+        if (odb::dbBTerm* bterm = blk->findBTerm(pin_name.c_str())) {
+            return db_network->dbToSta(bterm);
+        }
+        const size_t colon = pin_name.rfind(':');
+        if (colon != std::string::npos && colon > 0 &&
+            colon + 1 < pin_name.size()) {
+            const std::string inst_name = pin_name.substr(0, colon);
+            const std::string port_name = pin_name.substr(colon + 1);
+            odb::dbInst* inst = blk->findInst(inst_name.c_str());
+            if (!inst) {
+                std::string esc;
+                esc.reserve(inst_name.size() + 8);
+                for (char ch : inst_name) {
+                    if (ch == '[' || ch == ']') {
+                        esc.push_back('\\');
+                    }
+                    esc.push_back(ch);
+                }
+                inst = blk->findInst(esc.c_str());
+            }
+            if (inst) {
+                if (odb::dbITerm* iterm = inst->findITerm(port_name.c_str())) {
+                    return db_network->dbToSta(iterm);
+                }
+            }
+        }
+        return nullptr;
+    };
+
+    struct GuidePin {
+        int gx = 0;
+        int gy = 0;
+        double rx_um = 0.0;
+        double ry_um = 0.0;
+        int layer = 1;
+        bool driven = false;
+        std::string name;
+    };
+    struct GuideWire {
+        int gx1 = 0;
+        int gy1 = 0;
+        int gx2 = 0;
+        int gy2 = 0;
+        double len_um = 0.0;
+        int layer = 1;
+    };
+    struct GuideVia {
+        int gx = 0;
+        int gy = 0;
+        int layer1 = 1;
+        int layer2 = 2;
+    };
+    struct NodeKey {
+        int gx;
+        int gy;
+        int layer;
+        bool operator==(const NodeKey& o) const {
+            return gx == o.gx && gy == o.gy && layer == o.layer;
+        }
+    };
+    struct NodeKeyHash {
+        size_t operator()(const NodeKey& k) const {
+            size_t h = std::hash<int>{}(k.gx);
+            h ^= std::hash<int>{}(k.gy) + 0x9e3779b9 + (h << 6) + (h >> 2);
+            h ^= std::hash<int>{}(k.layer) + 0x9e3779b9 + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+
+    std::unordered_map<std::string, odb::dbTechLayer*> layer_by_name;
+    std::unordered_map<int, odb::dbTechLayer*> layer_by_level;
+    for (auto* layer : tech->getLayers()) {
+        if (layer->getType() == odb::dbTechLayerType::ROUTING) {
+            layer_by_name[layer->getName()] = layer;
+            layer_by_level[layer->getRoutingLevel()] = layer;
+        }
+    }
+
+    auto resolveLayerLevel = [&](const std::string& lname) -> int {
+        auto it = layer_by_name.find(lname);
+        return it != layer_by_name.end() ? it->second->getRoutingLevel() : 1;
+    };
+
+    std::size_t nets_loaded = 0;
+    std::size_t total_wires = 0;
+    std::size_t total_vias = 0;
+
+    std::string cur_net_name;
+    std::vector<GuidePin> cur_pins;
+    std::vector<GuideWire> cur_wires;
+    std::vector<GuideVia> cur_vias;
+
+    auto flushNet = [&]() {
+        if (cur_net_name.empty()) {
+            return;
+        }
+        odb::dbNet* db_net = findDbNet(cur_net_name);
+        if (!db_net || db_net->getSigType().isSupply()) {
+            cur_net_name.clear();
+            cur_pins.clear();
+            cur_wires.clear();
+            cur_vias.clear();
+            return;
+        }
+        sta::Net* sta_net = db_network->dbToSta(db_net);
+        if (!sta_net) {
+            cur_net_name.clear();
+            cur_pins.clear();
+            cur_wires.clear();
+            cur_vias.clear();
+            return;
+        }
+
+        // Resolve pin pointers once across all scenes.
+        std::vector<std::pair<const GuidePin*, const sta::Pin*>> matched_pins;
+        matched_pins.reserve(cur_pins.size());
+        std::unordered_set<const sta::Pin*> matched_set;
+        for (const auto& gp : cur_pins) {
+            if (const sta::Pin* sp = findStaPin(gp.name)) {
+                matched_pins.emplace_back(&gp, sp);
+                matched_set.insert(sp);
+            }
+        }
+        // Collect any OpenDB net pins missed by guide naming so no pin dangles.
+        std::vector<const sta::Pin*> unmatched_db_pins;
+        for (odb::dbITerm* it : db_net->getITerms()) {
+            if (const sta::Pin* sp = db_network->dbToSta(it);
+                sp && !matched_set.count(sp)) {
+                unmatched_db_pins.push_back(sp);
+            }
+        }
+        for (odb::dbBTerm* bt : db_net->getBTerms()) {
+            if (const sta::Pin* sp = db_network->dbToSta(bt);
+                sp && !matched_set.count(sp)) {
+                unmatched_db_pins.push_back(sp);
+            }
+        }
+        if (matched_pins.size() + unmatched_db_pins.size() < 2) {
+            cur_net_name.clear();
+            cur_pins.clear();
+            cur_wires.clear();
+            cur_vias.clear();
+            return;
+        }
+
+        for (sta::Scene* scene : sta->scenes()) {
+            sta::Parasitics* parasitics = scene->parasitics(sta::MinMax::max());
+            if (!parasitics) {
+                continue;
+            }
+            sta::Parasitic* parasitic =
+                parasitics->makeParasiticNetwork(sta_net, false);
+            if (!parasitic) {
+                continue;
+            }
+
+            std::unordered_map<NodeKey, sta::ParasiticNode*, NodeKeyHash>
+                grid_nodes;
+            uint32_t next_node_id = 1;
+            uint32_t next_res_id = 1;
+            auto ensureGridNode = [&](int gx, int gy,
+                                      int layer) -> sta::ParasiticNode* {
+                const NodeKey key{gx, gy, layer};
+                auto it = grid_nodes.find(key);
+                if (it != grid_nodes.end()) {
+                    return it->second;
+                }
+                sta::ParasiticNode* node = parasitics->ensureParasiticNode(
+                    parasitic, sta_net, next_node_id++, db_network);
+                grid_nodes.emplace(key, node);
+                return node;
+            };
+
+            auto getLayerRC = [&](int level, double& r_per_m, double& c_per_m) {
+                r_per_m = 0.0;
+                c_per_m = 0.0;
+                auto it = layer_by_level.find(level);
+                if (it != layer_by_level.end()) {
+                    estimator->layerRC(it->second, scene, r_per_m, c_per_m);
+                }
+                if (r_per_m <= 0.0 || c_per_m <= 0.0) {
+                    r_per_m = estimator->wireSignalResistance(scene);
+                    c_per_m = estimator->wireSignalCapacitance(scene);
+                }
+            };
+
+            auto getViaRes = [&](int l1, int l2) -> double {
+                const int lo = std::min(l1, l2);
+                const int hi = std::max(l1, l2);
+                double total_r = 0.0;
+                for (int lv = lo; lv < hi; ++lv) {
+                    double vr = 0.0;
+                    double vc = 0.0;
+                    auto it = layer_by_level.find(lv);
+                    if (it != layer_by_level.end() &&
+                        it->second->getUpperLayer()) {
+                        estimator->layerRC(it->second->getUpperLayer(), scene,
+                                           vr, vc);
+                    }
+                    total_r += (vr > 0.0) ? vr : 2.0;
+                }
+                return total_r > 0.0 ? total_r : 2.0;
+            };
+
+            for (const auto& w : cur_wires) {
+                double r_per_m = 0.0;
+                double c_per_m = 0.0;
+                getLayerRC(w.layer, r_per_m, c_per_m);
+                const double len_m = w.len_um * 1e-6;
+                const float res =
+                    static_cast<float>(std::max(1e-3, len_m * r_per_m));
+                const float cap = static_cast<float>(len_m * c_per_m);
+                sta::ParasiticNode* n1 = ensureGridNode(w.gx1, w.gy1, w.layer);
+                sta::ParasiticNode* n2 = ensureGridNode(w.gx2, w.gy2, w.layer);
+                if (cap > 0.0f) {
+                    parasitics->incrCap(n1, cap * 0.5f);
+                    parasitics->incrCap(n2, cap * 0.5f);
+                }
+                parasitics->makeResistor(parasitic, next_res_id++, res, n1, n2);
+            }
+
+            for (const auto& v : cur_vias) {
+                const float vr = static_cast<float>(getViaRes(v.layer1, v.layer2));
+                sta::ParasiticNode* n1 = ensureGridNode(v.gx, v.gy, v.layer1);
+                sta::ParasiticNode* n2 = ensureGridNode(v.gx, v.gy, v.layer2);
+                parasitics->makeResistor(parasitic, next_res_id++, vr, n1, n2);
+            }
+
+            if (cur_wires.empty() && matched_pins.size() >= 2) {
+                // Same-gcell local net: connect pins directly via Manhattan
+                // distance from their exact physical pin coordinates.
+                const auto* anchor_gp = matched_pins.front().first;
+                const sta::Pin* anchor_pin = matched_pins.front().second;
+                for (const auto& [gp, sp] : matched_pins) {
+                    if (gp->driven) {
+                        anchor_gp = gp;
+                        anchor_pin = sp;
+                        break;
+                    }
+                }
+                sta::ParasiticNode* n_anchor = parasitics->ensureParasiticNode(
+                    parasitic, anchor_pin, db_network);
+                double r_per_m = 0.0;
+                double c_per_m = 0.0;
+                getLayerRC(anchor_gp->layer, r_per_m, c_per_m);
+                for (const auto& [gp, sp] : matched_pins) {
+                    if (sp == anchor_pin) {
+                        continue;
+                    }
+                    sta::ParasiticNode* n_pin = parasitics->ensureParasiticNode(
+                        parasitic, sp, db_network);
+                    const double dist_m =
+                        (std::abs(gp->rx_um - anchor_gp->rx_um) +
+                         std::abs(gp->ry_um - anchor_gp->ry_um)) *
+                        1e-6;
+                    const float res =
+                        static_cast<float>(std::max(1e-3, dist_m * r_per_m));
+                    const float cap = static_cast<float>(dist_m * c_per_m);
+                    if (cap > 0.0f) {
+                        parasitics->incrCap(n_anchor, cap * 0.5f);
+                        parasitics->incrCap(n_pin, cap * 0.5f);
+                    }
+                    parasitics->makeResistor(parasitic, next_res_id++, res,
+                                             n_anchor, n_pin);
+                }
+                for (const sta::Pin* sp : unmatched_db_pins) {
+                    sta::ParasiticNode* n_pin = parasitics->ensureParasiticNode(
+                        parasitic, sp, db_network);
+                    parasitics->makeResistor(parasitic, next_res_id++, 1e-3f,
+                                             n_anchor, n_pin);
+                }
+            } else {
+                sta::ParasiticNode* fallback_node = nullptr;
+                for (const auto& [gp, sp] : matched_pins) {
+                    sta::ParasiticNode* n_grid =
+                        ensureGridNode(gp->gx, gp->gy, gp->layer);
+                    if (!fallback_node) {
+                        fallback_node = n_grid;
+                    }
+                    sta::ParasiticNode* n_pin =
+                        parasitics->ensureParasiticNode(parasitic, sp,
+                                                        db_network);
+                    parasitics->makeResistor(parasitic, next_res_id++, 1e-3f,
+                                             n_pin, n_grid);
+                }
+                if (!fallback_node && !grid_nodes.empty()) {
+                    fallback_node = grid_nodes.begin()->second;
+                }
+                if (fallback_node) {
+                    for (const sta::Pin* sp : unmatched_db_pins) {
+                        sta::ParasiticNode* n_pin =
+                            parasitics->ensureParasiticNode(parasitic, sp,
+                                                            db_network);
+                        parasitics->makeResistor(parasitic, next_res_id++,
+                                                 1e-3f, n_pin, fallback_node);
+                    }
+                }
+            }
+        }
+
+        ++nets_loaded;
+        total_wires += cur_wires.size();
+        total_vias += cur_vias.size();
+        cur_net_name.clear();
+        cur_pins.clear();
+        cur_wires.clear();
+        cur_vias.clear();
+    };
+
+    std::string line;
+    while (std::getline(fin, line)) {
+        if (line.empty()) {
+            continue;
+        }
+        if (line.rfind("guide ", 0) == 0) {
+            std::string net_name = line.substr(6);
+            while (!net_name.empty() &&
+                   (net_name.back() == '\r' || net_name.back() == ' ')) {
+                net_name.pop_back();
+            }
+            if (net_name == "net_name") {
+                continue;
+            }
+            flushNet();
+            cur_net_name = std::move(net_name);
+        } else if (line.rfind("pin ", 0) == 0) {
+            if (cur_net_name.empty()) {
+                continue;
+            }
+            std::istringstream iss(line.substr(4));
+            GuidePin gp;
+            std::string lname, dir;
+            if (iss >> gp.gx >> gp.gy >> gp.rx_um >> gp.ry_um >> lname >> dir >>
+                gp.name) {
+                gp.layer = resolveLayerLevel(lname);
+                gp.driven = (dir == "driven");
+                cur_pins.push_back(std::move(gp));
+            }
+        } else if (line.rfind("wire ", 0) == 0) {
+            if (cur_net_name.empty()) {
+                continue;
+            }
+            std::istringstream iss(line.substr(5));
+            GuideWire gw;
+            double rx1 = 0.0, ry1 = 0.0, rx2 = 0.0, ry2 = 0.0;
+            std::string lname;
+            if (iss >> gw.gx1 >> gw.gy1 >> gw.gx2 >> gw.gy2 >> rx1 >> ry1 >>
+                rx2 >> ry2 >> lname) {
+                gw.len_um = std::abs(rx2 - rx1) + std::abs(ry2 - ry1);
+                gw.layer = resolveLayerLevel(lname);
+                cur_wires.push_back(gw);
+            }
+        } else if (line.rfind("via ", 0) == 0) {
+            if (cur_net_name.empty()) {
+                continue;
+            }
+            std::istringstream iss(line.substr(4));
+            GuideVia gv;
+            double rx = 0.0, ry = 0.0;
+            std::string l1, l2;
+            if (iss >> gv.gx >> gv.gy >> rx >> ry >> l1 >> l2) {
+                gv.layer1 = resolveLayerLevel(l1);
+                gv.layer2 = resolveLayerLevel(l2);
+                cur_vias.push_back(gv);
+            }
+        }
+    }
+    flushNet();
+
+    const double sec =
+        std::chrono::duration<double>(Clock::now() - t0).count();
+    spdlog::info(
+        "Loaded ECC GR guide parasitics on {} nets ({} wires, {} vias) from {} "
+        "in {:.2f}s",
+        nets_loaded, total_wires, total_vias, inputs_.gr_guide, sec);
+}
+
 void DesignSession::initializeParasitics() {
     initializePlacementRC();
     auto* estimate_parasitics = design_->getOpenRoad()->getEstimateParasitics();
     const bool need_layer_rc_validation =
-        inputs_.global_routing || !inputs_.spef.empty() || hasExtractedParasitics();
+        inputs_.global_routing || !inputs_.spef.empty() ||
+        !inputs_.gr_guide.empty() || hasExtractedParasitics();
     const bool has_explicit_route_layers =
         !inputs_.min_route_layer.empty() || !inputs_.max_route_layer.empty();
     if (need_layer_rc_validation || has_explicit_route_layers) {
@@ -891,11 +1340,14 @@ void DesignSession::initializeParasitics() {
     }
     if (!inputs_.spef.empty()) {
         command({"read_spef", inputs_.spef});
+    } else if (!inputs_.gr_guide.empty()) {
+        loadEccGrGuideParasitics();
     }
-    if (!inputs_.spef.empty() || script_spef_) {
+    if (!inputs_.spef.empty() || !inputs_.gr_guide.empty() || script_spef_) {
         estimate_parasitics->initSpefParasitics();
         if (!estimate_parasitics->hasSpefNets()) {
-            throw std::runtime_error("SPEF contains no usable design parasitics");
+            throw std::runtime_error(
+                "SPEF/GR guide contains no usable design parasitics");
         }
     }
 }
@@ -1286,7 +1738,8 @@ void DesignSession::refreshIncremental(bool update_arrivals,
         } else {
             estimator->estimateParasitics(estimator->getParasiticsSrc());
         }
-        estimator->refreshNonSpefParasitics(inputs_.global_routing);
+        estimator->refreshNonSpefParasitics(inputs_.global_routing &&
+                                             inputs_.gr_guide.empty());
         refresh_prof_.parasitics_ms += elapsedMs(t0);
     } else if (inputs_.global_routing) {
         if (!gr_initialized_) {

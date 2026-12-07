@@ -772,6 +772,68 @@ read_spef {{{spef}}}
         self.assertIn("Input placement passed check_placement; skipping startup re-legalization", hold_out)
         self.assertIn("hold finished", hold_out)
 
+    def test_placement_rc_prefers_metal2_and_loads_ecc_gr_guide(self):
+        # Build a clean Tcl seed without explicit set_wire_rc so initializePlacementRC
+        # exercises LEF layer selection directly.
+        no_rc_tcl = self.work / "no_wire_rc.tcl"
+        no_rc_tcl.write_text(
+            f"read_lef {{{TECH}}}\n"
+            f"read_liberty {{{LIB}}}\n"
+            f"read_verilog {{{ROOT / 'tests/data/fanout_repair_sta.v'}}}\n"
+            f"link_design top\n"
+            f"add_global_connection -net VDD -inst_pattern .* -pin_pattern VDD -power\n"
+            f"add_global_connection -net VSS -inst_pattern .* -pin_pattern VSS -ground\n"
+            f"global_connect\n"
+            f"initialize_floorplan -die_area {{0 0 100 100}} -core_area {{5 5 95 95}} "
+            f"-site FreePDK45_38x28_10R_NP_162NW_34O\n"
+            f"set x 10000\n"
+            f"foreach inst [[ord::get_db_block] getInsts] {{\n"
+            f"  $inst setLocation $x 10000\n"
+            f"  $inst setPlacementStatus PLACED\n"
+            f"  incr x 2000\n"
+            f"}}\n"
+            f"detailed_placement\n"
+            f"read_sdc {{{SDC}}}\n"
+        )
+        # 1. Default placement RC without --min-route-layer must prefer level>=2 (metal2)
+        #    over metal1, and honor explicit --min-route-layer when supplied.
+        out_default = self.run_sizer(
+            no_rc_tcl, "--flow", "drv", "--threads", "1",
+            "--output", self.work / "rc_m2_default",
+        )
+        self.assertIn("Placement RC from LEF layer metal2", out_default)
+
+        out_m3 = self.run_sizer(
+            no_rc_tcl, "--min-route-layer", "metal3", "--flow", "drv", "--threads", "1",
+            "--output", self.work / "rc_m3_explicit",
+        )
+        self.assertIn("Placement RC from LEF layer metal3", out_m3)
+
+        # 2. --gr-guide loads external 3D GR guide parasitics directly into OpenSTA
+        #    without invoking OpenROAD global_route.
+        guide = self.work / "ecc_gr.guide"
+        guide.write_text(
+            "guide net_name\n"
+            "pin grid_x grid_y real_x real_y layer energy name\n"
+            "wire grid1_x grid1_y grid2_x grid2_y real1_x real1_y real2_x real2_y layer\n"
+            "via grid_x grid_y real_x real_y layer1 layer2\n"
+            "guide high_fanout\n"
+            "pin 1 1 10.0 10.0 metal2 driven driver:Z\n"
+            "pin 10 1 120.0 10.0 metal3 load load0:A\n"
+            "wire 1 1 5 1 10.0 10.0 60.0 10.0 metal2\n"
+            "via 5 1 60.0 10.0 metal2 metal3\n"
+            "wire 5 1 10 1 60.0 10.0 120.0 10.0 metal3\n"
+        )
+        out_guide = self.run_sizer(
+            no_rc_tcl, "--gr-guide", guide, "--min-route-layer", "metal2",
+            "--max-route-layer", "metal4", "--flow", "drv,setup", "--threads", "1",
+            "--output", self.work / "gr_guide_out",
+        )
+        self.assertIn("Loaded ECC GR guide parasitics on 1 nets (2 wires, 1 vias)", out_guide)
+        self.assertIn("EST-0200", out_guide)
+        self.assertIn("drv finished", out_guide)
+        self.assertIn("setup finished", out_guide)
+
 
 if __name__ == "__main__":
     unittest.main()
