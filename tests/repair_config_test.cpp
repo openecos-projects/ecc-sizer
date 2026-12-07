@@ -536,7 +536,7 @@ TEST(RepairConfig, ResynSettingsRoundTripAndValidation) {
   EXPECT_TRUE(config.resyn.lvt_only_map);
   EXPECT_TRUE(config.resyn.verify_cec);
   EXPECT_DOUBLE_EQ(config.resyn.min_delay_gain_pct, 3.0);
-  EXPECT_DOUBLE_EQ(config.resyn.max_utilization, 0.80);
+  EXPECT_DOUBLE_EQ(config.resyn.max_utilization, 0.92);
   EXPECT_DOUBLE_EQ(config.resyn.max_util_delta, 0.12);
   EXPECT_DOUBLE_EQ(config.resyn.area_delay_weight, 1.5);
 

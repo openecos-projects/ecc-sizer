@@ -1222,8 +1222,8 @@ ResynResult AbcResynRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             };
             const SweepPoint sweep_points[] = {
                 {"bal-6%", 1.06, 0.5, true},
-                {"bal-12%", 1.12, 1.0, false},
-                {"bal-22%", 1.22, 2.0, false},
+                {"bal-12%", 1.12, 1.0, true},
+                {"bal-22%", 1.22, 2.0, true},
             };
             for (const auto& sp : sweep_points) {
                 const double target_ps = min_delay_ps * sp.delay_mult;
