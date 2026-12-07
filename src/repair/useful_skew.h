@@ -59,4 +59,27 @@ UsefulSkewResult runDualCornerUsefulSkew(
     const std::vector<odb::dbInst*>& protected_instances,
     bool gr_mode);
 
+struct ZeroDispPolishResult {
+    unsigned swapped = 0;
+    unsigned drv_fixed = 0;
+    double setup_wns_before_s = 0.0;
+    double setup_wns_after_s = 0.0;
+    double setup_tns_before_s = 0.0;
+    double setup_tns_after_s = 0.0;
+    double hold_wns_before_s = 0.0;
+    double hold_wns_after_s = 0.0;
+    unsigned slew_before = 0;
+    unsigned cap_before = 0;
+    unsigned slew_after = 0;
+    unsigned cap_after = 0;
+    double elapsed_s = 0.0;
+};
+
+// Strictly zero-displacement (same/smaller width, same height, no buffers,
+// no cell moves, no GR reroutes) dual-corner VT + drive polish on fresh
+// post-setup GR parasitics before useful-skew and hold repair.
+ZeroDispPolishResult runZeroDispSameFootprintPolish(
+    DesignSession& session, double hold_margin_s,
+    const std::vector<odb::dbInst*>& protected_instances);
+
 } // namespace ecc

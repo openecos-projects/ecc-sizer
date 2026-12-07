@@ -1803,6 +1803,15 @@ class ApplicationFlow {
                 hold_abacus.init(block, runtime.constraints.excluded_instances,
                                  options.dp_padding);
 
+            if (!preplace && session.hasSeededGlobalRouting()) {
+                const double hold_margin_s =
+                    sta->units()->timeUnit()->userToSta(
+                        options.repair.hold.margin);
+                (void)runZeroDispSameFootprintPolish(
+                    session, hold_margin_s,
+                    runtime.constraints.excluded_instances);
+            }
+
             if (options.repair.hold.useful_skew && use_inc_abacus) {
                 UsefulSkewSettings uskew_cfg;
                 uskew_cfg.enabled = true;
