@@ -2109,26 +2109,27 @@ class ApplicationFlow {
                 const unsigned pad_done = last_cone_opt_pad_sites_;
                 last_cone_opt_legalized_ = false;
                 last_cone_opt_pad_sites_ = 0;
-                if (pad_done >= options.dp_padding) {
-                    try {
-                        session.design().getOpendp()->checkPlacement(false);
-                        already_legal = true;
+                try {
+                    session.design().getOpendp()->checkPlacement(false);
+                    already_legal = true;
+                    if (pad_done >= options.dp_padding) {
                         spdlog::info(
                             "Legalize: cone-opt incremental Abacus placement "
                             "(right_pad={} sites) passed check_placement; "
                             "skipping full re-legalization",
                             pad_done);
-                    } catch (const std::exception& err) {
-                        spdlog::warn(
-                            "Legalize: cone-opt incremental check_placement failed ({}); "
-                            "falling back to full legalizer",
-                            err.what());
+                    } else {
+                        spdlog::info(
+                            "Legalize: cone-opt incremental Abacus placement "
+                            "(adapted right_pad={} < requested dp_padding={}) "
+                            "passed check_placement; skipping full re-legalization",
+                            pad_done, options.dp_padding);
                     }
-                } else {
-                    spdlog::info(
-                        "Legalize: cone-opt adapted right_pad={} < requested "
-                        "dp_padding={}; running full legalizer",
-                        pad_done, options.dp_padding);
+                } catch (const std::exception& err) {
+                    spdlog::warn(
+                        "Legalize: cone-opt incremental check_placement failed ({}); "
+                        "falling back to full legalizer",
+                        err.what());
                 }
             }
             if (!already_legal) {

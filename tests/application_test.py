@@ -674,6 +674,37 @@ read_spef {{{spef}}}
         self.assertIn("cec=pass", out_auto)
         self.assertIn("midplace finished", out_auto)
 
+    def test_legalize_skips_full_relegalize_when_cone_opt_adapts_right_pad_to_zero(self):
+        dense_tcl = self.work / "dense_pad_zero.tcl"
+        # Tight 2-row core so utilization (~85%+) exceeds the 90% padded budget
+        # for dp_padding=1 and forces IncrementalAbacus to adapt right_pad 1 -> 0.
+        dense_tcl.write_text(
+            f"read_lef {{{TECH}}}\n"
+            f"read_liberty {{{LIB}}}\n"
+            f"read_verilog {{{ROOT / 'tests/data/fanout_repair_sta.v'}}}\n"
+            f"link_design top\n"
+            f"add_global_connection -net VDD -inst_pattern .* -pin_pattern VDD -power\n"
+            f"add_global_connection -net VSS -inst_pattern .* -pin_pattern VSS -ground\n"
+            f"global_connect\n"
+            f"initialize_floorplan -die_area {{0 0 8.5 8.5}} -core_area {{2 2 6.6 6.2}} "
+            f"-site FreePDK45_38x28_10R_NP_162NW_34O\n"
+            f"foreach inst [[ord::get_db_block] getInsts] {{\n"
+            f"  $inst setLocation 2000 2000\n"
+            f"  $inst setPlacementStatus PLACED\n"
+            f"}}\n"
+            f"read_sdc {{{SDC}}}\n"
+        )
+        output = self.run_sizer(
+            dense_tcl, "--legalizer", "abacus", "--dp-padding", "1",
+            "--flow", "cone-opt,legalize", "--threads", "1",
+            "--output", self.work / "adapted_pad_zero",
+        )
+        self.assertIn("dense layout adapted right_pad 1 -> 0 sites", output)
+        self.assertIn("adapted right_pad=0 < requested dp_padding=1", output)
+        self.assertIn("passed check_placement; skipping full re-legalization", output)
+        self.assertNotIn("running full legalizer", output)
+        self.assertIn("legalize finished", output)
+
 
 if __name__ == "__main__":
     unittest.main()

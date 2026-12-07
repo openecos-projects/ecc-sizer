@@ -292,8 +292,8 @@ bool IncrementalAbacus::init(
     }
     int max_try_pad = static_cast<int>(right_pad_sites);
     // Require at least 10% chip-wide padded headroom before locking uniform
-    // right-side padding during live ECO search; denser chips step down to 0
-    // here and let Stage::Legalize apply per-subrow adaptive dp_padding.
+    // right-side padding during live ECO search; denser chips adapt down to 0
+    // here while keeping verified incremental legality through Stage::Legalize.
     const long long padded_cap_budget = (total_subrow_cap * 9LL) / 10LL;
     while (max_try_pad > 0 &&
            total_raw_sw +
