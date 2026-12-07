@@ -828,12 +828,13 @@ class ApplicationFlow {
                     continue;
                 }
                 // Evaluate linearized Liberty stage delay at representative
-                // trunk (150 fF) and leaf (70 fF) loads, including a mild
-                // upstream input-cap penalty for leaf selection so leaf buffers
-                // stay compact while keeping stage delay minimal.
+                // trunk (150 fF) and leaf (35 fF) loads, including an upstream
+                // input-cap penalty for leaf selection so leaf buffers stay
+                // compact (e.g. X4-X8) instead of bloating dense designs with
+                // oversized trunk-class buffers.
                 const double trunk_delay = intrinsic + r_drv * 150e-15;
                 const double leaf_delay =
-                    intrinsic + r_drv * 70e-15 + 150.0 * in_cap;
+                    intrinsic + r_drv * 35e-15 + 250.0 * in_cap;
                 bufs.push_back({master, r_drv, in_cap, intrinsic, trunk_delay,
                                 leaf_delay});
             }
@@ -851,8 +852,8 @@ class ApplicationFlow {
                 }
                 return a.master->getName() < b.master->getName();
             });
-        // Leaf buffer: smallest-area fast buffer within 1.25x of best delay at
-        // a 60 fF local leaf cluster load, avoiding unnecessary area bloat in
+        // Leaf buffer: smallest-area fast buffer within 1.35x of best delay at
+        // a 35 fF local leaf cluster load, avoiding unnecessary area bloat in
         // dense datapaths while keeping leaf slew tight.
         double min_leaf_delay = bufs.front().leaf_delay;
         for (const auto& b : bufs) {
@@ -864,7 +865,7 @@ class ApplicationFlow {
         BufChoice leaf_choice = trunk_choice;
         bool has_leaf = false;
         for (const auto& b : bufs) {
-            if (b.leaf_delay > min_leaf_delay * 1.25) {
+            if (b.leaf_delay > min_leaf_delay * 1.35) {
                 continue;
             }
             if (!has_leaf ||
@@ -2070,17 +2071,50 @@ class ApplicationFlow {
             if (!clocks.empty()) {
                 session.command({"unset_propagated_clock", clocks});
             }
+            auto computeCoreUtil = [&]() -> double {
+                const odb::Rect core = block->getCoreArea();
+                const double core_area = static_cast<double>(core.dx()) *
+                                         static_cast<double>(core.dy());
+                if (core_area <= 0.0) {
+                    return 0.0;
+                }
+                double cell_area = 0.0;
+                for (odb::dbInst* inst : block->getInsts()) {
+                    odb::dbMaster* m = inst->getMaster();
+                    if (!m || !m->isCore() || m->isFiller() ||
+                        m->getType() == odb::dbMasterType::CORE_TIEHIGH ||
+                        m->getType() == odb::dbMasterType::CORE_TIELOW) {
+                        continue;
+                    }
+                    cell_area += static_cast<double>(m->getWidth()) *
+                                 static_cast<double>(m->getHeight());
+                }
+                return cell_area / core_area;
+            };
             auto runMidplacePass = [&]() {
                 buildMidplaceSpatialHfnTrees();
                 refresh();
                 runOrdDesign(session, options.repair.ord, refresh);
+                const double cur_util = computeCoreUtil();
                 SensitivitySetupOptions sens_options;
                 sens_options.common = options.repair.common;
                 sens_options.common.allow_sequential_resize = true;
                 sens_options.side_load_slack_margin =
                     options.repair.common.load_downsize_slack_margin;
                 sens_options.drive_upsize_slack_fraction = 0.25f;
-                sens_options.max_drive_upsizes = 1200;
+                if (cur_util >= 0.84) {
+                    sens_options.max_drive_upsizes = 120;
+                    sens_options.max_area_growth = 0.015;
+                } else if (cur_util >= 0.78) {
+                    sens_options.max_drive_upsizes = 250;
+                    sens_options.max_area_growth = 0.03;
+                } else if (cur_util >= 0.70) {
+                    sens_options.max_drive_upsizes = 600;
+                    sens_options.max_area_growth = 0.05;
+                } else {
+                    sens_options.max_drive_upsizes = 1200;
+                    sens_options.max_area_growth = 0.08;
+                }
                 sens_options.final_legalize = false;
                 report("midplace-sens",
                        SensitivitySetupRepairer::run(

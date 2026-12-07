@@ -1064,56 +1064,15 @@ ResynResult AbcResynRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         utl::UniquePtrWithDeleter<abc::Abc_Ntk_t> balanced_aig(
             abc::Abc_NtkDup(abc::Abc_FrameReadNtk(frame)), &abc::Abc_NtkDelete);
 
-        // Stage B: Timing technology mapping + buffering/upsizing.
+        // Stage B: Area-delay Pareto technology mapping + selective buffering/sizing.
+        // Evaluate a compact multi-point sweep from balanced_aig:
+        //   c0 (min-delay):  map -D 1.0 -M 0.0  + buffer -c + upsize
+        //   c1 (bal-6%):     map -D 1.06*Dmin -A 0.5 -M 0.0 + buffer -c + upsize -D
+        //   c2 (bal-12%):    map -D 1.12*Dmin -A 1.0 -M 0.0 + buffer -c
+        //   c3 (bal-22%):    map -D 1.22*Dmin -A 2.0 -M 0.0 + buffer -c
+        //   c4 (area-only):  map -a -M 0.0 + buffer -c  (fallback if c0..c3 exceed util)
         // Intentionally omit zero-wireload `dnsize` so gates are not shrunk to
         // sub-1x minimum drive before Phase-2 placement spreads wireloads.
-        auto runMapAndSize = [&](const std::string& map_cmd) -> bool {
-            // Best-effort dch -f (may skip/fail on rare huge choice graphs).
-            (void)abc::Cmd_CommandExecute(frame, "dch -f");
-            if (abc::Cmd_CommandExecute(frame, map_cmd.c_str()) != 0) {
-                result.message = "ABC map failed: " + map_cmd;
-                return false;
-            }
-            // Save valid mapped network before optional SCL buffer/upsize.
-            abc::Abc_Ntk_t* mapped_cur = abc::Abc_FrameReadNtk(frame);
-            if (!mapped_cur || !abc::Abc_NtkHasMapping(mapped_cur)) {
-                result.message = "ABC map produced unmapped network";
-                return false;
-            }
-            utl::UniquePtrWithDeleter<abc::Abc_Ntk_t> mapped_backup(
-                abc::Abc_NtkDup(mapped_cur), &abc::Abc_NtkDelete);
-            if (mapped_backup) {
-                mapped_backup->pManFunc = mapped_cur->pManFunc;
-            }
-            // Abc_SclCheckNtk inside buffer/upsize requires strict topological order.
-            const bool scl_ok =
-                abc::Cmd_CommandExecute(frame, "topo") == 0 &&
-                abc::Cmd_CommandExecute(frame, "buffer -c") == 0 &&
-                abc::Cmd_CommandExecute(frame, "upsize") == 0 &&
-                abc::Cmd_CommandExecute(frame, "topo") == 0;
-            abc::Abc_Ntk_t* after_scl = abc::Abc_FrameReadNtk(frame);
-            if (!scl_ok || !after_scl || !abc::Abc_NtkHasMapping(after_scl)) {
-                if (mapped_backup) {
-                    abc::Abc_FrameReplaceCurrentNetwork(
-                        frame, mapped_backup.release());
-                    (void)abc::Cmd_CommandExecute(frame, "topo");
-                }
-            }
-            return true;
-        };
-
-        if (!runMapAndSize("map -D 1.0 -M 0.0")) {
-            spdlog::warn("resyn: aborted ({})", result.message);
-            return result;
-        }
-
-        abc::Abc_Ntk_t* opt_logic = abc::Abc_FrameReadNtk(frame);
-        if (!opt_logic || !abc::Abc_NtkHasMapping(opt_logic)) {
-            result.message = "ABC produced unmapped or empty network";
-            spdlog::warn("resyn: aborted ({})", result.message);
-            return result;
-        }
-
         const double core_area_um2 = computeCoreAreaUm2(block);
         const double existing_area_um2 = computeStdCellAreaUm2(block);
         double cut_before_area = 0.0;
@@ -1123,98 +1082,280 @@ ResynResult AbcResynRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 cut_before_area += static_cast<double>(lcell->area());
             }
         }
-        auto evaluateMapped = [&](abc::Abc_Ntk_t* ntk) {
-            result.abc_delay_after_ps =
-                measureSclDelayPs(map_lib.abc_library(), ntk);
-            result.abc_levels_after = abc::Abc_NtkLevel(ntk);
-            result.cut_instances_after =
-                static_cast<unsigned>(abc::Abc_NtkNodeNum(ntk));
-            const double cut_after_area = measureMappedAbcArea(ntk);
+        if (core_area_um2 > 0.0) {
+            result.util_before = existing_area_um2 / core_area_um2;
+        }
+
+        struct ParetoCandidate {
+            std::string label;
+            utl::UniquePtrWithDeleter<abc::Abc_Ntk_t> ntk{
+                nullptr, &abc::Abc_NtkDelete};
+            double delay_ps = 0.0;
+            unsigned levels = 0;
+            unsigned insts = 0;
+            double util_after = 0.0;
+            double util_delta = 0.0;
+            double gain_pct = 0.0;
+            double score = -1e18;
+            bool gain_ok = false;
+            bool util_cap_ok = false;
+            bool util_delta_ok = false;
+            bool feasible = false;
+        };
+
+        auto evalCandidate = [&](const std::string& label,
+                                 const std::string& map_cmd,
+                                 const std::string& upsize_cmd,
+                                 bool restore_aig) -> std::optional<ParetoCandidate> {
+            if (restore_aig) {
+                if (!balanced_aig) {
+                    return std::nullopt;
+                }
+                abc::Abc_FrameReplaceCurrentNetwork(
+                    frame, abc::Abc_NtkDup(balanced_aig.get()));
+            }
+            // Best-effort dch -f (may skip/fail on rare huge choice graphs).
+            (void)abc::Cmd_CommandExecute(frame, "dch -f");
+            if (abc::Cmd_CommandExecute(frame, map_cmd.c_str()) != 0) {
+                if (result.message.empty()) {
+                    result.message = "ABC map failed: " + map_cmd;
+                }
+                return std::nullopt;
+            }
+            abc::Abc_Ntk_t* mapped_cur = abc::Abc_FrameReadNtk(frame);
+            if (!mapped_cur || !abc::Abc_NtkHasMapping(mapped_cur)) {
+                if (result.message.empty()) {
+                    result.message = "ABC map produced unmapped network";
+                }
+                return std::nullopt;
+            }
+            utl::UniquePtrWithDeleter<abc::Abc_Ntk_t> mapped_backup(
+                abc::Abc_NtkDup(mapped_cur), &abc::Abc_NtkDelete);
+            if (mapped_backup) {
+                mapped_backup->pManFunc = mapped_cur->pManFunc;
+            }
+            // Abc_SclCheckNtk inside buffer/upsize requires strict topological order.
+            bool scl_ok =
+                abc::Cmd_CommandExecute(frame, "topo") == 0 &&
+                abc::Cmd_CommandExecute(frame, "buffer -c") == 0;
+            if (scl_ok && !upsize_cmd.empty()) {
+                scl_ok = abc::Cmd_CommandExecute(frame, upsize_cmd.c_str()) == 0;
+            }
+            if (scl_ok) {
+                scl_ok = abc::Cmd_CommandExecute(frame, "topo") == 0;
+            }
+            abc::Abc_Ntk_t* after_scl = abc::Abc_FrameReadNtk(frame);
+            if (!scl_ok || !after_scl || !abc::Abc_NtkHasMapping(after_scl)) {
+                if (mapped_backup) {
+                    abc::Abc_FrameReplaceCurrentNetwork(
+                        frame, mapped_backup.release());
+                    (void)abc::Cmd_CommandExecute(frame, "topo");
+                    after_scl = abc::Abc_FrameReadNtk(frame);
+                }
+            }
+            if (!after_scl || !abc::Abc_NtkHasMapping(after_scl)) {
+                return std::nullopt;
+            }
+
+            ParetoCandidate cand;
+            cand.label = label;
+            cand.ntk.reset(abc::Abc_NtkDup(after_scl));
+            if (!cand.ntk) {
+                return std::nullopt;
+            }
+            cand.ntk->pManFunc = after_scl->pManFunc;
+            cand.delay_ps = measureSclDelayPs(map_lib.abc_library(), cand.ntk.get());
+            cand.levels = static_cast<unsigned>(abc::Abc_NtkLevel(cand.ntk.get()));
+            cand.insts = static_cast<unsigned>(abc::Abc_NtkNodeNum(cand.ntk.get()));
+            const double cut_after_area = measureMappedAbcArea(cand.ntk.get());
             if (core_area_um2 > 0.0) {
-                result.util_before = existing_area_um2 / core_area_um2;
-                result.util_after =
+                cand.util_after =
                     std::max(0.0, existing_area_um2 +
                                       (cut_after_area - cut_before_area)) /
                     core_area_um2;
+                cand.util_delta = cand.util_after - result.util_before;
             }
+            cand.gain_pct =
+                result.abc_delay_before_ps > 0.0
+                    ? 100.0 * (result.abc_delay_before_ps - cand.delay_ps) /
+                          result.abc_delay_before_ps
+                    : 0.0;
+            cand.gain_ok =
+                options.force || result.abc_delay_before_ps <= 0.0 ||
+                cand.gain_pct >= options.min_delay_gain_pct;
+            cand.util_cap_ok =
+                options.force || core_area_um2 <= 0.0 ||
+                cand.util_after <= options.max_utilization ||
+                cand.util_after <= result.util_before + 0.005;
+            cand.util_delta_ok =
+                options.force || core_area_um2 <= 0.0 ||
+                cand.util_delta <= options.max_util_delta;
+            cand.feasible = cand.gain_ok && cand.util_cap_ok && cand.util_delta_ok;
+            const double util_growth_pct = std::max(0.0, 100.0 * cand.util_delta);
+            cand.score =
+                cand.gain_pct - options.area_delay_weight * util_growth_pct;
+            return cand;
         };
-        evaluateMapped(opt_logic);
 
-        // If aggressive min-delay mapping exceeds max_utilization, retry with
-        // progressively relaxed delay targets (+15%, +25%) to reclaim area.
-        const double min_delay_ps = result.abc_delay_after_ps;
-        for (double relax_factor : {1.15, 1.25}) {
-            if (options.force || core_area_um2 <= 0.0 || !balanced_aig ||
-                result.util_after <= options.max_utilization ||
-                result.util_after <= result.util_before + 0.005 ||
-                min_delay_ps <= 0.0) {
-                break;
+        std::vector<ParetoCandidate> candidates;
+        if (auto c0 = evalCandidate("min-delay", "map -D 1.0 -M 0.0", "upsize",
+                                    /*restore_aig=*/false)) {
+            candidates.push_back(std::move(*c0));
+        } else {
+            if (result.message.empty()) {
+                result.message = "ABC produced unmapped or empty network";
             }
-            const double relaxed_delay_ps = min_delay_ps * relax_factor;
-            abc::Abc_FrameReplaceCurrentNetwork(
-                frame, abc::Abc_NtkDup(balanced_aig.get()));
-            const std::string relaxed_cmd =
-                "map -D " + std::to_string(relaxed_delay_ps) + " -M 0.0";
-            if (runMapAndSize(relaxed_cmd)) {
-                abc::Abc_Ntk_t* relaxed_logic = abc::Abc_FrameReadNtk(frame);
-                if (relaxed_logic && abc::Abc_NtkHasMapping(relaxed_logic)) {
-                    opt_logic = relaxed_logic;
-                    evaluateMapped(opt_logic);
-                    spdlog::info(
-                        "resyn: retried with area-relaxed map ({}) -> "
-                        "util={:.1f}% delay={:.1f}ps",
-                        relaxed_cmd, 100.0 * result.util_after,
-                        result.abc_delay_after_ps);
+            spdlog::warn("resyn: aborted ({})", result.message);
+            return result;
+        }
+
+        const double min_delay_ps = candidates.front().delay_ps;
+        const bool run_pareto =
+            balanced_aig && min_delay_ps > 0.0 &&
+            (options.area_delay_weight > 0.0 || !candidates.front().feasible);
+        if (run_pareto) {
+            struct SweepPoint {
+                const char* label;
+                double delay_mult;
+                double area_mult;
+                bool run_targeted_upsize;
+            };
+            const SweepPoint sweep_points[] = {
+                {"bal-6%", 1.06, 0.5, true},
+                {"bal-12%", 1.12, 1.0, false},
+                {"bal-22%", 1.22, 2.0, false},
+            };
+            for (const auto& sp : sweep_points) {
+                const double target_ps = min_delay_ps * sp.delay_mult;
+                const std::string map_cmd =
+                    "map -D " + std::to_string(target_ps) + " -A " +
+                    std::to_string(sp.area_mult) + " -M 0.0";
+                std::string upsize_cmd;
+                if (sp.run_targeted_upsize) {
+                    const long target_int = std::lround(target_ps);
+                    if (target_int > 0) {
+                        upsize_cmd = "upsize -D " + std::to_string(target_int);
+                    }
+                }
+                if (auto c = evalCandidate(sp.label, map_cmd, upsize_cmd,
+                                           /*restore_aig=*/true)) {
+                    candidates.push_back(std::move(*c));
+                }
+            }
+            const bool any_util_ok = std::any_of(
+                candidates.begin(), candidates.end(),
+                [](const ParetoCandidate& c) {
+                    return c.util_cap_ok && c.util_delta_ok;
+                });
+            if (!any_util_ok) {
+                if (auto c_area = evalCandidate("area-only", "map -a -M 0.0",
+                                                "", /*restore_aig=*/true)) {
+                    candidates.push_back(std::move(*c_area));
                 }
             }
         }
 
-        const double gain_pct =
-            result.abc_delay_before_ps > 0.0
-                ? 100.0 *
-                      (result.abc_delay_before_ps - result.abc_delay_after_ps) /
-                      result.abc_delay_before_ps
-                : 0.0;
-
-        if (!options.force && result.abc_delay_before_ps > 0.0 &&
-            gain_pct < options.min_delay_gain_pct) {
-            result.message = "ABC delay gain below threshold";
-            result.elapsed_seconds =
-                std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                              t_start)
-                    .count();
-            spdlog::info(
-                "resyn-summary: triggered=true committed=false reason=low_gain "
-                "insts={}->{} util={:.1f}%->{:.1f}% abc_delay={:.1f}->{:.1f}ps "
-                "gain={:+.1f}% lev={}->{} cec=skipped elapsed={:.2f}s",
-                result.cut_instances_before, result.cut_instances_after,
-                100.0 * result.util_before, 100.0 * result.util_after,
-                result.abc_delay_before_ps, result.abc_delay_after_ps,
-                -gain_pct, result.abc_levels_before, result.abc_levels_after,
-                result.elapsed_seconds);
-            return result;
+        // Choose the highest-scoring feasible candidate; if none is feasible,
+        // pick the most informative candidate for rejection reporting.
+        int best_idx = -1;
+        for (int i = 0; i < static_cast<int>(candidates.size()); ++i) {
+            const auto& c = candidates[i];
+            if (!c.feasible) {
+                continue;
+            }
+            if (best_idx < 0 || c.score > candidates[best_idx].score + 1e-9 ||
+                (std::abs(c.score - candidates[best_idx].score) <= 1e-9 &&
+                 (c.delay_ps < candidates[best_idx].delay_ps ||
+                  (c.delay_ps == candidates[best_idx].delay_ps &&
+                   c.util_after < candidates[best_idx].util_after)))) {
+                best_idx = i;
+            }
         }
 
-        if (!options.force && core_area_um2 > 0.0 &&
-            result.util_after > options.max_utilization &&
-            result.util_after > result.util_before + 0.005) {
-            result.message = "projected utilization exceeds max_utilization";
+        if (candidates.size() > 1) {
+            std::string summary;
+            for (int i = 0; i < static_cast<int>(candidates.size()); ++i) {
+                const auto& c = candidates[i];
+                if (!summary.empty()) {
+                    summary += " | ";
+                }
+                char buf[160];
+                std::snprintf(
+                    buf, sizeof(buf),
+                    "%s(gain=%+.1f%%,dutil=%+.1f%%,util=%.1f%%,sc=%+.1f%s)",
+                    c.label.c_str(), c.gain_pct, 100.0 * c.util_delta,
+                    100.0 * c.util_after, c.score, c.feasible ? "" : ",X");
+                summary += buf;
+            }
+            spdlog::info(
+                "resyn-pareto: w={:.2f} max_util={:.1f}% max_dutil={:.1f}% "
+                "pick={} [{}]",
+                options.area_delay_weight, 100.0 * options.max_utilization,
+                100.0 * options.max_util_delta,
+                best_idx >= 0 ? candidates[best_idx].label : "none", summary);
+        }
+
+        int report_idx = best_idx;
+        if (report_idx < 0) {
+            // Prefer reporting the highest-gain util-feasible candidate (if any)
+            // so low_gain vs max_util / max_util_delta reason is accurate.
+            for (int i = 0; i < static_cast<int>(candidates.size()); ++i) {
+                if (candidates[i].util_cap_ok && candidates[i].util_delta_ok &&
+                    (report_idx < 0 ||
+                     candidates[i].gain_pct > candidates[report_idx].gain_pct)) {
+                    report_idx = i;
+                }
+            }
+            if (report_idx < 0) {
+                report_idx = 0;
+                for (int i = 1; i < static_cast<int>(candidates.size()); ++i) {
+                    if (candidates[i].gain_ok &&
+                        (!candidates[report_idx].gain_ok ||
+                         candidates[i].util_after <
+                             candidates[report_idx].util_after)) {
+                        report_idx = i;
+                    }
+                }
+            }
+        }
+
+        const auto& chosen = candidates[report_idx];
+        result.abc_delay_after_ps = chosen.delay_ps;
+        result.abc_levels_after = chosen.levels;
+        result.cut_instances_after = chosen.insts;
+        result.util_after = chosen.util_after;
+        const double gain_pct = chosen.gain_pct;
+
+        if (best_idx < 0) {
+            const char* reason = "low_gain";
+            if (!chosen.util_cap_ok) {
+                reason = "max_util";
+                result.message = "projected utilization exceeds max_utilization";
+            } else if (!chosen.util_delta_ok) {
+                reason = "max_util_delta";
+                result.message = "projected utilization growth exceeds max_util_delta";
+            } else {
+                result.message = "ABC delay gain below threshold";
+            }
             result.elapsed_seconds =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                               t_start)
                     .count();
             spdlog::info(
-                "resyn-summary: triggered=true committed=false reason=max_util "
+                "resyn-summary: triggered=true committed=false reason={} "
                 "insts={}->{} util={:.1f}%->{:.1f}% max_util={:.1f}% "
-                "abc_delay={:.1f}->{:.1f}ps gain={:+.1f}% lev={}->{} "
-                "cec=skipped elapsed={:.2f}s",
-                result.cut_instances_before, result.cut_instances_after,
+                "max_dutil={:.1f}% abc_delay={:.1f}->{:.1f}ps gain={:+.1f}% "
+                "lev={}->{} cec=skipped elapsed={:.2f}s",
+                reason, result.cut_instances_before, result.cut_instances_after,
                 100.0 * result.util_before, 100.0 * result.util_after,
-                100.0 * options.max_utilization, result.abc_delay_before_ps,
+                100.0 * options.max_utilization,
+                100.0 * options.max_util_delta, result.abc_delay_before_ps,
                 result.abc_delay_after_ps, -gain_pct, result.abc_levels_before,
                 result.abc_levels_after, result.elapsed_seconds);
             return result;
         }
+
+        abc::Abc_Ntk_t* opt_logic = candidates[best_idx].ntk.get();
 
         // Formal combinational equivalence verification before mutating OpenDB.
         // Duplicate opt_logic first because Abc_NtkStrash converts mapped logic

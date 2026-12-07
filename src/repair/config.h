@@ -260,8 +260,13 @@ struct ResynSettings {
     // Minimum relative ABC static-timing delay improvement (%) required to commit.
     double min_delay_gain_pct = 3.0;
     // Maximum allowed post-resynthesis standard-cell core utilization (0, 1].
-    // Rejects netlist expansion if projected utilization exceeds this ceiling.
-    double max_utilization = 0.88;
+    // Reserves headroom for post-resyn HFN buffering, sizing, CTS, and Post-TO.
+    double max_utilization = 0.80;
+    // Maximum single-shot core utilization increase (util_after - util_before).
+    double max_util_delta = 0.12;
+    // Area-delay Pareto balance weight in score = delay_gain_pct - weight * max(0, delta_util_pct).
+    // 0.0 selects pure minimum-delay mapping; larger values favor compact area.
+    double area_delay_weight = 1.5;
     // Run in-memory ABC combinational equivalence checking before committing.
     bool verify_cec = true;
     // Diagnostic thresholds for automatic triggering inside midplace.

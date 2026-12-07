@@ -655,6 +655,58 @@ read_spef {{{spef}}}
         self.assertNotIn("NAND4_X1", out_v)
         self.assertNotIn("AOI211_X1", out_v)
 
+        # 1b. Non-degenerate cone triggers multi-point Pareto area-delay sweep.
+        pareto_v = self.work / "resyn_pareto.v"
+        plines = [
+            "module resyn_pareto(input clk, input [7:0] a, output y);",
+            "  wire [7:0] q;",
+            "  wire x1, x2, x3, x4, x5, x6, x7, d_out;",
+        ]
+        for i in range(8):
+            plines.append(f"  DFF_X1 src_{i} (.CK(clk), .D(a[{i}]), .Q(q[{i}]));")
+        plines.append("  XOR2_X1 u1 (.A(q[0]), .B(q[1]), .Z(x1));")
+        plines.append("  XOR2_X1 u2 (.A(x1), .B(q[2]), .Z(x2));")
+        plines.append("  XOR2_X1 u3 (.A(x2), .B(q[3]), .Z(x3));")
+        plines.append("  XOR2_X1 u4 (.A(x3), .B(q[4]), .Z(x4));")
+        plines.append("  XOR2_X1 u5 (.A(x4), .B(q[5]), .Z(x5));")
+        plines.append("  XOR2_X1 u6 (.A(x5), .B(q[6]), .Z(x6));")
+        plines.append("  XOR2_X1 u7 (.A(x6), .B(q[7]), .Z(d_out));")
+        plines.append("  DFF_X1 dst (.CK(clk), .D(d_out), .Q(y));")
+        plines.append("endmodule")
+        pareto_v.write_text("\n".join(plines) + "\n")
+        pareto_tcl = self.work / "resyn_pareto.tcl"
+        pareto_tcl.write_text(
+            f"read_lef {{{TECH}}}\n"
+            f"read_liberty {{{LIB}}}\n"
+            f"read_verilog {{{pareto_v}}}\n"
+            f"link_design resyn_pareto\n"
+            f"add_global_connection -net VDD -inst_pattern .* -pin_pattern VDD -power\n"
+            f"add_global_connection -net VSS -inst_pattern .* -pin_pattern VSS -ground\n"
+            f"global_connect\n"
+            f"initialize_floorplan -die_area {{0 0 80 80}} -core_area {{5 5 75 75}} "
+            f"-site FreePDK45_38x28_10R_NP_162NW_34O\n"
+            f"set x 10000\n"
+            f"foreach inst [[ord::get_db_block] getInsts] {{\n"
+            f"  $inst setLocation $x 10000\n"
+            f"  $inst setPlacementStatus PLACED\n"
+            f"  incr x 2500\n"
+            f"}}\n"
+            f"read_sdc {{{resyn_sdc}}}\n"
+        )
+        out_pareto = self.run_sizer(
+            pareto_tcl, "--flow", "resyn", "--set", "resyn.force=true",
+            "--set", "resyn.area_delay_weight=1.5",
+            "--set", "resyn.max_util_delta=0.10",
+            "--threads", "1", "--output", self.work / "pareto_out",
+        )
+        self.assertIn("resyn-pareto:", out_pareto)
+        self.assertIn("min-delay(", out_pareto)
+        self.assertIn("bal-6%(", out_pareto)
+        self.assertIn("bal-12%(", out_pareto)
+        self.assertIn("bal-22%(", out_pareto)
+        self.assertIn("resyn: committed", out_pareto)
+        self.assertIn("cec=pass", out_pareto)
+
         # 2. --flow midplace with resyn.enable=false must skip resyn.
         out_no = self.run_sizer(
             resyn_tcl, "--flow", "midplace", "--set", "resyn.enable=false",

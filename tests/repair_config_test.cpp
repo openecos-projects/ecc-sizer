@@ -536,7 +536,9 @@ TEST(RepairConfig, ResynSettingsRoundTripAndValidation) {
   EXPECT_TRUE(config.resyn.lvt_only_map);
   EXPECT_TRUE(config.resyn.verify_cec);
   EXPECT_DOUBLE_EQ(config.resyn.min_delay_gain_pct, 3.0);
-  EXPECT_DOUBLE_EQ(config.resyn.max_utilization, 0.88);
+  EXPECT_DOUBLE_EQ(config.resyn.max_utilization, 0.80);
+  EXPECT_DOUBLE_EQ(config.resyn.max_util_delta, 0.12);
+  EXPECT_DOUBLE_EQ(config.resyn.area_delay_weight, 1.5);
 
   std::istringstream input(
       "[resyn]\n"
@@ -547,6 +549,8 @@ TEST(RepairConfig, ResynSettingsRoundTripAndValidation) {
       "slack_threshold_ns=-0.05\n"
       "min_delay_gain_pct=5.5\n"
       "max_utilization=0.82\n"
+      "max_util_delta=0.08\n"
+      "area_delay_weight=2.25\n"
       "verify_cec=false\n"
       "diag_min_lvt_ratio=0.8\n"
       "diag_max_wire_ratio=0.15\n"
@@ -560,6 +564,8 @@ TEST(RepairConfig, ResynSettingsRoundTripAndValidation) {
   EXPECT_NEAR(config.resyn.slack_threshold, -5e-11f, 1e-14f);
   EXPECT_DOUBLE_EQ(config.resyn.min_delay_gain_pct, 5.5);
   EXPECT_DOUBLE_EQ(config.resyn.max_utilization, 0.82);
+  EXPECT_DOUBLE_EQ(config.resyn.max_util_delta, 0.08);
+  EXPECT_DOUBLE_EQ(config.resyn.area_delay_weight, 2.25);
   EXPECT_FALSE(config.resyn.verify_cec);
   EXPECT_DOUBLE_EQ(config.resyn.diag_min_lvt_ratio, 0.8);
   EXPECT_DOUBLE_EQ(config.resyn.diag_max_wire_ratio, 0.15);
@@ -578,6 +584,10 @@ TEST(RepairConfig, ResynSettingsRoundTripAndValidation) {
       {"resyn.min_delay_gain_pct", "nan"},
       {"resyn.max_utilization", "0"},
       {"resyn.max_utilization", "1.05"},
+      {"resyn.max_util_delta", "0"},
+      {"resyn.max_util_delta", "1.2"},
+      {"resyn.area_delay_weight", "-0.5"},
+      {"resyn.area_delay_weight", "nan"},
       {"resyn.slack_threshold_ns", "inf"},
       {"resyn.diag_min_lvt_ratio", "-0.1"},
       {"resyn.diag_min_lvt_ratio", "1.1"},

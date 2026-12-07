@@ -231,6 +231,19 @@ LegacyEccOptions parseLegacyEccFiles(const std::string& env_path,
                 throw std::invalid_argument("-resyn_max_util must be in (0, 1]");
             }
             result.repair.resyn.max_utilization = val;
+        } else if (opt.key == "-resyn_max_util_delta" && opt.has_value) {
+            const double val = parseStrictDouble(opt.key, opt.value);
+            if (val <= 0.0 || val > 1.0) {
+                throw std::invalid_argument(
+                    "-resyn_max_util_delta must be in (0, 1]");
+            }
+            result.repair.resyn.max_util_delta = val;
+        } else if (opt.key == "-resyn_area_weight" && opt.has_value) {
+            const double val = parseStrictDouble(opt.key, opt.value);
+            if (val < 0.0) {
+                throw std::invalid_argument("-resyn_area_weight must be >= 0");
+            }
+            result.repair.resyn.area_delay_weight = val;
         } else if (opt.key == "-legalize_only") {
             legalize_only = true;
         } else if (opt.key == "-hold_only") {

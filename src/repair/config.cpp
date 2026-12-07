@@ -324,6 +324,8 @@ static void visitSettings(Config& c, Visitor&& visit) {
     visit("resyn.slack_threshold_ns", c.resyn.slack_threshold, 1e9);
     visit("resyn.min_delay_gain_pct", c.resyn.min_delay_gain_pct, 1.0);
     visit("resyn.max_utilization", c.resyn.max_utilization, 1.0);
+    visit("resyn.max_util_delta", c.resyn.max_util_delta, 1.0);
+    visit("resyn.area_delay_weight", c.resyn.area_delay_weight, 1.0);
     visit("resyn.verify_cec", c.resyn.verify_cec, 1.0);
     visit("resyn.diag_min_lvt_ratio", c.resyn.diag_min_lvt_ratio, 1.0);
     visit("resyn.diag_max_wire_ratio", c.resyn.diag_max_wire_ratio, 1.0);
@@ -519,6 +521,11 @@ void ResynSettings::validate() const {
     require(std::isfinite(max_utilization) && max_utilization > 0.0 &&
                 max_utilization <= 1.0,
             "resyn.max_utilization in (0, 1]");
+    require(std::isfinite(max_util_delta) && max_util_delta > 0.0 &&
+                max_util_delta <= 1.0,
+            "resyn.max_util_delta in (0, 1]");
+    require(std::isfinite(area_delay_weight) && area_delay_weight >= 0.0,
+            "resyn.area_delay_weight >= 0");
     require(std::isfinite(diag_min_lvt_ratio) && diag_min_lvt_ratio >= 0.0 &&
                 diag_min_lvt_ratio <= 1.0,
             "resyn.diag_min_lvt_ratio in [0, 1]");
