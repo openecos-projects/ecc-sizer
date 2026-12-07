@@ -1466,7 +1466,8 @@ class ApplicationFlow {
             cone_options.max_inserted_buffers =
                 options.repair.buffer.max_inserted_buffers;
             cone_options.dap_area_weight = options.repair.buffer.path.dap_area_weight;
-            if (session.hasExtractedParasitics()) {
+            if (session.hasExtractedParasitics() &&
+                options.inputs.gr_guide.empty()) {
                 cone_options.common.actions.buffer = false;
             }
             ConeOptRuntime cone_runtime;

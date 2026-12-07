@@ -314,11 +314,13 @@ void LocalConeEvaluator::refreshLocalNets(
             if (!sta_net) {
                 continue;
             }
-            deleteNetParasitics(net);
-            if (net->getITerms().empty() && net->getBTerms().empty()) {
-                continue;
+            if (topology_changed || !estimator_->isSpefNet(sta_net)) {
+                deleteNetParasitics(net);
+                if (net->getITerms().empty() && net->getBTerms().empty()) {
+                    continue;
+                }
+                estimator_->estimateWireParasitic(sta_net);
             }
-            estimator_->estimateWireParasitic(sta_net);
             sta_->delaysInvalidFromFanin(sta_net);
         }
     } else if (fallback_refresh_) {
@@ -351,11 +353,13 @@ void LocalConeEvaluator::refreshLocalSizing(
             if (!sta_net) {
                 continue;
             }
-            deleteNetParasitics(net);
-            if (net->getITerms().empty() && net->getBTerms().empty()) {
-                continue;
+            if (!estimator_->isSpefNet(sta_net)) {
+                deleteNetParasitics(net);
+                if (net->getITerms().empty() && net->getBTerms().empty()) {
+                    continue;
+                }
+                estimator_->estimateWireParasitic(sta_net);
             }
-            estimator_->estimateWireParasitic(sta_net);
             sta_->delaysInvalidFromFanin(sta_net);
         }
         for (auto* net : pin_cap_only_nets) {
@@ -401,16 +405,25 @@ void LocalConeEvaluator::restoreOriginalNets(
             if (!sta_net) {
                 continue;
             }
-            deleteNetParasitics(net);
-            if (use_gr && gr_routes) {
-                const auto it = gr_routes->find(net);
-                if (it != gr_routes->end() && !it->second.empty()) {
-                    estimator_->estimateGlobalRouteRC(net);
-                } else if (!estimator_->isSpefNet(sta_net)) {
+            const bool preserve_spef =
+                !topology_changed && estimator_->isSpefNet(sta_net) &&
+                sta_->scenes().front()->parasitics(sta::MinMax::max()) &&
+                sta_->scenes()
+                        .front()
+                        ->parasitics(sta::MinMax::max())
+                        ->findParasiticNetwork(sta_net) != nullptr;
+            if (!preserve_spef) {
+                deleteNetParasitics(net);
+                if (use_gr && gr_routes) {
+                    const auto it = gr_routes->find(net);
+                    if (it != gr_routes->end() && !it->second.empty()) {
+                        estimator_->estimateGlobalRouteRC(net);
+                    } else {
+                        estimator_->estimateWireParasitic(sta_net);
+                    }
+                } else {
                     estimator_->estimateWireParasitic(sta_net);
                 }
-            } else if (!estimator_->isSpefNet(sta_net)) {
-                estimator_->estimateWireParasitic(sta_net);
             }
             estimator_->removeNetFromParasiticsInvalid(sta_net);
             sta_->delaysInvalidFromFanin(sta_net);
