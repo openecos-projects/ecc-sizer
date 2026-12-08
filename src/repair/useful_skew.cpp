@@ -2478,12 +2478,22 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
     // master swaps never trigger FastRoute reroutes or evict ECC GR parasitics.
     session.setLocalEvalPaused(true);
 
-    const double hold_floor_tol = 2e-12;
-    const double min_save_s = 3e-12;
+    // Calibrate timing thresholds from Liberty FO4 delay (zero fixed-ps hardcodes).
+    const double d_fo4 =
+        calibrateFo4Delay(block, network, resizer, setup_scene, 0.0);
+    const double fo4_scale = (std::isfinite(d_fo4) && d_fo4 > 0.0) ? d_fo4 : 50e-12;
+    const double wns_done_eps = std::max(0.5e-12, 0.02 * fo4_scale);
+    const double hold_floor_tol = std::max(1.0e-12, 0.04 * fo4_scale);
+    const double min_save_s = std::max(1.0e-12, 0.06 * fo4_scale);
+    const double hold_guard_pad = 0.20 * fo4_scale;
+    const double drv_bonus_s = 1.0 * fo4_scale;
+    const double wns_eps = std::max(0.25e-12, 0.01 * fo4_scale);
+    const double tns_tol = 0.20 * fo4_scale;
+    const double tns_gain = 0.30 * fo4_scale;
     constexpr unsigned kMaxWaves = 6;
 
     for (unsigned wave = 0; wave < kMaxWaves; ++wave) {
-        if ((!isFiniteSta(cur_wns) || cur_wns >= -1e-12) &&
+        if ((!isFiniteSta(cur_wns) || cur_wns >= -wns_done_eps) &&
             cur_slew == 0 && cur_cap == 0) {
             break;
         }
@@ -2565,7 +2575,7 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
             if (!crit_out || !crit_out_v) {
                 continue;
             }
-            if (!has_drv_viol && worst_out_slk >= -1e-12) {
+            if (!has_drv_viol && worst_out_slk >= -wns_done_eps) {
                 continue;
             }
 
@@ -2576,8 +2586,10 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
                 crit_out_v, sta::RiseFallBoth::riseFall(), typ_scenes,
                 sta::MinMax::min())));
             if (!has_drv_viol &&
-                ((isFiniteSta(out_hmin) && out_hmin < hold_margin_s + 10e-12) ||
-                 (isFiniteSta(out_htyp) && out_htyp < hold_margin_s + 10e-12))) {
+                ((isFiniteSta(out_hmin) &&
+                  out_hmin < hold_margin_s + hold_guard_pad) ||
+                 (isFiniteSta(out_htyp) &&
+                  out_htyp < hold_margin_s + hold_guard_pad))) {
                 continue;
             }
 
@@ -2689,7 +2701,7 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
                       out_htyp < hold_margin_s + std::max(0.0, save)))) {
                     continue;
                 }
-                const double score = save + (cap_lim_better ? 50e-12 : 0.0);
+                const double score = save + (cap_lim_better ? drv_bonus_s : 0.0);
                 if (score > best_score) {
                     best_score = score;
                     best_master = cm;
@@ -2749,8 +2761,8 @@ ZeroDispPolishResult runZeroDispSameFootprintPolish(
                 (aslew <= cur_slew || after_drv < cur_drv);
             const bool progress =
                 (after_drv < cur_drv) ||
-                (awns > cur_wns + 0.5e-12 && atns >= cur_tns - 10e-12) ||
-                (awns >= cur_wns - 0.5e-12 && atns > cur_tns + 15e-12);
+                (awns > cur_wns + wns_eps && atns >= cur_tns - tns_tol) ||
+                (awns >= cur_wns - wns_eps && atns > cur_tns + tns_gain);
 
             if (hold_ok && drv_ok && progress) {
                 tx.commit();

@@ -412,18 +412,64 @@ double computeCoreAreaUm2(odb::dbBlock* block) {
            (static_cast<double>(core.dy()) / dbu);
 }
 
-double measureMappedAbcArea(abc::Abc_Ntk_t* ntk) {
+double computePlaceableAreaUm2(odb::dbBlock* block) {
+    const double core_area = computeCoreAreaUm2(block);
+    if (core_area <= 0.0 || !block) {
+        return 0.0;
+    }
+    const double dbu = static_cast<double>(block->getDbUnitsPerMicron());
+    const double inv_dbu2 = 1.0 / (dbu * dbu);
+    const odb::Rect core = block->getCoreArea();
+    double fixed_area = 0.0;
+    for (odb::dbInst* inst : block->getInsts()) {
+        if (!inst || !inst->isFixed()) {
+            continue;
+        }
+        odb::dbMaster* master = inst->getMaster();
+        if (!master || master->isFiller()) {
+            continue;
+        }
+        const odb::Rect box = inst->getBBox()->getBox();
+        if (!box.overlaps(core)) {
+            continue;
+        }
+        const odb::Rect inter = box.intersect(core);
+        fixed_area += static_cast<double>(inter.dx()) *
+                      static_cast<double>(inter.dy()) * inv_dbu2;
+    }
+    const double placeable = core_area - fixed_area;
+    return placeable > core_area * 0.1 ? placeable : core_area;
+}
+
+double measureMappedAbcArea(abc::Abc_Ntk_t* ntk, odb::dbBlock* block) {
     if (!ntk || !abc::Abc_NtkHasMapping(ntk)) {
         return 0.0;
     }
+    // Always measure physical LEF cell area from OpenDB dbMaster rather than
+    // ABC's Mio_GateReadArea(gate): ABC's `map -D ... -A ...` scales gate area
+    // fields in place inside pLibGen, which causes Mio_GateReadArea to severely
+    // under-report actual cell area on subsequent Pareto sweep candidates.
+    odb::dbDatabase* db = block ? block->getDataBase() : nullptr;
+    const double dbu = block ? static_cast<double>(block->getDbUnitsPerMicron()) : 0.0;
+    const double inv_dbu2 = (dbu > 0.0) ? (1.0 / (dbu * dbu)) : 0.0;
     double area = 0.0;
     abc::Abc_Obj_t* obj = nullptr;
     int i = 0;
     Abc_NtkForEachNode(ntk, obj, i) {
         auto* gate = static_cast<abc::Mio_Gate_t*>(obj->pData);
-        if (gate) {
-            area += static_cast<double>(abc::Mio_GateReadArea(gate));
+        if (!gate) {
+            continue;
         }
+        if (db && inv_dbu2 > 0.0) {
+            const char* gname = abc::Mio_GateReadName(gate);
+            odb::dbMaster* master = gname ? db->findMaster(gname) : nullptr;
+            if (master) {
+                area += static_cast<double>(master->getWidth()) *
+                        static_cast<double>(master->getHeight()) * inv_dbu2;
+                continue;
+            }
+        }
+        area += static_cast<double>(abc::Mio_GateReadArea(gate));
     }
     return area;
 }
@@ -761,7 +807,8 @@ ResynDiagnostics AbcResynRepairer::diagnose(odb::dbBlock* /*block*/,
                                 : 0.0;
 
     const bool nontrivial_violation =
-        diag.wns <= -0.12e-9f ||
+        (diag.d_fo4 > 0.0 &&
+         static_cast<double>(-diag.wns) >= 2.5 * diag.d_fo4) ||
         (diag.clock_period > 0.0 &&
          static_cast<double>(-diag.wns) >= 0.05 * diag.clock_period);
     const bool sizing_saturated =
@@ -846,7 +893,7 @@ ResynResult AbcResynRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
 
     // 1. Build extraction library containing ALL single-output combinational
     //    cells across all VT libraries so LogicExtractorFactory never stops
-    //    prematurely on existing H7R/H7H or complex gates.
+    //    prematurely on existing higher-VT or complex gates.
     cut::AbcLibraryFactory extract_factory(logger);
     extract_factory.AddDbSta(sta);
     extract_factory.SetCorner(scene);
@@ -1065,20 +1112,32 @@ ResynResult AbcResynRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             abc::Abc_NtkDup(abc::Abc_FrameReadNtk(frame)), &abc::Abc_NtkDelete);
 
         // Stage B: Area-delay Pareto technology mapping + selective buffering/sizing.
-        // Evaluate a compact multi-point sweep from balanced_aig:
-        //   c0 (min-delay):  map -D 1.0 -M 0.0  + buffer -c + upsize
-        //   c1 (bal-6%):     map -D 1.06*Dmin -A 0.5 -M 0.0 + buffer -c + upsize -D
-        //   c2 (bal-12%):    map -D 1.12*Dmin -A 1.0 -M 0.0 + buffer -c
-        //   c3 (bal-22%):    map -D 1.22*Dmin -A 2.0 -M 0.0 + buffer -c
-        //   c4 (area-only):  map -a -M 0.0 + buffer -c  (fallback if c0..c3 exceed util)
+        // Evaluate a compact multi-point sweep from balanced_aig without `-A`:
+        // ABC's `-A` scales gate areas by fanin^A and mutates pLibGen in place,
+        // penalizing compact multi-input complex gates and corrupting areas.
+        // Instead, pair delay-oriented vs relaxed-target structural mapping with
+        // targeted SCL upsizing to form a clean area-delay Pareto curve:
+        //   c0 (min-delay):  map -D 1.0 -M 0.0         + buffer -c + upsize
+        //   c1 (bal-6%):     map -D 1.0 -M 0.0         + buffer -c + upsize -D 1.06*Dmin
+        //   c2 (bal-12%):    map -D 1.12*Dmin -M 0.0   + buffer -c + upsize -D 1.12*Dmin
+        //   c3 (bal-22%):    map -D 1.22*Dmin -M 0.0   + buffer -c + upsize -D 1.22*Dmin
+        //   c4 (area-only):  map -a -M 0.0             + buffer -c  (fallback if c0..c3 exceed util)
         // Intentionally omit zero-wireload `dnsize` so gates are not shrunk to
         // sub-1x minimum drive before Phase-2 placement spreads wireloads.
-        const double core_area_um2 = computeCoreAreaUm2(block);
+        const double core_area_um2 = computePlaceableAreaUm2(block);
         const double existing_area_um2 = computeStdCellAreaUm2(block);
+        const double dbu_cut = static_cast<double>(block->getDbUnitsPerMicron());
+        const double inv_dbu2_cut =
+            dbu_cut > 0.0 ? (1.0 / (dbu_cut * dbu_cut)) : 0.0;
         double cut_before_area = 0.0;
         for (const sta::Instance* inst : logic_cut.cut_instances()) {
-            sta::LibertyCell* lcell = network->libertyCell(inst);
-            if (lcell) {
+            odb::dbInst* db_inst = network->staToDb(inst);
+            odb::dbMaster* master = db_inst ? db_inst->getMaster() : nullptr;
+            if (master && inv_dbu2_cut > 0.0) {
+                cut_before_area += static_cast<double>(master->getWidth()) *
+                                   static_cast<double>(master->getHeight()) *
+                                   inv_dbu2_cut;
+            } else if (sta::LibertyCell* lcell = network->libertyCell(inst)) {
                 cut_before_area += static_cast<double>(lcell->area());
             }
         }
@@ -1167,7 +1226,7 @@ ResynResult AbcResynRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             cand.delay_ps = measureSclDelayPs(map_lib.abc_library(), cand.ntk.get());
             cand.levels = static_cast<unsigned>(abc::Abc_NtkLevel(cand.ntk.get()));
             cand.insts = static_cast<unsigned>(abc::Abc_NtkNodeNum(cand.ntk.get()));
-            const double cut_after_area = measureMappedAbcArea(cand.ntk.get());
+            const double cut_after_area = measureMappedAbcArea(cand.ntk.get(), block);
             if (core_area_um2 > 0.0) {
                 cand.util_after =
                     std::max(0.0, existing_area_um2 +
@@ -1216,20 +1275,21 @@ ResynResult AbcResynRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         if (run_pareto) {
             struct SweepPoint {
                 const char* label;
+                bool use_min_depth_map;
                 double delay_mult;
-                double area_mult;
                 bool run_targeted_upsize;
             };
             const SweepPoint sweep_points[] = {
-                {"bal-6%", 1.06, 0.5, true},
-                {"bal-12%", 1.12, 1.0, true},
-                {"bal-22%", 1.22, 2.0, true},
+                {"bal-6%", true, 1.06, true},
+                {"bal-12%", false, 1.12, true},
+                {"bal-22%", false, 1.22, true},
             };
             for (const auto& sp : sweep_points) {
                 const double target_ps = min_delay_ps * sp.delay_mult;
                 const std::string map_cmd =
-                    "map -D " + std::to_string(target_ps) + " -A " +
-                    std::to_string(sp.area_mult) + " -M 0.0";
+                    sp.use_min_depth_map
+                        ? std::string("map -D 1.0 -M 0.0")
+                        : ("map -D " + std::to_string(target_ps) + " -M 0.0");
                 std::string upsize_cmd;
                 if (sp.run_targeted_upsize) {
                     const long target_int = std::lround(target_ps);
@@ -1437,6 +1497,9 @@ ResynResult AbcResynRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         }
         logic_cut.InsertMappedAbcNetwork(
             opt_netlist.get(), map_lib, network, name_gen, logger);
+        if (core_area_um2 > 0.0) {
+            result.util_after = computeStdCellAreaUm2(block) / core_area_um2;
+        }
     }
 
     // 5. Place newly created cut instances at connected-pin centroids.

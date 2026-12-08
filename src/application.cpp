@@ -806,7 +806,7 @@ class ApplicationFlow {
             double leaf_delay = 0.0;
         };
         auto* resizer = session.design().getResizer();
-        std::vector<BufChoice> bufs;
+        std::vector<BufChoice> raw_bufs;
         for (auto* lib : block->getDataBase()->getLibs()) {
             for (auto* master : lib->getMasters()) {
                 auto* cell = network->libertyCell(network->dbToSta(master));
@@ -816,12 +816,6 @@ class ApplicationFlow {
                     std::find(runtime.constraints.excluded_masters.begin(),
                               runtime.constraints.excluded_masters.end(),
                               master) != runtime.constraints.excluded_masters.end()) {
-                    continue;
-                }
-                const std::string name = master->getName();
-                if (name.find("DLY") != std::string::npos ||
-                    name.find("DEL") != std::string::npos ||
-                    name.find("HOLD") != std::string::npos) {
                     continue;
                 }
                 sta::LibertyPort* in_port = nullptr;
@@ -839,23 +833,52 @@ class ApplicationFlow {
                     !std::isfinite(intrinsic) || intrinsic <= 0.0) {
                     continue;
                 }
-                // Evaluate linearized Liberty stage delay at representative
-                // trunk (150 fF) and leaf (35 fF) loads, including an upstream
-                // input-cap penalty for leaf selection so leaf buffers stay
-                // compact (e.g. X4-X8) instead of bloating dense designs with
-                // oversized trunk-class buffers.
-                const double trunk_delay = intrinsic + r_drv * 150e-15;
-                const double leaf_delay =
-                    intrinsic + r_drv * 35e-15 + 250.0 * in_cap;
-                bufs.push_back({master, r_drv, in_cap, intrinsic, trunk_delay,
-                                leaf_delay});
+                raw_bufs.push_back({master, r_drv, in_cap, intrinsic, 0.0, 0.0});
             }
         }
-        if (bufs.empty()) {
+        if (raw_bufs.empty()) {
             spdlog::warn("midplace-hfn: no usable buffer masters found");
             return;
         }
-        // Trunk buffer: fastest stage delay at heavy 150 fF trunk load.
+        // Filter out delay cells purely by Liberty physics (intrinsic delay >
+        // 3x minimum normal buffer delay) without relying on cell name patterns.
+        double min_intrinsic = raw_bufs.front().intrinsic;
+        for (const auto& b : raw_bufs) {
+            min_intrinsic = std::min(min_intrinsic, b.intrinsic);
+        }
+        std::vector<BufChoice> bufs;
+        bufs.reserve(raw_bufs.size());
+        for (const auto& b : raw_bufs) {
+            if (b.intrinsic <= 3.0 * min_intrinsic) {
+                bufs.push_back(b);
+            }
+        }
+        if (bufs.empty()) {
+            bufs = std::move(raw_bufs);
+        }
+        // Calibrate representative trunk/leaf loads and upstream driver
+        // resistance directly from the library's median buffer pin cap and
+        // drive resistance so buffer selection is technology-node agnostic.
+        std::vector<double> caps, rdrvs;
+        caps.reserve(bufs.size());
+        rdrvs.reserve(bufs.size());
+        for (const auto& b : bufs) {
+            caps.push_back(b.in_cap);
+            rdrvs.push_back(b.r_drv);
+        }
+        std::sort(caps.begin(), caps.end());
+        std::sort(rdrvs.begin(), rdrvs.end());
+        const double med_in_cap = caps[caps.size() / 2];
+        const double med_r_drv = rdrvs[rdrvs.size() / 2];
+        const double trunk_load = 100.0 * med_in_cap;
+        const double leaf_load = 25.0 * med_in_cap;
+        const double upstream_r = 2.0 * med_r_drv;
+        for (auto& b : bufs) {
+            b.trunk_delay = b.intrinsic + b.r_drv * trunk_load;
+            b.leaf_delay =
+                b.intrinsic + b.r_drv * leaf_load + upstream_r * b.in_cap;
+        }
+        // Trunk buffer: fastest stage delay at heavy trunk load.
         const BufChoice trunk_choice = *std::min_element(
             bufs.begin(), bufs.end(),
             [](const BufChoice& a, const BufChoice& b) {
@@ -864,9 +887,10 @@ class ApplicationFlow {
                 }
                 return a.master->getName() < b.master->getName();
             });
-        // Leaf buffer: smallest-area fast buffer within 1.35x of best delay at
-        // a 35 fF local leaf cluster load, avoiding unnecessary area bloat in
-        // dense datapaths while keeping leaf slew tight.
+        // Leaf buffer: smallest-area compact buffer (<= 55% of trunk footprint)
+        // within 1.55x of best delay at a local leaf cluster load, avoiding
+        // severe area bloat in dense datapaths while keeping leaf slew tight.
+        // Falls back to unconstrained area if no compact buffer exists.
         double min_leaf_delay = bufs.front().leaf_delay;
         for (const auto& b : bufs) {
             min_leaf_delay = std::min(min_leaf_delay, b.leaf_delay);
@@ -874,19 +898,30 @@ class ApplicationFlow {
         const auto master_area = [](odb::dbMaster* m) {
             return uint64_t(m->getWidth()) * m->getHeight();
         };
+        const uint64_t trunk_area = master_area(trunk_choice.master);
+        const uint64_t max_compact_leaf_area = (trunk_area * 55) / 100;
         BufChoice leaf_choice = trunk_choice;
         bool has_leaf = false;
-        for (const auto& b : bufs) {
-            if (b.leaf_delay > min_leaf_delay * 1.35) {
-                continue;
+        auto pick_leaf = [&](uint64_t area_cap, double delay_mult) {
+            for (const auto& b : bufs) {
+                if (b.leaf_delay > min_leaf_delay * delay_mult) {
+                    continue;
+                }
+                if (area_cap > 0 && master_area(b.master) > area_cap) {
+                    continue;
+                }
+                if (!has_leaf ||
+                    master_area(b.master) < master_area(leaf_choice.master) ||
+                    (master_area(b.master) == master_area(leaf_choice.master) &&
+                     b.leaf_delay < leaf_choice.leaf_delay)) {
+                    leaf_choice = b;
+                    has_leaf = true;
+                }
             }
-            if (!has_leaf ||
-                master_area(b.master) < master_area(leaf_choice.master) ||
-                (master_area(b.master) == master_area(leaf_choice.master) &&
-                 b.leaf_delay < leaf_choice.leaf_delay)) {
-                leaf_choice = b;
-                has_leaf = true;
-            }
+        };
+        pick_leaf(max_compact_leaf_area, 1.55);
+        if (!has_leaf) {
+            pick_leaf(0, 1.55);
         }
 
         const std::unordered_set<odb::dbInst*> excluded_insts(
@@ -918,12 +953,24 @@ class ApplicationFlow {
 
         // Precompute per-net load counts so we can promote cascade-HFN loads
         // (e.g., an inverter or gate that itself drives a high-fanout net).
+        // Anchor spatial cluster span to standard-cell row height so HPWL
+        // partitioning scales naturally across process nodes.
+        int64_t row_h = 0;
+        for (auto* row : block->getRows()) {
+            if (row && row->getSite() && row->getSite()->getHeight() > 0) {
+                row_h = row->getSite()->getHeight();
+                break;
+            }
+        }
+        if (row_h <= 0) {
+            row_h = std::max<int64_t>(1, leaf_choice.master->getHeight());
+        }
         constexpr size_t kHfnNetThreshold = 32;
         constexpr size_t kLeafMaxFanout = 18;
         constexpr size_t kTrunkMaxFanout = 12;
         constexpr size_t kCascadeHfnThreshold = 24;
-        const int64_t kLeafMaxHpwl = int64_t(400) * dbu;
-        const int64_t kTrunkMaxHpwl = int64_t(700) * dbu;
+        const int64_t kLeafMaxHpwl = int64_t(285) * row_h;
+        const int64_t kTrunkMaxHpwl = int64_t(500) * row_h;
 
         auto collect_driver_and_loads =
             [](odb::dbNet* net, odb::dbObject*& driver,

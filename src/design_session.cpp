@@ -752,8 +752,8 @@ void DesignSession::initializePlacementRC() {
             }
         }
         if (!selected_rc) {
-            // Prefer the lowest routing layer at level >= 2 (e.g. MET2) when
-            // min_route_layer is not explicitly specified; level 1 (MET1) is
+            // Prefer the lowest routing layer at level >= 2 when
+            // min_route_layer is not explicitly specified; routing level 1 is
             // primarily cell pin access and typically has lower wire cap than
             // actual signal routing layers. Fall back to level 1 only if no
             // upper routing layer provides valid RC.
