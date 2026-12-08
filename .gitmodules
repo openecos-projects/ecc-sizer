@@ -1,4 +1,4 @@
 [submodule "thirdparty/OpenROAD"]
 	path = thirdparty/OpenROAD
 	url = https://github.com/zhaoxueyan1/OpenROAD.git
-	branch = sens-opt
+	branch = feat/midplace-resyn
