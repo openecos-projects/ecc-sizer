@@ -122,6 +122,8 @@ stdenv.mkDerivation {
 
   cmakeFlags = [
     (lib.cmakeBool "ENABLE_TESTS" true)
+    (lib.cmakeBool "ENABLE_VG_CUDA" false)
+    (lib.cmakeBool "ENABLE_GOBI_CUDA" false)
     (lib.cmakeBool "USE_SYSTEM_BOOST" true)
     (lib.cmakeBool "USE_SYSTEM_ABC" false)
     (lib.cmakeBool "ABC_SKIP_TESTS" true) # it attempts to download gtest

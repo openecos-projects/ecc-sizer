@@ -41,6 +41,9 @@ cmake -S . -B build \
   "${cmake_compiler_launcher_args[@]}" \
   -DCMAKE_BUILD_TYPE=Release \
   -DENABLE_TESTS=OFF \
+  -DBUILD_TESTING=OFF \
+  -DENABLE_VG_CUDA=OFF \
+  -DENABLE_GOBI_CUDA=OFF \
   -DUSE_SYSTEM_BOOST=ON \
   -DUSE_SYSTEM_ABC=OFF \
   -DABC_SKIP_TESTS=ON \
