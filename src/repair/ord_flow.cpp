@@ -3,10 +3,12 @@
 
 #include "design_session.h"
 
+#include <exception>
 #include <iomanip>
 #include <locale>
 #include <sstream>
 #include <string>
+#include <string_view>
 
 #include "db_sta/dbSta.hh"
 #include "spdlog/spdlog.h"
@@ -84,13 +86,33 @@ void runOrdHold(DesignSession& session, const HoldRepairSettings& settings,
             before_pass();
         }
         session.prepareForOpenRoadRepair();
-        session.command({"repair_timing", "-hold", "-hold_margin", margin,
-                         "-skip_pin_swap", "-verbose"});
+        bool budget_reached = false;
+        try {
+            session.command({"repair_timing", "-hold", "-hold_margin", margin,
+                             "-skip_pin_swap", "-verbose"});
+        } catch (const std::exception& exc) {
+            const std::string_view msg(exc.what());
+            if (msg.find("RSZ-0060") != std::string_view::npos ||
+                msg.find("RSZ-0050") != std::string_view::npos) {
+                // OpenROAD raises RSZ-0060 (max buffer count) or RSZ-0050 (max
+                // utilization) after inserting hold buffers into OpenDB. Keep
+                // the repaired netlist, legalize, and finish this pass cleanly.
+                spdlog::warn("Hold pass {} stopped on budget limit ({}); "
+                             "keeping inserted hold buffers and legalizing",
+                             pass + 1, msg);
+                budget_reached = true;
+            } else {
+                throw;
+            }
+        }
         session.reconnectSupplies();
         if (place_and_refresh) {
             place_and_refresh();
         }
         reportHoldSlacks(session, pass == 0 ? "pass 1" : "pass 2");
+        if (budget_reached) {
+            break;
+        }
     }
 }
 } // namespace ecc
