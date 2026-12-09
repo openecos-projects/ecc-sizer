@@ -2636,6 +2636,12 @@ BufferTreeEdits applyTreeRebuffer(
         }
         return {};
     }
+    if (!plan.new_tree.net || plan.new_tree.net->isDoNotTouch() ||
+        plan.new_tree.net->isSpecial() ||
+        plan.new_tree.net->getSigType() != odb::dbSigType::SIGNAL ||
+        !plan.new_tree.net->getFirstDriverTerm()) {
+        return {};
+    }
     return applyBufferTree(plan.new_tree, naming);
 }
 

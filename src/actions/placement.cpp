@@ -246,7 +246,11 @@ void legalizeRepairPlacement(odb::dbBlock* block, dpl::Opendp* placer,
         // Default DPL minimizes movement better than the negotiation/abacus
         // mode on the repair workloads. Never treat a placed flag as legality.
         if (legalizer == PlacementLegalizer::Abacus) {
-            if (!legalizeAbacus(block, padding_sites)) {
+            bool abacus_ok = legalizeAbacus(block, padding_sites);
+            if (!abacus_ok && padding_sites > 0) {
+                abacus_ok = legalizeAbacus(block, /*padding_sites=*/0);
+            }
+            if (!abacus_ok) {
                 std::string sparse_error;
                 if (hasSparseRows(block, sparse_error)) {
                     throw std::runtime_error(sparse_error);
@@ -262,5 +266,95 @@ void legalizeRepairPlacement(odb::dbBlock* block, dpl::Opendp* placer,
         throw;
     }
     restore();
+}
+
+PhysicalUtilization computePhysicalRowUtilization(odb::dbBlock* block) {
+    PhysicalUtilization out;
+    if (!block) {
+        return out;
+    }
+
+    std::vector<odb::Rect> obstacles;
+    for (auto* inst : block->getInsts()) {
+        if (!inst || !inst->getMaster()) {
+            continue;
+        }
+        auto* master = inst->getMaster();
+        if (master->isFiller()) {
+            continue;
+        }
+        const double inst_area =
+            double(master->getWidth()) * double(master->getHeight());
+        if (inst->isFixed()) {
+            out.fixed_area_dbu2 += inst_area;
+            obstacles.push_back(inst->getBBox()->getBox());
+        } else {
+            out.movable_area_dbu2 += inst_area;
+        }
+    }
+    for (auto* blk : block->getBlockages()) {
+        if (!blk || blk->isSoft()) {
+            continue;
+        }
+        obstacles.push_back(blk->getBBox()->getBox());
+    }
+
+    double row_placeable = 0.0;
+    std::vector<std::pair<int, int>> spans;
+    for (auto* row : block->getRows()) {
+        if (!row) {
+            continue;
+        }
+        const odb::Rect rb = row->getBBox();
+        if (rb.dx() <= 0 || rb.dy() <= 0) {
+            continue;
+        }
+        spans.clear();
+        for (const auto& ob : obstacles) {
+            if (ob.yMax() <= rb.yMin() || ob.yMin() >= rb.yMax()) {
+                continue;
+            }
+            const int x0 = std::max(rb.xMin(), ob.xMin());
+            const int x1 = std::min(rb.xMax(), ob.xMax());
+            if (x1 > x0) {
+                spans.emplace_back(x0, x1);
+            }
+        }
+        int blocked_dx = 0;
+        if (!spans.empty()) {
+            std::sort(spans.begin(), spans.end());
+            int cur_l = spans[0].first;
+            int cur_r = spans[0].second;
+            for (size_t i = 1; i < spans.size(); ++i) {
+                if (spans[i].first <= cur_r) {
+                    cur_r = std::max(cur_r, spans[i].second);
+                } else {
+                    blocked_dx += (cur_r - cur_l);
+                    cur_l = spans[i].first;
+                    cur_r = spans[i].second;
+                }
+            }
+            blocked_dx += (cur_r - cur_l);
+        }
+        const int free_dx = std::max(0, rb.dx() - blocked_dx);
+        row_placeable += double(free_dx) * double(rb.dy());
+    }
+
+    if (row_placeable > 0.0) {
+        out.placeable_area_dbu2 = row_placeable;
+    } else {
+        const odb::Rect core = block->getCoreArea();
+        const double core_area = (core.dx() > 0 && core.dy() > 0)
+                                     ? double(core.dx()) * double(core.dy())
+                                     : 0.0;
+        out.placeable_area_dbu2 = std::max(0.0, core_area - out.fixed_area_dbu2);
+    }
+
+    if (out.placeable_area_dbu2 > 0.0) {
+        out.util = out.movable_area_dbu2 / out.placeable_area_dbu2;
+    } else {
+        out.util = 1.0;
+    }
+    return out;
 }
 } // namespace ecc

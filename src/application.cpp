@@ -1873,6 +1873,55 @@ class ApplicationFlow {
                 }
             }
 
+            // On dense designs (>88% physical row util), reclaim non-critical
+            // whitespace via downsizing BEFORE OpenROAD hold buffering.
+            // Buffer deletion is disabled so hold paths are never sped up.
+            if (!preplace) {
+                const PhysicalUtilization pre_hold_phys =
+                    computePhysicalRowUtilization(block);
+                if (pre_hold_phys.util > 0.88) {
+                    AreaRecoveryOptions hold_ar_opts;
+                    hold_ar_opts.common = options.repair.common;
+                    hold_ar_opts.run_overdrive_trim = true;
+                    hold_ar_opts.run_positive_resize = true;
+                    hold_ar_opts.run_delete_buffer = false;
+                    hold_ar_opts.recover_vt_leakage = false;
+                    hold_ar_opts.max_overdrive_passes = 1u;
+                    hold_ar_opts.max_resize_passes = 3u;
+                    hold_ar_opts.max_unbuffer_passes = 0u;
+                    AreaRecoveryRuntime hold_ar_rt;
+                    hold_ar_rt.base = runtime;
+                    hold_ar_rt.abacus = use_inc_abacus ? &hold_abacus : nullptr;
+                    hold_ar_rt.refresh = [&](bool) {
+                        session.refresh();
+                        if (gr_mode) {
+                            session.markGrClean();
+                        }
+                    };
+                    hold_ar_rt.on_inst_modified = [&](odb::dbInst* inst) {
+                        if (gr_mode && inst) {
+                            session.markInstancesDirtyForIncrementalGr({inst});
+                        }
+                    };
+                    const auto ar_res = AreaRecoveryRepairer::run(
+                        block, sta, hold_ar_opts, hold_ar_rt);
+                    if (ar_res.ok &&
+                        (ar_res.overdrive_resized + ar_res.area_resized) > 0u) {
+                        const PhysicalUtilization post_ar_phys =
+                            computePhysicalRowUtilization(block);
+                        spdlog::info(
+                            "hold: pre-hold area recovery reclaimed whitespace "
+                            "(od={}, rsz={}, phys_util={:.1f}%->{:.1f}%)",
+                            ar_res.overdrive_resized, ar_res.area_resized,
+                            100.0 * pre_hold_phys.util,
+                            100.0 * post_ar_phys.util);
+                        if (use_inc_abacus) {
+                            placement_known_legal = hold_abacus.verifyLegal();
+                        }
+                    }
+                }
+            }
+
             auto snapshot_before_pass = [&]() {
                 pre_insts.clear();
                 pre_insts.reserve(block->getInsts().size());

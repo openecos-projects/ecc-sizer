@@ -5,6 +5,7 @@
 
 #include "actions/incremental_abacus.h"
 #include "actions/netlist.h"
+#include "actions/placement.h"
 #include "algorithms/cell_candidates.h"
 #include "algorithms/delay_penalty.h"
 #include "algorithms/path.h"
@@ -1126,6 +1127,12 @@ std::string makeSwapActionKey(odb::dbNet* net, ConeOpClass cls, odb::dbInst* ins
            "->" + master->getName();
 }
 
+bool isEditableDrivenSignalNet(odb::dbNet* net) {
+    return net && !net->isDoNotTouch() && !net->isSpecial() &&
+           net->getSigType() == odb::dbSigType::SIGNAL &&
+           net->getFirstDriverTerm() != nullptr;
+}
+
 } // namespace
 
 void ConeOptSettings::validate() const {
@@ -1507,15 +1514,26 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             }
         };
 
-        const double area_limit =
+        const PhysicalUtilization init_phys_util =
+            computePhysicalRowUtilization(block);
+        const double placeable_area =
+            init_phys_util.placeable_area_dbu2 > 0.0
+                ? init_phys_util.placeable_area_dbu2
+                : std::numeric_limits<double>::infinity();
+        const double fixed_inst_area = init_phys_util.fixed_area_dbu2;
+        constexpr double kMaxSetupPhysicalUtil = 0.965;
+        const double phys_area_ceiling =
+            std::isfinite(placeable_area)
+                ? std::max(result.before.area,
+                           fixed_inst_area +
+                               kMaxSetupPhysicalUtil * placeable_area)
+                : std::numeric_limits<double>::infinity();
+        const double user_area_limit =
             options.max_area_growth
                 ? result.before.area * (1.0 + *options.max_area_growth)
                 : std::numeric_limits<double>::infinity();
-        const odb::Rect core_rect = block->getCoreArea();
-        const double core_area =
-            (core_rect.dx() > 0 && core_rect.dy() > 0)
-                ? double(core_rect.dx()) * double(core_rect.dy())
-                : std::numeric_limits<double>::infinity();
+        const double area_limit = std::min(user_area_limit, phys_area_ceiling);
+        const double core_area = placeable_area;
 
         const TechDesignScale& tech_scale = analysis.techScale();
         const float d_std = tech_scale.d_fo4;
@@ -1761,7 +1779,11 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             // Zero artificial per-instance buffer count tax: ROI cost is purely
             // normalized physical ΔArea and ΔLeakage.
             constexpr double kBufInstPenalty = 0.0;
-            const double cur_util = result.after.area / core_area;
+            const double cur_util =
+                inc_abacus.active()
+                    ? inc_abacus.averageSubrowUtilization()
+                    : std::max(0.0, result.after.area - fixed_inst_area) /
+                          core_area;
             const double p95_subrow_util =
                 inc_abacus.active()
                     ? inc_abacus.quantileSubrowUtilization(0.95)
@@ -4263,6 +4285,12 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                     unsigned sub_idx = 0;
                     for (size_t idx_p : selected) {
                         const auto& p = proposals[idx_p];
+                        if (p.added_area > 0.0 &&
+                            result.after.area + batch_added_area +
+                                    p.added_area >
+                                area_limit) {
+                            continue;
+                        }
                         // Paired Abacus/DB child transaction per proposal:
                         // guarantees atomic primary+companion ECO application,
                         // rolls back OpenDB BEFORE Abacus on failure, and
@@ -4413,9 +4441,20 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                 }
                             }
                             std::vector<odb::dbInst*> extra_removed;
-                            const auto edit_res = setup_ops::applyTreeRebuffer(
-                                sta, *p.tree_rebuffer_plan, naming,
-                                &extra_removed);
+                            BufferTreeEdits edit_res;
+                            try {
+                                edit_res = setup_ops::applyTreeRebuffer(
+                                    sta, *p.tree_rebuffer_plan, naming,
+                                    &extra_removed);
+                            } catch (const std::exception& exc) {
+                                spdlog::debug(
+                                    "ConeOpt skipped tree-rebuffer on net {}: {}",
+                                    p.tree_rebuffer_plan->root_net
+                                        ? p.tree_rebuffer_plan->root_net->getName()
+                                        : "<null>",
+                                    exc.what());
+                                continue;
+                            }
                             if (p.tree_rebuffer_plan->new_tree.nodes.size() > 0 &&
                                 edit_res.insertions.empty()) {
                                 continue;
@@ -4671,8 +4710,22 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                     p.buffer_plan->driver_replacement->master;
                             }
                             // Atomically apply buffer_plan + polish_resizes!
-                            const auto edit_res =
-                                applyBufferTree(*p.buffer_plan, naming);
+                            if (!isEditableDrivenSignalNet(p.buffer_plan->net)) {
+                                continue;
+                            }
+                            BufferTreeEdits edit_res;
+                            try {
+                                edit_res =
+                                    applyBufferTree(*p.buffer_plan, naming);
+                            } catch (const std::exception& exc) {
+                                spdlog::debug(
+                                    "ConeOpt skipped buffer tree on net {}: {}",
+                                    p.buffer_plan->net
+                                        ? p.buffer_plan->net->getName()
+                                        : "<null>",
+                                    exc.what());
+                                continue;
+                            }
                             bool compound_ok = !edit_res.insertions.empty();
                             if (compound_ok && edit_res.driver_replaced &&
                                 !resizeInAbacus(dr_inst, dr_old_m, dr_new_m)) {
@@ -5879,8 +5932,8 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         const NetState* cur_st =
                             (drv_it != drv_n2s.end()) ? drv_it->second : nullptr;
                         if (!cur_st || !cur_st->driver ||
-                            cur_st->loads.empty() || cur_st->net->isSpecial() ||
-                            cur_st->net->isDoNotTouch() ||
+                            cur_st->loads.empty() ||
+                            !isEditableDrivenSignalNet(cur_st->net) ||
                             sdc->isConstrained(network->dbToSta(cur_st->net))) {
                             continue;
                         }
@@ -5954,7 +6007,18 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             "co_drv_" + std::to_string(buf_naming_seq);
                         naming.net_name_prefix =
                             "co_drv_net_" + std::to_string(buf_naming_seq++);
-                        const auto edit_res = applyBufferTree(bplan, naming);
+                        BufferTreeEdits edit_res;
+                        try {
+                            edit_res = applyBufferTree(bplan, naming);
+                        } catch (const std::exception& exc) {
+                            spdlog::debug(
+                                "ConeOpt DRV cleanup skipped buffer tree on net {}: {}",
+                                bplan.net ? bplan.net->getName() : "<null>",
+                                exc.what());
+                            batx.rollback();
+                            btx.rollback();
+                            continue;
+                        }
                         if (edit_res.insertions.empty()) {
                             batx.rollback();
                             btx.rollback();
@@ -7745,6 +7809,20 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             };
             runPolish(ConeWaveKind::ZeroDispVt, 4u, 128u);
             runPolish(ConeWaveKind::FastSize, 6u, 36u);
+        }
+
+        if (options.run_area_recovery) {
+            const PhysicalUtilization post_phys =
+                computePhysicalRowUtilization(block);
+            if (post_phys.util > 0.92) {
+                spdlog::info(
+                    "ConeOpt post-setup physical utilization {:.1f}% > 92.0%; "
+                    "running final area recovery checkpoint",
+                    100.0 * post_phys.util);
+                runAreaRecoveryCheckpoint("P3-util", /*max_rsz_passes=*/3u,
+                                          /*max_ub_passes=*/1u,
+                                          /*allow_vt=*/false, /*max_rejs=*/6u);
+            }
         }
 
         if (options.final_legalize && inc_abacus.active() &&

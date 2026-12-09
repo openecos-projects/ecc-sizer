@@ -11,6 +11,17 @@ class Opendp;
 namespace ecc {
 enum class PlacementLegalizer { OpenDP, Abacus };
 
+struct PhysicalUtilization {
+    double placeable_area_dbu2 = 0.0;
+    double movable_area_dbu2 = 0.0;
+    double fixed_area_dbu2 = 0.0;
+    double util = 0.0;
+};
+
+// Compute exact movable-cell utilization against physical row area minus
+// fixed-instance and hard-blockage overlap (matching DPL/legalizer capacity).
+PhysicalUtilization computePhysicalRowUtilization(odb::dbBlock* block);
+
 // Legalize and validate; protect DNT/explicit exclusions without changing
 // their persistent placement status. Throws on failure. May run inside an ECO.
 void legalizeRepairPlacement(odb::dbBlock* block, dpl::Opendp* placer,

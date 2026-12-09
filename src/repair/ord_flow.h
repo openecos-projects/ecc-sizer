@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "actions/placement.h"
 #include "repair/config.h"
 
 #include <functional>
 
 namespace ecc {
 class DesignSession;
+
+// Set OpenROAD Resizer::max_area_ so that physical movable row utilization
+// does not exceed target_phys_util (e.g. 0.97). Returns current physical util.
+double applyResizerPhysicalUtilLimit(DesignSession& session,
+                                     double target_phys_util);
 
 // Run OpenROAD `repair_design -slew_margin <M> -cap_margin <M> -verbose`,
 // reconnect supplies, then legalize and refresh parasitics/STA.
