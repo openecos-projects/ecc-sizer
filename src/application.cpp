@@ -2136,8 +2136,13 @@ class ApplicationFlow {
             auto* resizer = session.design().getResizer();
             auto* netw = sta->getDbNetwork();
             for (odb::dbBTerm* bterm : block->getBTerms()) {
-                if (bterm->getIoType() == odb::dbIoType::INOUT) {
+                if (bterm->getIoType() == odb::dbIoType::INOUT &&
+                    !bterm->getSigType().isSupply()) {
                     if (odb::dbNet* dnet = bterm->getNet()) {
+                        if (dnet->isSpecial() ||
+                            dnet->getSigType().isSupply()) {
+                            continue;
+                        }
                         const bool prev = dnet->isDoNotTouch();
                         saved_inout_dt.emplace_back(dnet, prev);
                         dnet->setDoNotTouch(true);
@@ -2187,8 +2192,13 @@ class ApplicationFlow {
             auto* resizer = session.design().getResizer();
             auto* netw = sta->getDbNetwork();
             for (odb::dbBTerm* bterm : block->getBTerms()) {
-                if (bterm->getIoType() == odb::dbIoType::INOUT) {
+                if (bterm->getIoType() == odb::dbIoType::INOUT &&
+                    !bterm->getSigType().isSupply()) {
                     if (odb::dbNet* dnet = bterm->getNet()) {
+                        if (dnet->isSpecial() ||
+                            dnet->getSigType().isSupply()) {
+                            continue;
+                        }
                         const bool prev = dnet->isDoNotTouch();
                         saved_inout_dt.emplace_back(dnet, prev);
                         dnet->setDoNotTouch(true);
