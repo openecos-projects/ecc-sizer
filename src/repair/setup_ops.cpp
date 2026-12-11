@@ -2593,8 +2593,10 @@ BufferTreeEdits applyTreeRebuffer(
                 vnet->isDoNotTouch()) {
                 continue;
             }
-            if (vnet->getITerms().size() == 1) {
-                auto* sole = *vnet->getITerms().begin();
+            auto viterms = vnet->getITerms();
+            auto vit = viterms.begin();
+            if (vit != viterms.end() && ++vit == viterms.end()) {
+                auto* sole = *viterms.begin();
                 if (sole && sole->getIoType() == odb::dbIoType::OUTPUT) {
                     auto* dead_buf = sole->getInst();
                     const auto* lc = db_net->libertyCell(dead_buf);

@@ -4238,8 +4238,14 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                 continue;
                             }
                             neighborhood_nets.insert(n->getId());
-                            if (n->getITerms().size() <= 16) {
-                                for (auto* peer : n->getITerms()) {
+                            auto n_iterms = n->getITerms();
+                            size_t n_iterm_count = 0;
+                            for (auto it = n_iterms.begin();
+                                 it != n_iterms.end() && n_iterm_count <= 16;
+                                 ++it, ++n_iterm_count) {
+                            }
+                            if (n_iterm_count <= 16) {
+                                for (auto* peer : n_iterms) {
                                     if (auto* pi = peer->getInst()) {
                                         for (auto* pp : pi->getITerms()) {
                                             if (auto* pn = pp->getNet();
