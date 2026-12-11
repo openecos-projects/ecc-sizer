@@ -48,6 +48,7 @@ struct RepairCommonOptions {
     std::vector<std::string> vt_suffixes;
     float load_downsize_slack_margin = 0;
     bool allow_sequential_resize = false;
+    bool whitespace_insert = true;
     RepairTolerances tolerances;
     void validate() const;
 };
@@ -239,6 +240,8 @@ struct OrdFlowSettings {
 struct HoldRepairSettings {
     // OpenROAD repair_timing -hold margin (OpenROAD UI time units, >= 0).
     double margin = 0.0;
+    // Optional hold slack deadband subtracted from margin for zero-disp hold pre-pass.
+    double deadband = 0.0;
     // Run dual-corner post-CTS useful clock skew optimization before hold repair.
     bool useful_skew = true;
     void validate() const;

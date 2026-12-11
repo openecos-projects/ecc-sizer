@@ -299,45 +299,107 @@ PhysicalUtilization computePhysicalRowUtilization(odb::dbBlock* block) {
         obstacles.push_back(blk->getBBox()->getBox());
     }
 
-    double row_placeable = 0.0;
-    std::vector<std::pair<int, int>> spans;
+    std::vector<odb::Rect> row_rects;
     for (auto* row : block->getRows()) {
         if (!row) {
             continue;
         }
         const odb::Rect rb = row->getBBox();
-        if (rb.dx() <= 0 || rb.dy() <= 0) {
-            continue;
+        if (rb.dx() > 0 && rb.dy() > 0) {
+            row_rects.push_back(rb);
         }
-        spans.clear();
+    }
+
+    // Compute the exact 2D geometric union of all row rectangles minus fixed
+    // obstacles/hard blockages. Deduplicating overlapping row sets (e.g.
+    // alias/multi-site rows covering the same coordinates) prevents
+    // double-counting placeable area.
+    double row_placeable = 0.0;
+    if (!row_rects.empty()) {
+        std::vector<int> ys;
+        ys.reserve(2 * (row_rects.size() + obstacles.size()));
+        for (const auto& r : row_rects) {
+            ys.push_back(r.yMin());
+            ys.push_back(r.yMax());
+        }
         for (const auto& ob : obstacles) {
-            if (ob.yMax() <= rb.yMin() || ob.yMin() >= rb.yMax()) {
-                continue;
-            }
-            const int x0 = std::max(rb.xMin(), ob.xMin());
-            const int x1 = std::min(rb.xMax(), ob.xMax());
-            if (x1 > x0) {
-                spans.emplace_back(x0, x1);
+            if (ob.dx() > 0 && ob.dy() > 0) {
+                ys.push_back(ob.yMin());
+                ys.push_back(ob.yMax());
             }
         }
-        int blocked_dx = 0;
-        if (!spans.empty()) {
-            std::sort(spans.begin(), spans.end());
-            int cur_l = spans[0].first;
-            int cur_r = spans[0].second;
-            for (size_t i = 1; i < spans.size(); ++i) {
-                if (spans[i].first <= cur_r) {
-                    cur_r = std::max(cur_r, spans[i].second);
+        std::sort(ys.begin(), ys.end());
+        ys.erase(std::unique(ys.begin(), ys.end()), ys.end());
+
+        auto mergeIntervals = [](std::vector<std::pair<int, int>>& ivs) {
+            if (ivs.empty()) {
+                return;
+            }
+            std::sort(ivs.begin(), ivs.end());
+            size_t out_idx = 0;
+            for (size_t i = 1; i < ivs.size(); ++i) {
+                if (ivs[i].first <= ivs[out_idx].second) {
+                    ivs[out_idx].second =
+                        std::max(ivs[out_idx].second, ivs[i].second);
                 } else {
-                    blocked_dx += (cur_r - cur_l);
-                    cur_l = spans[i].first;
-                    cur_r = spans[i].second;
+                    ivs[++out_idx] = ivs[i];
                 }
             }
-            blocked_dx += (cur_r - cur_l);
+            ivs.resize(out_idx + 1);
+        };
+
+        std::vector<std::pair<int, int>> row_ivs;
+        std::vector<std::pair<int, int>> obs_ivs;
+        for (size_t yi = 0; yi + 1 < ys.size(); ++yi) {
+            const int y0 = ys[yi];
+            const int y1 = ys[yi + 1];
+            if (y1 <= y0) {
+                continue;
+            }
+            row_ivs.clear();
+            for (const auto& r : row_rects) {
+                if (r.yMin() <= y0 && r.yMax() >= y1) {
+                    row_ivs.emplace_back(r.xMin(), r.xMax());
+                }
+            }
+            if (row_ivs.empty()) {
+                continue;
+            }
+            mergeIntervals(row_ivs);
+
+            obs_ivs.clear();
+            for (const auto& ob : obstacles) {
+                if (ob.dx() > 0 && ob.yMin() <= y0 && ob.yMax() >= y1) {
+                    obs_ivs.emplace_back(ob.xMin(), ob.xMax());
+                }
+            }
+            mergeIntervals(obs_ivs);
+
+            long long free_dx = 0;
+            size_t oi = 0;
+            for (const auto& [rl, rr] : row_ivs) {
+                int cur = rl;
+                while (oi < obs_ivs.size() && obs_ivs[oi].second <= cur) {
+                    ++oi;
+                }
+                size_t oj = oi;
+                while (oj < obs_ivs.size() && obs_ivs[oj].first < rr) {
+                    if (obs_ivs[oj].first > cur) {
+                        free_dx += static_cast<long long>(obs_ivs[oj].first - cur);
+                    }
+                    cur = std::max(cur, obs_ivs[oj].second);
+                    if (cur >= rr) {
+                        break;
+                    }
+                    ++oj;
+                }
+                if (cur < rr) {
+                    free_dx += static_cast<long long>(rr - cur);
+                }
+            }
+            row_placeable += static_cast<double>(free_dx) *
+                             static_cast<double>(y1 - y0);
         }
-        const int free_dx = std::max(0, rb.dx() - blocked_dx);
-        row_placeable += double(free_dx) * double(rb.dy());
     }
 
     if (row_placeable > 0.0) {

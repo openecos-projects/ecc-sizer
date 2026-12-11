@@ -30,6 +30,14 @@ class IncrementalAbacus {
               unsigned right_pad_sites = 0);
 
     bool active() const { return active_; }
+    size_t originalCellCount() const { return original_cell_count_; }
+    void setPreferZeroDispInsert(bool enable, int max_row_radius = 4,
+                                 int max_l1_rows = 6) {
+        prefer_zero_disp_insert_ = enable;
+        zero_disp_max_row_rad_ = std::max(1, max_row_radius);
+        zero_disp_max_l1_rows_ = std::max(1, max_l1_rows);
+    }
+    bool preferZeroDispInsert() const { return prefer_zero_disp_insert_; }
     unsigned rightPadSites() const {
         return static_cast<unsigned>(right_pad_sites_);
     }
@@ -97,6 +105,22 @@ class IncrementalAbacus {
     PlacementFeasibility queryBufferSite(int x_dbu, int y_dbu, int cell_w_dbu,
                                          int search_radius_dbu,
                                          double max_local_density = 0.92) const;
+
+    // Exact O(touched-cluster) read-only legalization displacement estimators
+    // measuring L1 displacement delta over ORIGINAL baseline cells only (new
+    // repeaters carry zero baseline displacement penalty).
+    struct InsertDispEstimate {
+        bool feasible = false;
+        double orig_disp_delta_um = 0.0;
+        int snapped_x_dbu = 0;
+        int snapped_y_dbu = 0;
+    };
+    InsertDispEstimate estimateInsertDisplacement(
+        int target_x_dbu, int target_y_dbu, int cell_w_dbu,
+        double dbu_per_micron) const;
+    double estimateResizeDisplacementUm(odb::dbInst* inst, int new_width_dbu,
+                                        double dbu_per_micron) const;
+
     unsigned totalMovedCells() const { return total_moved_cells_; }
     double maxDisplacementDbu() const { return max_disp_dbu_; }
 
@@ -106,10 +130,13 @@ class IncrementalAbacus {
         std::string name;       // stable OpenDB name captured while live
         int target_sx = 0;      // preferred site x (relative to base_x_)
         int target_row = 0;     // preferred row index (relative to base_y_)
+        int orig_sx = 0;        // baseline site x at init()
+        int orig_row = 0;       // baseline row index at init()
         int sw = 0;             // width in site units
         int cur_subrow = -1;    // subrow index, or -1 if unplaced/removed
         int cur_sx = 0;         // legal site x (relative to base_x_)
         bool alive = false;
+        bool is_original = false;
     };
 
     struct Cluster {
@@ -164,10 +191,26 @@ class IncrementalAbacus {
     // Find best feasible subrow near (target_sx, target_row). Returns -1 if none.
     int selectBestSubrow(int cid, bool prefer_sparse, int preferred_sr = -1);
 
+    // Find nearest empty whitespace gap >= sw within local row/L1 radius so a
+    // new buffer can land with strictly zero displacement of existing cells.
+    bool findNearestZeroDispGap(int target_sx, int target_row, int sw,
+                                int max_row_radius, int max_l1_dbu,
+                                int& out_sr, int& out_sx) const;
+
+    // Pure read-only simulation of inserting a cell of width `sw` at `tsx` into
+    // `sr_id` (optionally detaching `ignore_cid` first for resize dry-run).
+    // Returns exact L1 original-cell displacement delta in DBU (or +inf).
+    double simulateSubrowOrigDispDbu(int tsx, int sw, int sr_id, int ignore_cid,
+                                     int& out_landed_sx) const;
+
     // Verify a single subrow has zero overlaps and exact bounds.
     bool verifySubrow(int sr_id) const;
 
     bool active_ = false;
+    bool prefer_zero_disp_insert_ = false;
+    int zero_disp_max_row_rad_ = 4;
+    int zero_disp_max_l1_rows_ = 6;
+    size_t original_cell_count_ = 0;
     odb::dbBlock* block_ = nullptr;
     odb::dbSite* site_ = nullptr;
     int site_w_ = 0;

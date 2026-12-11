@@ -31,6 +31,7 @@ bool IncrementalAbacus::init(
     const std::vector<odb::dbInst*>& protected_instances,
     unsigned right_pad_sites) {
     active_ = false;
+    original_cell_count_ = 0;
     block_ = nullptr;
     site_ = nullptr;
     right_pad_sites_ = 0;
@@ -45,8 +46,7 @@ bool IncrementalAbacus::init(
     total_moved_cells_ = 0;
     max_disp_dbu_ = 0.0;
 
-    if (!block || !block->getRegions().empty() ||
-        !block->getBlockages().empty()) {
+    if (!block || !block->getRegions().empty()) {
         return false;
     }
 
@@ -158,6 +158,21 @@ bool IncrementalAbacus::init(
             row_obs[r].emplace_back(sx0, sx1);
         }
     };
+
+    // Match OpenDP (dbToOpendp.cpp / Grid.cpp): hard placement blockages carve
+    // obstacles out of subrows, while soft blockages do not restrict detailed
+    // placement legalization. Partial density blockages fall back to OpenDP.
+    for (auto* blockage : block->getBlockages()) {
+        if (!blockage || blockage->isSoft()) {
+            continue;
+        }
+        if (blockage->getMaxDensity() > 0.0f) {
+            return false;
+        }
+        if (auto* box = blockage->getBBox()) {
+            addObstacle(box->xMin(), box->yMin(), box->xMax(), box->yMax());
+        }
+    }
 
     std::vector<odb::dbInst*> movable_insts;
     movable_insts.reserve(block->getInsts().size());
@@ -341,10 +356,13 @@ bool IncrementalAbacus::init(
             rec.name = inst->getName();
             rec.target_sx = tsx;
             rec.target_row = trow;
+            rec.orig_sx = tsx;
+            rec.orig_row = trow;
             rec.sw = sw;
             rec.cur_subrow = -1;
             rec.cur_sx = tsx;
             rec.alive = true;
+            rec.is_original = true;
             cells_.push_back(rec);
             inst_to_id_.emplace(inst, cid);
 
@@ -442,6 +460,7 @@ bool IncrementalAbacus::init(
 
         if (reinsert_ok) {
             active_ = true;
+            original_cell_count_ = movable_insts.size();
             if (verifyLegal()) {
                 if (right_pad_sites > 0 &&
                     static_cast<unsigned>(right_pad_sites_) < right_pad_sites) {
@@ -847,6 +866,8 @@ double IncrementalAbacus::placeCellInSubrow(int cid, int sr_id, bool is_trial,
     // Compute exact quadratic displacement delta over ONLY the single final
     // merged cluster `trial_clusters[active_k]`:
     const auto& final_cl = trial_clusters[active_k];
+    const bool protect_orig_neighbors =
+        prefer_zero_disp_insert_ && !cell.is_original;
     double inc_cost = 0.0;
     int x = final_cl.sx;
     for (int i = final_cl.begin_idx; i < final_cl.end_idx; ++i) {
@@ -860,7 +881,15 @@ double IncrementalAbacus::placeCellInSubrow(int cid, int sr_id, bool is_trial,
         } else {
             const double dx_before =
                 double(c.cur_sx - c.target_sx) * double(site_w_);
-            inc_cost += (dx_after * dx_after - dx_before * dx_before);
+            const double delta_sq = dx_after * dx_after - dx_before * dx_before;
+            if (protect_orig_neighbors && c.is_original) {
+                const double moved_dbu =
+                    std::abs(double(x - c.cur_sx)) * double(site_w_);
+                inc_cost += 16.0 * std::max(0.0, delta_sq) +
+                            16.0 * moved_dbu * moved_dbu;
+            } else {
+                inc_cost += delta_sq;
+            }
         }
         x += c.sw;
     }
@@ -1006,10 +1035,33 @@ bool IncrementalAbacus::insertCell(odb::dbInst* inst, int target_x_dbu,
     rec.name = inst->getName();
     rec.target_sx = tsx;
     rec.target_row = trow;
+    rec.orig_sx = tsx;
+    rec.orig_row = trow;
     rec.sw = sw;
     rec.cur_subrow = -1;
     rec.cur_sx = tsx;
     rec.alive = true;
+    rec.is_original = false;
+
+    if (prefer_zero_disp_insert_) {
+        int gap_sr = -1;
+        int gap_sx = tsx;
+        const int max_row_rad = zero_disp_max_row_rad_;
+        const int max_l1_dbu = zero_disp_max_l1_rows_ * site_h_;
+        if (findNearestZeroDispGap(tsx, trow, sw, max_row_rad, max_l1_dbu,
+                                   gap_sr, gap_sx)) {
+            rec.target_sx = gap_sx;
+            rec.target_row = subrows_[gap_sr].row_idx;
+            rec.cur_sx = gap_sx;
+            cells_.push_back(rec);
+            touchInstMap(inst);
+            inst_to_id_[inst] = cid;
+            placeCellInSubrow(cid, gap_sr, /*is_trial=*/false,
+                              /*prefer_sparse=*/false);
+            return true;
+        }
+    }
+
     cells_.push_back(rec);
     touchInstMap(inst);
     inst_to_id_[inst] = cid;
@@ -1025,6 +1077,533 @@ bool IncrementalAbacus::insertCell(odb::dbInst* inst, int target_x_dbu,
     placeCellInSubrow(cid, best_sr, /*is_trial=*/false,
                       /*prefer_sparse=*/true);
     return true;
+}
+
+bool IncrementalAbacus::findNearestZeroDispGap(int target_sx, int target_row,
+                                               int sw, int max_row_radius,
+                                               int max_l1_dbu, int& out_sr,
+                                               int& out_sx) const {
+    out_sr = -1;
+    out_sx = target_sx;
+    if (!active_ || sw <= 0) {
+        return false;
+    }
+    int best_l1 = max_l1_dbu + 1;
+    auto checkRow = [&](int r) {
+        if (r < 0 || r >= num_rows_) {
+            return;
+        }
+        const int dy = std::abs(r - target_row) * site_h_;
+        if (dy >= best_l1) {
+            return;
+        }
+        for (int sr_id : row_to_subrows_[r]) {
+            const auto& sr = subrows_[sr_id];
+            if (sr.used_sites + sw > sr.sx_max - sr.sx_min) {
+                continue;
+            }
+            // Quick horizontal prune against subrow span:
+            int dx_min = 0;
+            if (target_sx + sw <= sr.sx_min) {
+                dx_min = (sr.sx_min - target_sx) * site_w_;
+            } else if (target_sx >= sr.sx_max) {
+                dx_min = (target_sx - (sr.sx_max - sw)) * site_w_;
+            }
+            if (dy + dx_min >= best_l1) {
+                continue;
+            }
+            auto evalGap = [&](int g_lo, int g_hi) {
+                if (g_hi - g_lo < sw) {
+                    return;
+                }
+                const int sx = std::clamp(target_sx, g_lo, g_hi - sw);
+                const int l1 = dy + std::abs(sx - target_sx) * site_w_;
+                if (l1 < best_l1) {
+                    best_l1 = l1;
+                    out_sr = sr_id;
+                    out_sx = sx;
+                }
+            };
+            int prev_end = sr.sx_min;
+            for (const auto& cl : sr.clusters) {
+                if (cl.sx > prev_end) {
+                    evalGap(prev_end, cl.sx);
+                }
+                prev_end = cl.sx + cl.sw;
+            }
+            if (sr.sx_max > prev_end) {
+                evalGap(prev_end, sr.sx_max);
+            }
+        }
+    };
+    checkRow(target_row);
+    for (int dr = 1; dr <= max_row_radius; ++dr) {
+        if (dr * site_h_ >= best_l1) {
+            break;
+        }
+        checkRow(target_row - dr);
+        checkRow(target_row + dr);
+    }
+    return out_sr >= 0;
+}
+
+double IncrementalAbacus::simulateSubrowOrigDispDbu(int tsx, int sw, int sr_id,
+                                                    int ignore_cid,
+                                                    int& out_landed_sx) const {
+    out_landed_sx = tsx;
+    if (sr_id < 0 || sr_id >= static_cast<int>(subrows_.size())) {
+        return kInfCost;
+    }
+    const auto& sr = subrows_[sr_id];
+    const int cap_sites = sr.sx_max - sr.sx_min;
+    int base_used = sr.used_sites;
+    if (ignore_cid >= 0 && cells_[ignore_cid].cur_subrow == sr_id) {
+        base_used -= cells_[ignore_cid].sw;
+    }
+    if (base_used + sw > cap_sites) {
+        return kInfCost;
+    }
+
+    const int n_sr = static_cast<int>(sr.cells.size());
+    const double ins_cx = double(tsx) + 0.5 * double(sw);
+    const int ideal_cand_sx = clampSiteX(double(tsx), sr.sx_min, sr.sx_max, sw);
+
+    // Binary-search insertion position by cell center in the sorted subrow.
+    auto cellCenter = [&](int oid) -> double {
+        const auto& c = cells_[oid];
+        return double(c.cur_sx) + 0.5 * double(c.sw);
+    };
+    int lo = 0, hi = n_sr;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if (cellCenter(sr.cells[mid]) < ins_cx) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    const int ins_pos = lo;
+
+    // Locate ignore_cid in this subrow (if present) via local scan / binary search.
+    int ig_pos = -1;
+    if (ignore_cid >= 0 && cells_[ignore_cid].cur_subrow == sr_id) {
+        const double ig_cx = cellCenter(ignore_cid);
+        int ilo = 0, ihi = n_sr;
+        while (ilo < ihi) {
+            const int mid = ilo + (ihi - ilo) / 2;
+            if (cellCenter(sr.cells[mid]) < ig_cx) {
+                ilo = mid + 1;
+            } else {
+                ihi = mid;
+            }
+        }
+        for (int k = std::max(0, ilo - 2); k < std::min(n_sr, ilo + 3); ++k) {
+            if (sr.cells[k] == ignore_cid) {
+                ig_pos = k;
+                break;
+            }
+        }
+        if (ig_pos < 0) {
+            for (int k = 0; k < n_sr; ++k) {
+                if (sr.cells[k] == ignore_cid) {
+                    ig_pos = k;
+                    break;
+                }
+            }
+        }
+    }
+
+    // O(log N) exact zero-overlap fast path:
+    // Case A: brand-new insertion strictly fitting inside an existing gap.
+    if (ig_pos < 0) {
+        const int left_lim =
+            (ins_pos > 0)
+                ? (cells_[sr.cells[ins_pos - 1]].cur_sx +
+                   cells_[sr.cells[ins_pos - 1]].sw)
+                : sr.sx_min;
+        const int right_lim =
+            (ins_pos < n_sr) ? cells_[sr.cells[ins_pos]].cur_sx : sr.sx_max;
+        if (left_lim <= ideal_cand_sx && ideal_cand_sx + sw <= right_lim) {
+            out_landed_sx = ideal_cand_sx;
+            if (ignore_cid >= 0 && cells_[ignore_cid].is_original) {
+                const auto& oc = cells_[ignore_cid];
+                const int before_row = (oc.cur_subrow >= 0)
+                                           ? subrows_[oc.cur_subrow].row_idx
+                                           : oc.orig_row;
+                const double before_l1 =
+                    std::abs(double(oc.cur_sx - oc.orig_sx)) * site_w_ +
+                    std::abs(double(before_row - oc.orig_row)) * site_h_;
+                const double after_l1 =
+                    std::abs(double(ideal_cand_sx - oc.orig_sx)) * site_w_ +
+                    std::abs(double(sr.row_idx - oc.orig_row)) * site_h_;
+                return after_l1 - before_l1;
+            }
+            return 0.0;
+        }
+    } else {
+        // Case B: in-place resize of an isolated singleton cluster whose new
+        // width still fits strictly inside its existing free whitespace gap.
+        const auto& oc = cells_[ignore_cid];
+        const int left_lim =
+            (ig_pos > 0)
+                ? (cells_[sr.cells[ig_pos - 1]].cur_sx +
+                   cells_[sr.cells[ig_pos - 1]].sw)
+                : sr.sx_min;
+        const int right_lim =
+            (ig_pos + 1 < n_sr) ? cells_[sr.cells[ig_pos + 1]].cur_sx
+                                : sr.sx_max;
+        const bool was_isolated =
+            (ig_pos == 0 || left_lim < oc.cur_sx) &&
+            (ig_pos + 1 == n_sr || oc.cur_sx + oc.sw < right_lim);
+        if (was_isolated && left_lim <= ideal_cand_sx &&
+            ideal_cand_sx + sw <= right_lim) {
+            out_landed_sx = ideal_cand_sx;
+            if (!oc.is_original) {
+                return 0.0;
+            }
+            const double before_dx =
+                std::abs(double(oc.cur_sx - oc.orig_sx)) * site_w_;
+            const double after_dx =
+                std::abs(double(ideal_cand_sx - oc.orig_sx)) * site_w_;
+            return after_dx - before_dx;
+        }
+    }
+
+    // Exact whitespace-barrier local windowing (O(local cluster) with thread-local
+    // scratch buffers and automatic full-subrow fallback if boundaries touch).
+    auto collapseWindow = [&](int win_l, int win_r, int bound_sx_min,
+                              int bound_sx_max, bool& hit_boundary,
+                              int& landed_sx) -> double {
+        thread_local std::vector<int> trial_cells;
+        thread_local std::vector<Cluster> trial_clusters;
+        trial_cells.clear();
+        trial_clusters.clear();
+        const int win_len = win_r - win_l;
+        if (static_cast<int>(trial_cells.capacity()) < win_len + 1) {
+            trial_cells.reserve(static_cast<size_t>(win_len) + 1u);
+        }
+        bool inserted = false;
+        for (int k = win_l; k < win_r; ++k) {
+            const int oid = sr.cells[k];
+            if (oid == ignore_cid) {
+                continue;
+            }
+            if (!inserted && cellCenter(oid) >= ins_cx) {
+                trial_cells.push_back(-1);
+                inserted = true;
+            }
+            trial_cells.push_back(oid);
+        }
+        if (!inserted) {
+            trial_cells.push_back(-1);
+        }
+
+        for (int i = 0; i < static_cast<int>(trial_cells.size()); ++i) {
+            const int id = trial_cells[i];
+            const int c_tsx = (id < 0) ? tsx : cells_[id].target_sx;
+            const int c_sw = (id < 0) ? sw : cells_[id].sw;
+            const int ideal_sx =
+                clampSiteX(double(c_tsx), sr.sx_min, sr.sx_max, c_sw);
+            if (trial_clusters.empty() ||
+                trial_clusters.back().sx + trial_clusters.back().sw <= ideal_sx) {
+                Cluster cl;
+                cl.sx = ideal_sx;
+                cl.sw = c_sw;
+                cl.e = 1.0;
+                cl.q = double(c_tsx);
+                cl.begin_idx = i;
+                cl.end_idx = i + 1;
+                trial_clusters.push_back(cl);
+            } else {
+                auto& cl = trial_clusters.back();
+                cl.q += double(c_tsx - cl.sw);
+                cl.e += 1.0;
+                cl.sw += c_sw;
+                cl.end_idx = i + 1;
+                cl.sx = clampSiteX(cl.q / cl.e, sr.sx_min, sr.sx_max, cl.sw);
+                while (trial_clusters.size() >= 2u) {
+                    auto& prev = trial_clusters[trial_clusters.size() - 2u];
+                    auto& curr = trial_clusters.back();
+                    if (prev.sx + prev.sw <= curr.sx) {
+                        break;
+                    }
+                    prev.q += curr.q - curr.e * double(prev.sw);
+                    prev.e += curr.e;
+                    prev.sw += curr.sw;
+                    prev.end_idx = curr.end_idx;
+                    prev.sx =
+                        clampSiteX(prev.q / prev.e, sr.sx_min, sr.sx_max, prev.sw);
+                    trial_clusters.pop_back();
+                }
+            }
+        }
+
+        hit_boundary = false;
+        if (!trial_clusters.empty()) {
+            if (win_l > 0 && trial_clusters.front().sx <= bound_sx_min) {
+                hit_boundary = true;
+            }
+            if (win_r < n_sr &&
+                trial_clusters.back().sx + trial_clusters.back().sw >=
+                    bound_sx_max) {
+                hit_boundary = true;
+            }
+        }
+        if (hit_boundary) {
+            return 0.0;
+        }
+
+        double delta_orig_l1 = 0.0;
+        for (const auto& cl : trial_clusters) {
+            int x = cl.sx;
+            for (int i = cl.begin_idx; i < cl.end_idx; ++i) {
+                const int id = trial_cells[i];
+                if (id < 0) {
+                    landed_sx = x;
+                    if (ignore_cid >= 0 && cells_[ignore_cid].is_original) {
+                        const auto& oc = cells_[ignore_cid];
+                        const int before_row =
+                            (oc.cur_subrow >= 0) ? subrows_[oc.cur_subrow].row_idx
+                                                 : oc.orig_row;
+                        const double before_l1 =
+                            std::abs(double(oc.cur_sx - oc.orig_sx)) * site_w_ +
+                            std::abs(double(before_row - oc.orig_row)) * site_h_;
+                        const double after_l1 =
+                            std::abs(double(x - oc.orig_sx)) * site_w_ +
+                            std::abs(double(sr.row_idx - oc.orig_row)) * site_h_;
+                        delta_orig_l1 += (after_l1 - before_l1);
+                    }
+                    x += sw;
+                } else {
+                    const auto& c = cells_[id];
+                    if (c.is_original && x != c.cur_sx) {
+                        const double before_dx =
+                            std::abs(double(c.cur_sx - c.orig_sx)) * site_w_;
+                        const double after_dx =
+                            std::abs(double(x - c.orig_sx)) * site_w_;
+                        delta_orig_l1 += (after_dx - before_dx);
+                    }
+                    x += c.sw;
+                }
+            }
+        }
+        return delta_orig_l1;
+    };
+
+    // Expand window [win_l, win_r) around [anchor_l, anchor_r) until each side
+    // stops at a strict whitespace gap with cumulative absorbed free space >= req_gap.
+    const int anchor_l = (ig_pos >= 0) ? std::min(ins_pos, ig_pos) : ins_pos;
+    const int anchor_r =
+        (ig_pos >= 0) ? std::max(ins_pos, ig_pos + 1) : ins_pos;
+    const int req_gap =
+        (ig_pos >= 0) ? std::max(1, std::abs(sw - cells_[ignore_cid].sw) + 2)
+                      : (sw + 2);
+    if (n_sr > 24) {
+        int win_l = anchor_l;
+        int free_l = 0;
+        while (win_l > 0) {
+            const int prev_right =
+                cells_[sr.cells[win_l - 1]].cur_sx + cells_[sr.cells[win_l - 1]].sw;
+            const int cur_left =
+                (win_l < n_sr) ? cells_[sr.cells[win_l]].cur_sx : sr.sx_max;
+            const int gap = std::max(0, cur_left - prev_right);
+            if (gap > 0) {
+                free_l += gap;
+                if (free_l >= req_gap && prev_right < ideal_cand_sx) {
+                    break;
+                }
+            }
+            --win_l;
+        }
+        int win_r = anchor_r;
+        int free_r = 0;
+        while (win_r < n_sr) {
+            const int prev_right =
+                (win_r > 0) ? (cells_[sr.cells[win_r - 1]].cur_sx +
+                               cells_[sr.cells[win_r - 1]].sw)
+                            : sr.sx_min;
+            const int next_left = cells_[sr.cells[win_r]].cur_sx;
+            const int gap = std::max(0, next_left - prev_right);
+            if (gap > 0) {
+                free_r += gap;
+                if (free_r >= req_gap && ideal_cand_sx + sw < next_left) {
+                    break;
+                }
+            }
+            ++win_r;
+        }
+        if (win_l > 0 || win_r < n_sr) {
+            const int bound_l =
+                (win_l > 0)
+                    ? (cells_[sr.cells[win_l - 1]].cur_sx +
+                       cells_[sr.cells[win_l - 1]].sw)
+                    : sr.sx_min;
+            const int bound_r =
+                (win_r < n_sr) ? cells_[sr.cells[win_r]].cur_sx : sr.sx_max;
+            bool hit_boundary = false;
+            int local_landed = tsx;
+            const double local_disp = collapseWindow(
+                win_l, win_r, bound_l, bound_r, hit_boundary, local_landed);
+            if (!hit_boundary) {
+                out_landed_sx = local_landed;
+                return local_disp;
+            }
+        }
+    }
+
+    bool dummy_hit = false;
+    return collapseWindow(0, n_sr, sr.sx_min, sr.sx_max, dummy_hit,
+                          out_landed_sx);
+}
+
+IncrementalAbacus::InsertDispEstimate
+IncrementalAbacus::estimateInsertDisplacement(int target_x_dbu,
+                                              int target_y_dbu, int cell_w_dbu,
+                                              double dbu_per_micron) const {
+    InsertDispEstimate est;
+    est.snapped_x_dbu = target_x_dbu;
+    est.snapped_y_dbu = target_y_dbu;
+    if (!active_ || cell_w_dbu <= 0 || cell_w_dbu % site_w_ != 0 ||
+        dbu_per_micron <= 0.0) {
+        return est;
+    }
+    const int sw = cell_w_dbu / site_w_ + right_pad_sites_;
+    const int tsx = std::clamp(
+        static_cast<int>(
+            std::llround(double(target_x_dbu - base_x_) / double(site_w_))),
+        0, std::max(0, max_sites_ - sw));
+    const int trow = std::clamp(
+        static_cast<int>(
+            std::llround(double(target_y_dbu - base_y_) / double(site_h_))),
+        0, num_rows_ - 1);
+
+    if (prefer_zero_disp_insert_) {
+        int gap_sr = -1;
+        int gap_sx = tsx;
+        if (findNearestZeroDispGap(tsx, trow, sw, zero_disp_max_row_rad_,
+                                   zero_disp_max_l1_rows_ * site_h_, gap_sr,
+                                   gap_sx)) {
+            est.feasible = true;
+            est.orig_disp_delta_um = 0.0;
+            est.snapped_x_dbu = base_x_ + gap_sx * site_w_;
+            est.snapped_y_dbu = subrows_[gap_sr].y_dbu;
+            return est;
+        }
+    }
+
+    double best_score = kInfCost;
+    double best_orig_l1_dbu = 0.0;
+    int best_sr = -1;
+    int best_sx = tsx;
+    const int r_lo = std::max(0, trow - 4);
+    const int r_hi = std::min(num_rows_ - 1, trow + 4);
+    for (int r = r_lo; r <= r_hi; ++r) {
+        for (int sr_id : row_to_subrows_[r]) {
+            int landed_sx = tsx;
+            const double orig_l1 =
+                simulateSubrowOrigDispDbu(tsx, sw, sr_id, -1, landed_sx);
+            if (!std::isfinite(orig_l1)) {
+                continue;
+            }
+            const double detour =
+                std::abs(double(landed_sx - tsx)) * site_w_ +
+                std::abs(double(r - trow)) * site_h_;
+            const double score = 8.0 * std::max(0.0, orig_l1) + detour;
+            if (score < best_score) {
+                best_score = score;
+                best_orig_l1_dbu = orig_l1;
+                best_sr = sr_id;
+                best_sx = landed_sx;
+            }
+        }
+    }
+    if (best_sr >= 0) {
+        est.feasible = true;
+        est.orig_disp_delta_um =
+            std::max(0.0, best_orig_l1_dbu) / dbu_per_micron;
+        est.snapped_x_dbu = base_x_ + best_sx * site_w_;
+        est.snapped_y_dbu = subrows_[best_sr].y_dbu;
+    }
+    return est;
+}
+
+double IncrementalAbacus::estimateResizeDisplacementUm(
+    odb::dbInst* inst, int new_width_dbu, double dbu_per_micron) const {
+    if (!active_ || !inst || new_width_dbu <= 0 ||
+        new_width_dbu % site_w_ != 0 || dbu_per_micron <= 0.0) {
+        return 0.0;
+    }
+    const auto it = inst_to_id_.find(inst);
+    if (it == inst_to_id_.end() || !cells_[it->second].alive) {
+        return 0.0;
+    }
+    const int cid = it->second;
+    const auto& c = cells_[cid];
+    const int new_sw = new_width_dbu / site_w_ + right_pad_sites_;
+    if (new_sw <= c.sw) {
+        return 0.0; // Same width or downsize = strictly 0 displacement!
+    }
+    const int sr_id = c.cur_subrow;
+    if (sr_id < 0 || sr_id >= static_cast<int>(subrows_.size())) {
+        return 0.0;
+    }
+    const auto& sr = subrows_[sr_id];
+    const auto pos_it = std::find(sr.cells.begin(), sr.cells.end(), cid);
+    if (pos_it != sr.cells.end()) {
+        const int pos = static_cast<int>(pos_it - sr.cells.begin());
+        const int prev_end =
+            (pos > 0) ? (cells_[sr.cells[pos - 1]].cur_sx +
+                         cells_[sr.cells[pos - 1]].sw)
+                      : sr.sx_min;
+        const int next_sx =
+            (pos + 1 < static_cast<int>(sr.cells.size()))
+                ? cells_[sr.cells[pos + 1]].cur_sx
+                : sr.sx_max;
+        if (c.cur_sx + new_sw <= next_sx) {
+            return 0.0; // Fits directly into right whitespace = 0 displacement!
+        }
+        if (prefer_zero_disp_insert_ && prev_end + new_sw <= next_sx) {
+            if (!c.is_original) {
+                return 0.0;
+            }
+            const int new_sx = next_sx - new_sw;
+            const double before_dx =
+                std::abs(double(c.cur_sx - c.orig_sx)) * site_w_;
+            const double after_dx =
+                std::abs(double(new_sx - c.orig_sx)) * site_w_;
+            return std::max(0.0, after_dx - before_dx) / dbu_per_micron;
+        }
+    }
+    int landed_sx = c.cur_sx;
+    double delta_dbu =
+        simulateSubrowOrigDispDbu(c.target_sx, new_sw, sr_id, cid, landed_sx);
+    if (!std::isfinite(delta_dbu)) {
+        // Subrow overflow: estimate move to nearest neighboring row.
+        double best_dbu = kInfCost;
+        const int trow = sr.row_idx;
+        for (int dr = 1; dr <= 4; ++dr) {
+            for (int r : {trow - dr, trow + dr}) {
+                if (r < 0 || r >= num_rows_) {
+                    continue;
+                }
+                for (int nsr : row_to_subrows_[r]) {
+                    int nsx = c.target_sx;
+                    const double d = simulateSubrowOrigDispDbu(
+                        c.target_sx, new_sw, nsr, cid, nsx);
+                    if (std::isfinite(d) && d < best_dbu) {
+                        best_dbu = d;
+                    }
+                }
+            }
+            if (std::isfinite(best_dbu)) {
+                break;
+            }
+        }
+        delta_dbu = std::isfinite(best_dbu)
+                        ? best_dbu
+                        : double(site_h_) * 4.0;
+    }
+    return std::max(0.0, delta_dbu) / dbu_per_micron;
 }
 
 bool IncrementalAbacus::removeCell(odb::dbInst* inst) {
@@ -1094,21 +1673,38 @@ bool IncrementalAbacus::resizeCell(odb::dbInst* inst, int new_width_dbu) {
         return false;
     }
     const int pos = static_cast<int>(pos_it - sr.cells.begin());
+    const int prev_end =
+        (pos > 0) ? (cells_[sr.cells[pos - 1]].cur_sx +
+                     cells_[sr.cells[pos - 1]].sw)
+                  : sr.sx_min;
     const int next_sx =
         (pos + 1 < static_cast<int>(sr.cells.size()))
             ? cells_[sr.cells[pos + 1]].cur_sx
             : sr.sx_max;
 
     // Fast path 1: Downsize OR upsize that fits directly into existing right
-    // whitespace without touching ANY neighbor (0 displacement, 0 dirty nets!).
-    if (new_sw < old_sw || cells_[cid].cur_sx + new_sw <= next_sx) {
+    // whitespace (or left+right local gap when whitespace-first mode is on)
+    // without disturbing ANY neighbor (0 bystander displacement/dirty nets!).
+    const bool fits_right =
+        (new_sw < old_sw || cells_[cid].cur_sx + new_sw <= next_sx);
+    const bool fits_local_gap =
+        (!fits_right && prefer_zero_disp_insert_ &&
+         prev_end + new_sw <= next_sx);
+    if (fits_right || fits_local_gap) {
         touchSubrow(sr_id);
         touchCell(cid);
         sr.used_sites += (new_sw - old_sw);
         cells_[cid].sw = new_sw;
+        if (fits_local_gap) {
+            const int new_sx = next_sx - new_sw;
+            if (cells_[cid].cur_sx != new_sx) {
+                cells_[cid].cur_sx = new_sx;
+                pending_cells_.push_back(cid);
+            }
+        }
 
-        // Rebuild cluster descriptors around `pos` while keeping EVERY cell's
-        // exact cur_sx unchanged!
+        // Rebuild cluster descriptors around `pos` while keeping EVERY other
+        // cell's exact cur_sx unchanged!
         int cl_idx = -1;
         for (int k = 0; k < static_cast<int>(sr.clusters.size()); ++k) {
             if (pos >= sr.clusters[k].begin_idx &&
@@ -1118,10 +1714,10 @@ bool IncrementalAbacus::resizeCell(odb::dbInst* inst, int new_width_dbu) {
             }
         }
         if (cl_idx >= 0) {
-            const int b = sr.clusters[cl_idx].begin_idx;
-            int e = sr.clusters[cl_idx].end_idx;
-            // If upsizing closed the gap with the next cluster, absorb it too:
+            const int start_k = fits_local_gap ? std::max(0, cl_idx - 1) : cl_idx;
+            const int b = sr.clusters[start_k].begin_idx;
             int end_k = cl_idx + 1;
+            int e = sr.clusters[cl_idx].end_idx;
             while (end_k < static_cast<int>(sr.clusters.size()) &&
                    cells_[sr.cells[e - 1]].cur_sx +
                            cells_[sr.cells[e - 1]].sw ==
@@ -1129,7 +1725,7 @@ bool IncrementalAbacus::resizeCell(odb::dbInst* inst, int new_width_dbu) {
                 e = sr.clusters[end_k].end_idx;
                 ++end_k;
             }
-            sr.clusters.erase(sr.clusters.begin() + cl_idx,
+            sr.clusters.erase(sr.clusters.begin() + start_k,
                               sr.clusters.begin() + end_k);
             std::vector<Cluster> repl;
             for (int i = b; i < e; ++i) {
@@ -1153,7 +1749,7 @@ bool IncrementalAbacus::resizeCell(odb::dbInst* inst, int new_width_dbu) {
                     repl.push_back(cl);
                 }
             }
-            sr.clusters.insert(sr.clusters.begin() + cl_idx, repl.begin(),
+            sr.clusters.insert(sr.clusters.begin() + start_k, repl.begin(),
                                repl.end());
         }
         return true;
@@ -1164,6 +1760,21 @@ bool IncrementalAbacus::resizeCell(odb::dbInst* inst, int new_width_dbu) {
     detachCellFromSubrow(cid);
     touchCell(cid);
     cells_[cid].sw = new_sw;
+    if (prefer_zero_disp_insert_ && !cells_[cid].is_original) {
+        int gap_sr = -1;
+        int gap_sx = cells_[cid].target_sx;
+        if (findNearestZeroDispGap(cells_[cid].target_sx,
+                                   cells_[cid].target_row, new_sw,
+                                   zero_disp_max_row_rad_,
+                                   zero_disp_max_l1_rows_ * site_h_, gap_sr,
+                                   gap_sx)) {
+            cells_[cid].target_sx = gap_sx;
+            cells_[cid].target_row = subrows_[gap_sr].row_idx;
+            placeCellInSubrow(cid, gap_sr, /*is_trial=*/false,
+                              /*prefer_sparse=*/false);
+            return true;
+        }
+    }
     const int best_sr =
         selectBestSubrow(cid, /*prefer_sparse=*/false, /*preferred_sr=*/sr_id);
     if (best_sr < 0) {

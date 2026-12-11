@@ -48,9 +48,13 @@
 #include "spdlog/sinks/stdout_color_sinks.h"
 #include "spdlog/spdlog.h"
 #include <fmt/ranges.h>
+#include "sta/Graph.hh"
 #include "sta/Liberty.hh"
 #include "sta/Mode.hh"
+#include "sta/Scene.hh"
 #include "sta/Sdc.hh"
+#include "sta/TimingArc.hh"
+#include "sta/TimingModel.hh"
 
 namespace ecc {
 enum class Stage {
@@ -1845,15 +1849,19 @@ class ApplicationFlow {
             };
             std::unordered_map<uint32_t, HoldInstSnap> pre_insts;
             IncrementalAbacus hold_abacus;
+            hold_abacus.setPreferZeroDispInsert(
+                options.repair.common.whitespace_insert,
+                /*max_row_radius=*/20, /*max_l1_rows=*/28);
             bool use_inc_abacus =
                 !preplace &&
                 hold_abacus.init(block, runtime.constraints.excluded_instances,
                                  options.dp_padding);
 
+            const double eff_hold_margin_ui = std::max(
+                0.0, options.repair.hold.margin - options.repair.hold.deadband);
             if (!preplace && session.hasSeededGlobalRouting()) {
                 const double hold_margin_s =
-                    sta->units()->timeUnit()->userToSta(
-                        options.repair.hold.margin);
+                    sta->units()->timeUnit()->userToSta(eff_hold_margin_ui);
                 (void)runZeroDispSameFootprintPolish(
                     session, hold_margin_s,
                     runtime.constraints.excluded_instances);
@@ -1863,8 +1871,7 @@ class ApplicationFlow {
                 UsefulSkewSettings uskew_cfg;
                 uskew_cfg.enabled = true;
                 uskew_cfg.hold_margin_s =
-                    sta->units()->timeUnit()->userToSta(
-                        options.repair.hold.margin);
+                    sta->units()->timeUnit()->userToSta(eff_hold_margin_ui);
                 const auto uskew_res = runDualCornerUsefulSkew(
                     session, uskew_cfg, &hold_abacus,
                     runtime.constraints.excluded_instances, gr_mode);
@@ -1879,7 +1886,7 @@ class ApplicationFlow {
             if (!preplace) {
                 const PhysicalUtilization pre_hold_phys =
                     computePhysicalRowUtilization(block);
-                if (pre_hold_phys.util > 0.88) {
+                if (pre_hold_phys.util > 0.80) {
                     AreaRecoveryOptions hold_ar_opts;
                     hold_ar_opts.common = options.repair.common;
                     hold_ar_opts.run_overdrive_trim = true;
@@ -1918,6 +1925,102 @@ class ApplicationFlow {
                         if (use_inc_abacus) {
                             placement_known_legal = hold_abacus.verifyLegal();
                         }
+                    }
+                }
+            }
+
+            // Protect top setup-critical movable instances from displacement
+            // during hold buffer insertion (capped at 20% of movable cells so
+            // incremental Abacus retains ample legalization freedom).
+            std::vector<odb::dbInst*> hold_protected_insts =
+                runtime.constraints.excluded_instances;
+            if (!preplace && use_inc_abacus) {
+                double hold_clk_s = 1.0e-9;
+                {
+                    double min_p = std::numeric_limits<double>::infinity();
+                    for (sta::Mode* m : sta->modes()) {
+                        if (!m || !m->sdc()) continue;
+                        for (sta::Clock* clk : m->sdc()->clocks()) {
+                            if (!clk || clk->isVirtual()) continue;
+                            const double cp = double(clk->period());
+                            if (std::isfinite(cp) && cp > 0.0) {
+                                min_p = std::min(min_p, cp);
+                            }
+                        }
+                    }
+                    if (std::isfinite(min_p) && min_p > 0.0) {
+                        hold_clk_s = min_p;
+                    }
+                }
+                const double cur_wns = double(sta->worstSlack(sta::MinMax::max()));
+                const double lock_thresh =
+                    std::max(cur_wns + 0.15 * hold_clk_s, 0.12 * hold_clk_s);
+                auto* netw_lk = sta->getDbNetwork();
+                std::unordered_set<odb::dbInst*> already_prot(
+                    hold_protected_insts.begin(), hold_protected_insts.end());
+                std::vector<std::pair<double, odb::dbInst*>> crit_cands;
+                size_t movable_cnt = 0;
+                for (auto* inst : block->getInsts()) {
+                    if (!inst || !inst->getMaster() || inst->isFixed() ||
+                        inst->isDoNotTouch() || already_prot.contains(inst)) {
+                        continue;
+                    }
+                    auto* master = inst->getMaster();
+                    if (!master->isCore() || master->isFiller() ||
+                        master->isEndCap() ||
+                        master->getType() == odb::dbMasterType::CORE_WELLTAP) {
+                        continue;
+                    }
+                    ++movable_cnt;
+                    double worst_slk = std::numeric_limits<double>::infinity();
+                    for (auto* it : inst->getITerms()) {
+                        if (!it || it->getIoType() != odb::dbIoType::OUTPUT) {
+                            continue;
+                        }
+                        if (auto* pin = netw_lk->dbToSta(it)) {
+                            const double slk = double(sta->slack(
+                                pin, sta::RiseFallBoth::riseFall(),
+                                sta->scenes(), sta::MinMax::max()));
+                            if (std::isfinite(slk)) {
+                                worst_slk = std::min(worst_slk, slk);
+                            }
+                        }
+                    }
+                    if (worst_slk <= lock_thresh) {
+                        crit_cands.emplace_back(worst_slk, inst);
+                    }
+                }
+                if (!crit_cands.empty() && movable_cnt > 0) {
+                    const size_t max_lock =
+                        std::max<size_t>(1, movable_cnt / 5u);
+                    if (crit_cands.size() > max_lock) {
+                        std::nth_element(
+                            crit_cands.begin(),
+                            crit_cands.begin() + max_lock, crit_cands.end(),
+                            [](const auto& a, const auto& b) {
+                                return a.first < b.first;
+                            });
+                        crit_cands.resize(max_lock);
+                    }
+                    for (const auto& [slk_v, inst] : crit_cands) {
+                        (void)slk_v;
+                        hold_protected_insts.push_back(inst);
+                    }
+                    if (hold_abacus.init(block, hold_protected_insts,
+                                         options.dp_padding)) {
+                        spdlog::info(
+                            "hold: locked {} setup-critical instances "
+                            "({:.1f}% of {} movable, slack <= {:.3f}ns) "
+                            "against hold displacement",
+                            crit_cands.size(),
+                            100.0 * double(crit_cands.size()) /
+                                double(movable_cnt),
+                            movable_cnt, lock_thresh * 1e9);
+                    } else {
+                        hold_protected_insts =
+                            runtime.constraints.excluded_instances;
+                        use_inc_abacus = hold_abacus.init(
+                            block, hold_protected_insts, options.dp_padding);
                     }
                 }
             }
@@ -2043,27 +2146,92 @@ class ApplicationFlow {
                     if (!ok) {
                         hold_abacus.rollbackTx();
                         tx_open = false;
-                        if (hold_abacus.rightPadSites() > 0 &&
-                            hold_abacus.init(
-                                block, runtime.constraints.excluded_instances,
-                                /*right_pad_sites=*/0)) {
-                            moved_insts.clear();
-                            hold_abacus.applyPendingToDb(&moved_insts);
-                            ok = hold_abacus.verifyLegal();
-                            if (ok) {
-                                try {
-                                    session.design().getOpendp()->checkPlacement(
-                                        false);
-                                } catch (const std::exception& err) {
-                                    spdlog::warn(
-                                        "hold: pad=0 incremental Abacus "
-                                        "check_placement failed ({}); falling "
-                                        "back to full legalizer",
-                                        err.what());
-                                    ok = false;
+                        // Retry with wider zero-disp search radius (and pad=0
+                        // if padded) on our own IncrementalAbacus before ever
+                        // dropping to full-chip legalization.
+                        auto retryHoldAbacus = [&](unsigned pad_sites,
+                                                   int row_rad, int l1_rows) {
+                            hold_abacus.setPreferZeroDispInsert(true, row_rad,
+                                                                l1_rows);
+                            const bool reinit =
+                                (pad_sites != hold_abacus.rightPadSites());
+                            if (reinit) {
+                                if (!hold_abacus.init(
+                                        block, hold_protected_insts,
+                                        pad_sites)) {
+                                    return false;
+                                }
+                                moved_insts.clear();
+                                hold_abacus.applyPendingToDb(&moved_insts);
+                                bool rok = hold_abacus.verifyLegal();
+                                if (rok) {
+                                    try {
+                                        session.design()
+                                            .getOpendp()
+                                            ->checkPlacement(false);
+                                    } catch (const std::exception&) {
+                                        rok = false;
+                                    }
+                                }
+                                return rok;
+                            }
+                            hold_abacus.beginTx();
+                            bool rok = true;
+                            for (auto* inst : inserted) {
+                                int x = 0, y = 0;
+                                inst->getLocation(x, y);
+                                if (!hold_abacus.insertCell(inst, x, y)) {
+                                    rok = false;
+                                    break;
                                 }
                             }
+                            if (rok) {
+                                for (auto* inst : resized) {
+                                    const int cw = static_cast<int>(
+                                        inst->getMaster()->getWidth());
+                                    if (!hold_abacus.resizeCell(inst, cw)) {
+                                        rok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (rok) {
+                                for (auto* inst : moved_by_rsz) {
+                                    int x = 0, y = 0;
+                                    inst->getLocation(x, y);
+                                    if (!hold_abacus.moveCell(inst, x, y)) {
+                                        rok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            moved_insts.clear();
+                            if (rok) {
+                                hold_abacus.applyPendingToDb(&moved_insts);
+                                rok = hold_abacus.verifyLegal();
+                            }
+                            if (rok) {
+                                try {
+                                    session.design()
+                                        .getOpendp()
+                                        ->checkPlacement(false);
+                                } catch (const std::exception&) {
+                                    rok = false;
+                                }
+                            }
+                            if (rok) {
+                                tx_open = true;
+                                return true;
+                            }
+                            hold_abacus.rollbackTx();
+                            return false;
+                        };
+                        ok = retryHoldAbacus(hold_abacus.rightPadSites(), 64,
+                                             80);
+                        if (!ok && hold_abacus.rightPadSites() > 0) {
+                            ok = retryHoldAbacus(/*pad_sites=*/0, 64, 80);
                         }
+                        hold_abacus.setPreferZeroDispInsert(true, 20, 28);
                     }
                     if (ok) {
                         if (tx_open) {
@@ -2107,13 +2275,1618 @@ class ApplicationFlow {
                     use_inc_abacus =
                         !preplace &&
                         hold_abacus.init(
-                            block, runtime.constraints.excluded_instances,
+                            block, hold_protected_insts,
                             options.dp_padding);
                 }
             };
 
+            const double hold_margin_s =
+                sta->units()->timeUnit()->userToSta(eff_hold_margin_ui);
+            auto* network = sta->getDbNetwork();
+            auto* resizer = session.design().getResizer();
+            odb::dbMaster* pin_hold_buf = nullptr;
+            double pin_buf_cin = 0.0;
+            double pin_buf_delay = 0.0;
+            double pin_buf_max_cap = std::numeric_limits<double>::infinity();
+            if (!preplace) {
+                odb::dbSite* row_site =
+                    block->getRows().empty()
+                        ? nullptr
+                        : block->getRows().begin()->getSite();
+                double min_buf_cin = std::numeric_limits<double>::infinity();
+                struct BufChoice {
+                    odb::dbMaster* master = nullptr;
+                    double cin = 0.0;
+                    double intr_delay = 0.0;
+                    double max_cap = std::numeric_limits<double>::infinity();
+                };
+                std::vector<BufChoice> buf_choices;
+                if (auto* db = block->getDb()) {
+                    for (auto* lib : db->getLibs()) {
+                        for (auto* m : lib->getMasters()) {
+                            if (!m || !m->isCore() ||
+                                (row_site && m->getSite() != row_site)) {
+                                continue;
+                            }
+                            if (std::find(
+                                    runtime.constraints.excluded_masters
+                                        .begin(),
+                                    runtime.constraints.excluded_masters.end(),
+                                    m) !=
+                                runtime.constraints.excluded_masters.end()) {
+                                continue;
+                            }
+                            auto* lc = network->libertyCell(network->dbToSta(m));
+                            if (!lc || lc->dontUse() ||
+                                (resizer && resizer->dontUse(lc)) ||
+                                !lc->isBuffer() || lc->hasSequentials()) {
+                                continue;
+                            }
+                            sta::LibertyPort *in_p = nullptr, *out_p = nullptr;
+                            lc->bufferPorts(in_p, out_p);
+                            if (!in_p || !out_p) {
+                                continue;
+                            }
+                            const double cin =
+                                double(in_p->capacitance(sta::MinMax::max()));
+                            const double dly =
+                                double(out_p->intrinsicDelay(sta));
+                            if (!std::isfinite(cin) || cin <= 0.0 ||
+                                !std::isfinite(dly) || dly <= 0.0) {
+                                continue;
+                            }
+                            float cap_lim = 0.0f;
+                            bool cap_lim_exists = false;
+                            out_p->capacitanceLimit(sta::MinMax::max(), cap_lim,
+                                                    cap_lim_exists);
+                            const double max_cap =
+                                (cap_lim_exists && std::isfinite(cap_lim) &&
+                                 cap_lim > 0.0f)
+                                    ? double(cap_lim)
+                                    : std::numeric_limits<double>::infinity();
+                            min_buf_cin = std::min(min_buf_cin, cin);
+                            buf_choices.push_back({m, cin, dly, max_cap});
+                        }
+                    }
+                }
+                double best_delay_density = -1.0;
+                for (const auto& bc : buf_choices) {
+                    if (bc.cin > min_buf_cin * 1.50) {
+                        continue;
+                    }
+                    const double width =
+                        std::max(1.0, double(bc.master->getWidth()));
+                    const double density = bc.intr_delay / width;
+                    const bool better =
+                        (density > best_delay_density * (1.0 + 1e-6)) ||
+                        (std::abs(density - best_delay_density) <=
+                             best_delay_density * 1e-6 &&
+                         pin_hold_buf &&
+                         (bc.intr_delay > pin_buf_delay ||
+                          (bc.intr_delay == pin_buf_delay &&
+                           bc.master->getName() < pin_hold_buf->getName())));
+                    if (better) {
+                        best_delay_density = density;
+                        pin_hold_buf = bc.master;
+                        pin_buf_cin = bc.cin;
+                        pin_buf_delay = bc.intr_delay;
+                        pin_buf_max_cap = bc.max_cap;
+                    }
+                }
+            }
+
+            // Tier-2 smaller-delay low-leakage min-Cin hold buffer (100%
+            // Liberty-derived) for hold-violating endpoints with tighter setup
+            // headroom that cannot afford pin_hold_buf's 2x guard without
+            // risking setup! Constrained to <= 1.5x pin_hold_buf's leakage so
+            // hold fixing never inserts high-leakage LVT/SLVT buffers.
+            odb::dbMaster* small_hold_buf = nullptr;
+            double small_buf_cin = std::numeric_limits<double>::infinity();
+            double small_buf_delay = std::numeric_limits<double>::infinity();
+            double small_buf_max_cap = std::numeric_limits<double>::infinity();
+            if (!preplace && pin_hold_buf) {
+                const auto* pin_lc =
+                    network->libertyCell(network->dbToSta(pin_hold_buf));
+                const double pin_buf_leak =
+                    pin_lc ? detail::DesignAnalysis::cellLeakage(pin_lc) : 0.0;
+                for (auto* lib : block->getDataBase()->getLibs()) {
+                    for (auto* m : lib->getMasters()) {
+                        if (!m || !m->isFrozen() || !m->isCore() ||
+                            m == pin_hold_buf) {
+                            continue;
+                        }
+                        if (std::find(runtime.constraints.excluded_masters.begin(),
+                                      runtime.constraints.excluded_masters.end(),
+                                      m) !=
+                            runtime.constraints.excluded_masters.end()) {
+                            continue;
+                        }
+                        auto* lc = network->libertyCell(network->dbToSta(m));
+                        if (!lc || lc->dontUse() ||
+                            (resizer && resizer->dontUse(lc)) ||
+                            !lc->isBuffer() || lc->hasSequentials()) {
+                            continue;
+                        }
+                        if (pin_buf_leak > 0.0 &&
+                            detail::DesignAnalysis::cellLeakage(lc) >
+                                pin_buf_leak * 1.50) {
+                            continue;
+                        }
+                        sta::LibertyPort *in_p = nullptr, *out_p = nullptr;
+                        lc->bufferPorts(in_p, out_p);
+                        if (!in_p || !out_p) {
+                            continue;
+                        }
+                        const double cin =
+                            double(in_p->capacitance(sta::MinMax::max()));
+                        const double dly =
+                            double(out_p->intrinsicDelay(sta));
+                        if (!std::isfinite(cin) || cin <= 0.0 ||
+                            !std::isfinite(dly) || dly <= 0.0) {
+                            continue;
+                        }
+                        if (cin > pin_buf_cin * 1.35 ||
+                            dly >= pin_buf_delay * 0.92) {
+                            continue;
+                        }
+                        float cap_lim = 0.0f;
+                        bool cap_lim_exists = false;
+                        out_p->capacitanceLimit(sta::MinMax::max(), cap_lim,
+                                                cap_lim_exists);
+                        const double max_cap =
+                            (cap_lim_exists && std::isfinite(cap_lim) &&
+                             cap_lim > 0.0f)
+                                ? double(cap_lim)
+                                : std::numeric_limits<double>::infinity();
+                        const bool better =
+                            !small_hold_buf ||
+                            (dly < small_buf_delay * (1.0 - 1e-6)) ||
+                            (std::abs(dly - small_buf_delay) <=
+                                 small_buf_delay * 1e-6 &&
+                             (cin < small_buf_cin ||
+                              (cin == small_buf_cin &&
+                               m->getName() < small_hold_buf->getName())));
+                        if (better) {
+                            small_hold_buf = m;
+                            small_buf_cin = cin;
+                            small_buf_delay = dly;
+                            small_buf_max_cap = max_cap;
+                        }
+                    }
+                }
+            }
+
+            // Intermediate compact delay buffer: strictly narrower than
+            // pin_hold_buf with medium delay (0.25x..0.72x of pin_hold_buf) so
+            // medium hold violations fit narrower whitespace gaps without
+            // needing wide maximum-delay cells.
+            odb::dbMaster* mid_hold_buf = nullptr;
+            double mid_buf_cin = std::numeric_limits<double>::infinity();
+            double mid_buf_delay = 0.0;
+            double mid_buf_max_cap = std::numeric_limits<double>::infinity();
+            if (!preplace && pin_hold_buf) {
+                const auto* pin_lc =
+                    network->libertyCell(network->dbToSta(pin_hold_buf));
+                const double pin_buf_leak =
+                    pin_lc ? detail::DesignAnalysis::cellLeakage(pin_lc) : 0.0;
+                const int pin_w = static_cast<int>(pin_hold_buf->getWidth());
+                odb::dbSite* row_site =
+                    block->getRows().empty()
+                        ? nullptr
+                        : block->getRows().begin()->getSite();
+                double best_mid_score = -1.0;
+                for (auto* lib : block->getDataBase()->getLibs()) {
+                    for (auto* m : lib->getMasters()) {
+                        if (!m || !m->isCore() || m == pin_hold_buf ||
+                            m == small_hold_buf ||
+                            (row_site && m->getSite() != row_site) ||
+                            static_cast<int>(m->getWidth()) >= pin_w) {
+                            continue;
+                        }
+                        if (std::find(runtime.constraints.excluded_masters.begin(),
+                                      runtime.constraints.excluded_masters.end(),
+                                      m) !=
+                            runtime.constraints.excluded_masters.end()) {
+                            continue;
+                        }
+                        auto* lc = network->libertyCell(network->dbToSta(m));
+                        if (!lc || lc->dontUse() ||
+                            (resizer && resizer->dontUse(lc)) ||
+                            !lc->isBuffer() || lc->hasSequentials()) {
+                            continue;
+                        }
+                        if (pin_buf_leak > 0.0 &&
+                            detail::DesignAnalysis::cellLeakage(lc) >
+                                pin_buf_leak * 1.50) {
+                            continue;
+                        }
+                        sta::LibertyPort *in_p = nullptr, *out_p = nullptr;
+                        lc->bufferPorts(in_p, out_p);
+                        if (!in_p || !out_p) {
+                            continue;
+                        }
+                        const double cin =
+                            double(in_p->capacitance(sta::MinMax::max()));
+                        const double dly =
+                            double(out_p->intrinsicDelay(sta));
+                        if (!std::isfinite(cin) || cin <= 0.0 ||
+                            !std::isfinite(dly) || dly <= 0.0 ||
+                            cin > pin_buf_cin * 1.35) {
+                            continue;
+                        }
+                        if (dly < pin_buf_delay * 0.25 ||
+                            dly > pin_buf_delay * 0.72) {
+                            continue;
+                        }
+                        float cap_lim = 0.0f;
+                        bool cap_lim_exists = false;
+                        out_p->capacitanceLimit(sta::MinMax::max(), cap_lim,
+                                                cap_lim_exists);
+                        const double max_cap =
+                            (cap_lim_exists && std::isfinite(cap_lim) &&
+                             cap_lim > 0.0f)
+                                ? double(cap_lim)
+                                : std::numeric_limits<double>::infinity();
+                        // Prefer smallest width first, then highest delay/width
+                        const double width_inv =
+                            1.0 / std::max(1.0, double(m->getWidth()));
+                        const double score =
+                            width_inv * 1e6 + dly / std::max(1.0, double(m->getWidth()));
+                        if (score > best_mid_score) {
+                            best_mid_score = score;
+                            mid_hold_buf = m;
+                            mid_buf_cin = cin;
+                            mid_buf_delay = dly;
+                            mid_buf_max_cap = max_cap;
+                        }
+                    }
+                }
+            }
+
+            // Tier-3 smallest-delay low-Cin hold buffer (100% Liberty-derived,
+            // allowing faster VT cells) exclusively for tight-setup hold
+            // endpoints & scoring-guided hold-vs-setup tradeoffs where Tier-0/1
+            // buffers would violate setup.
+            odb::dbMaster* tight_hold_buf = nullptr;
+            double tight_buf_cin = std::numeric_limits<double>::infinity();
+            double tight_buf_delay = std::numeric_limits<double>::infinity();
+            double tight_buf_max_cap = std::numeric_limits<double>::infinity();
+            if (!preplace && pin_hold_buf) {
+                odb::dbSite* row_site =
+                    block->getRows().empty()
+                        ? nullptr
+                        : block->getRows().begin()->getSite();
+                double min_legal_cin = pin_buf_cin;
+                if (small_hold_buf && small_buf_cin < min_legal_cin) {
+                    min_legal_cin = small_buf_cin;
+                }
+                for (auto* lib : block->getDataBase()->getLibs()) {
+                    for (auto* m : lib->getMasters()) {
+                        if (!m || !m->isCore() ||
+                            (row_site && m->getSite() != row_site)) {
+                            continue;
+                        }
+                        if (std::find(runtime.constraints.excluded_masters.begin(),
+                                      runtime.constraints.excluded_masters.end(),
+                                      m) !=
+                            runtime.constraints.excluded_masters.end()) {
+                            continue;
+                        }
+                        auto* lc = network->libertyCell(network->dbToSta(m));
+                        if (!lc || lc->dontUse() ||
+                            (resizer && resizer->dontUse(lc)) ||
+                            !lc->isBuffer() || lc->hasSequentials()) {
+                            continue;
+                        }
+                        sta::LibertyPort *in_p = nullptr, *out_p = nullptr;
+                        lc->bufferPorts(in_p, out_p);
+                        if (!in_p || !out_p) {
+                            continue;
+                        }
+                        const double cin =
+                            double(in_p->capacitance(sta::MinMax::max()));
+                        if (std::isfinite(cin) && cin > 0.0) {
+                            min_legal_cin = std::min(min_legal_cin, cin);
+                        }
+                    }
+                }
+                for (auto* lib : block->getDataBase()->getLibs()) {
+                    for (auto* m : lib->getMasters()) {
+                        if (!m || !m->isCore() ||
+                            (row_site && m->getSite() != row_site)) {
+                            continue;
+                        }
+                        if (std::find(runtime.constraints.excluded_masters.begin(),
+                                      runtime.constraints.excluded_masters.end(),
+                                      m) !=
+                            runtime.constraints.excluded_masters.end()) {
+                            continue;
+                        }
+                        auto* lc = network->libertyCell(network->dbToSta(m));
+                        if (!lc || lc->dontUse() ||
+                            (resizer && resizer->dontUse(lc)) ||
+                            !lc->isBuffer() || lc->hasSequentials()) {
+                            continue;
+                        }
+                        sta::LibertyPort *in_p = nullptr, *out_p = nullptr;
+                        lc->bufferPorts(in_p, out_p);
+                        if (!in_p || !out_p) {
+                            continue;
+                        }
+                        const double cin =
+                            double(in_p->capacitance(sta::MinMax::max()));
+                        const double dly =
+                            double(out_p->intrinsicDelay(sta));
+                        if (!std::isfinite(cin) || cin <= 0.0 ||
+                            !std::isfinite(dly) || dly <= 0.0) {
+                            continue;
+                        }
+                        if (cin > min_legal_cin * 1.35) {
+                            continue;
+                        }
+                        float cap_lim = 0.0f;
+                        bool cap_lim_exists = false;
+                        out_p->capacitanceLimit(sta::MinMax::max(), cap_lim,
+                                                cap_lim_exists);
+                        const double max_cap =
+                            (cap_lim_exists && std::isfinite(cap_lim) &&
+                             cap_lim > 0.0f)
+                                ? double(cap_lim)
+                                : std::numeric_limits<double>::infinity();
+                        const bool better =
+                            !tight_hold_buf ||
+                            (dly < tight_buf_delay * (1.0 - 1e-6)) ||
+                            (std::abs(dly - tight_buf_delay) <=
+                                 tight_buf_delay * 1e-6 &&
+                             (cin < tight_buf_cin ||
+                              (cin == tight_buf_cin &&
+                               m->getName() < tight_hold_buf->getName())));
+                        if (better) {
+                            tight_hold_buf = m;
+                            tight_buf_cin = cin;
+                            tight_buf_delay = dly;
+                            tight_buf_max_cap = max_cap;
+                        }
+                    }
+                }
+                if (tight_hold_buf == pin_hold_buf ||
+                    tight_hold_buf == small_hold_buf) {
+                    // Still keep tight_hold_buf populated as the fastest legal
+                    // buffer for Tier-2b scoring-tradeoff evaluation.
+                }
+            }
+
+            // Per-scene exact NLDM buffer model & wire-cap cache derived
+            // directly via LibertyCell::sceneCell(sc, mm).
+            sta->ensureGraph();
+            auto* hold_graph = sta->graph();
+            const auto& hold_scenes = sta->scenes();
+            const size_t num_hold_scenes = hold_scenes.size();
+            std::vector<sta::SceneSeq> single_hold_scenes;
+            single_hold_scenes.reserve(num_hold_scenes);
+            std::vector<double> scene_wire_cap_f_per_m(num_hold_scenes, 1.8e-10);
+            auto* hold_est = session.parasiticsEstimator();
+            for (size_t si = 0; si < num_hold_scenes; ++si) {
+                sta::Scene* sc = hold_scenes[si];
+                single_hold_scenes.push_back(sta::SceneSeq{sc});
+                if (hold_est && sc) {
+                    const double wc = hold_est->wireSignalCapacitance(sc);
+                    if (std::isfinite(wc) && wc > 0.0) {
+                        scene_wire_cap_f_per_m[si] = wc;
+                    }
+                }
+            }
+
+            auto evalSceneGateDelay =
+                [](sta::LibertyCell* base_lc, const char* in_name,
+                   const char* out_name, const sta::Scene* sc,
+                   const sta::MinMax* mm, float in_slew, float load_cap,
+                   double& out_delay, double& out_slew) -> bool {
+                if (!base_lc || !in_name || !out_name) {
+                    return false;
+                }
+                sta::LibertyCell* sc_lc =
+                    sc ? base_lc->sceneCell(sc, mm) : nullptr;
+                if (!sc_lc) {
+                    sc_lc = base_lc;
+                }
+                sta::LibertyPort* in_p = sc_lc->findLibertyPort(in_name);
+                sta::LibertyPort* out_p = sc_lc->findLibertyPort(out_name);
+                if (!in_p || !out_p) {
+                    return false;
+                }
+                const sta::Pvt* pvt =
+                    (sc && sc->sdc()) ? sc->sdc()->operatingConditions(mm)
+                                      : nullptr;
+                const bool is_min = (mm == sta::MinMax::min());
+                double agg_d = is_min ? std::numeric_limits<double>::infinity()
+                                      : 0.0;
+                double agg_s = is_min ? std::numeric_limits<double>::infinity()
+                                      : 0.0;
+                int cnt = 0;
+                for (auto* arc_set : sc_lc->timingArcSets(in_p, out_p)) {
+                    if (!arc_set) {
+                        continue;
+                    }
+                    for (auto* arc : arc_set->arcs()) {
+                        auto* model = dynamic_cast<const sta::GateTimingModel*>(
+                            arc->model());
+                        if (!model) {
+                            continue;
+                        }
+                        float d = 0.0f, s = 0.0f;
+                        model->gateDelay(pvt, in_slew, load_cap, d, s);
+                        if (std::isfinite(d) && std::isfinite(s) && d > 0.0f &&
+                            s >= 0.0f) {
+                            if (is_min) {
+                                agg_d = std::min(agg_d, double(d));
+                                agg_s = std::min(agg_s, double(s));
+                            } else {
+                                agg_d = std::max(agg_d, double(d));
+                                agg_s = std::max(agg_s, double(s));
+                            }
+                            ++cnt;
+                        }
+                    }
+                }
+                if (cnt == 0) {
+                    return false;
+                }
+                out_delay = agg_d;
+                out_slew = agg_s;
+                return true;
+            };
+
+            odb::dbMaster* trade_buf =
+                tight_hold_buf ? tight_hold_buf
+                               : (small_hold_buf ? small_hold_buf : pin_hold_buf);
+            const double trade_buf_cin =
+                tight_hold_buf ? tight_buf_cin
+                               : (small_hold_buf ? small_buf_cin : pin_buf_cin);
+            const double trade_buf_delay_fb =
+                tight_hold_buf
+                    ? tight_buf_delay
+                    : (small_hold_buf ? small_buf_delay : pin_buf_delay);
+            const double trade_buf_max_cap =
+                tight_hold_buf
+                    ? tight_buf_max_cap
+                    : (small_hold_buf ? small_buf_max_cap : pin_buf_max_cap);
+
+            constexpr int kNumHoldTiers = 4;
+            const std::array<odb::dbMaster*, kNumHoldTiers> tier_bufs{
+                pin_hold_buf, mid_hold_buf, small_hold_buf, trade_buf};
+            const std::array<double, kNumHoldTiers> tier_cins{
+                pin_buf_cin, mid_buf_cin, small_buf_cin, trade_buf_cin};
+            const std::array<double, kNumHoldTiers> tier_max_caps{
+                std::isfinite(pin_buf_max_cap)
+                    ? (0.45 * pin_buf_max_cap)
+                    : std::numeric_limits<double>::infinity(),
+                std::isfinite(mid_buf_max_cap)
+                    ? (0.45 * mid_buf_max_cap)
+                    : std::numeric_limits<double>::infinity(),
+                std::isfinite(small_buf_max_cap)
+                    ? (0.45 * small_buf_max_cap)
+                    : std::numeric_limits<double>::infinity(),
+                std::isfinite(trade_buf_max_cap)
+                    ? (0.45 * trade_buf_max_cap)
+                    : std::numeric_limits<double>::infinity()};
+
+            struct TierBufCache {
+                sta::LibertyCell* base_lc = nullptr;
+                std::string in_name;
+                std::string out_name;
+                std::vector<double> cin_max;
+                std::vector<double> intr_max;
+                std::vector<double> intr_min;
+            };
+            std::array<TierBufCache, kNumHoldTiers> tier_cache;
+            const std::array<double, kNumHoldTiers> tier_fb_dlys{
+                pin_buf_delay, mid_buf_delay, small_buf_delay,
+                trade_buf_delay_fb};
+            for (int t = 0; t < kNumHoldTiers; ++t) {
+                auto& tc = tier_cache[t];
+                tc.cin_max.assign(num_hold_scenes,
+                                  std::max(tier_cins[t], 0.0));
+                tc.intr_max.assign(num_hold_scenes,
+                                   std::max(tier_fb_dlys[t], 1e-12));
+                tc.intr_min.assign(num_hold_scenes,
+                                   std::max(tier_fb_dlys[t], 1e-12));
+                if (!tier_bufs[t]) {
+                    continue;
+                }
+                tc.base_lc =
+                    network->libertyCell(network->dbToSta(tier_bufs[t]));
+                if (!tc.base_lc) {
+                    continue;
+                }
+                sta::LibertyPort *ip = nullptr, *op = nullptr;
+                tc.base_lc->bufferPorts(ip, op);
+                if (!ip || !op) {
+                    tc.base_lc = nullptr;
+                    continue;
+                }
+                tc.in_name = ip->name();
+                tc.out_name = op->name();
+                for (size_t si = 0; si < num_hold_scenes; ++si) {
+                    const sta::Scene* sc = hold_scenes[si];
+                    if (!sc) {
+                        continue;
+                    }
+                    if (auto* sc_lc =
+                            tc.base_lc->sceneCell(sc, sta::MinMax::max())) {
+                        if (auto* sip =
+                                sc_lc->findLibertyPort(tc.in_name.c_str())) {
+                            const double c = double(
+                                sip->capacitance(sta::MinMax::max()));
+                            if (std::isfinite(c) && c > 0.0) {
+                                tc.cin_max[si] = c;
+                            }
+                        }
+                    }
+                    double d0 = 0.0, s0 = 0.0;
+                    if (evalSceneGateDelay(tc.base_lc, tc.in_name.c_str(),
+                                           tc.out_name.c_str(), sc,
+                                           sta::MinMax::max(), 10e-12f, 1e-15f,
+                                           d0, s0)) {
+                        tc.intr_max[si] = d0;
+                    }
+                    if (evalSceneGateDelay(tc.base_lc, tc.in_name.c_str(),
+                                           tc.out_name.c_str(), sc,
+                                           sta::MinMax::min(), 10e-12f, 1e-15f,
+                                           d0, s0)) {
+                        tc.intr_min[si] = d0;
+                    }
+                }
+            }
+
+            // Derive design clock scale & per-scene scoring weights (100%
+            // PDK-agnostic).
+            double ref_clk_period_s = 1.0e-9;
+            {
+                double min_clk = std::numeric_limits<double>::infinity();
+                for (sta::Mode* m : sta->modes()) {
+                    if (!m || !m->sdc()) {
+                        continue;
+                    }
+                    for (sta::Clock* clk : m->sdc()->clocks()) {
+                        if (!clk || clk->isVirtual()) {
+                            continue;
+                        }
+                        const double p = double(clk->period());
+                        if (std::isfinite(p) && p > 0.0) {
+                            min_clk = std::min(min_clk, p);
+                        }
+                    }
+                }
+                if (std::isfinite(min_clk) && min_clk > 0.0) {
+                    ref_clk_period_s = min_clk;
+                }
+            }
+            const double strict_hold_margin_s =
+                sta->units()->timeUnit()->userToSta(options.repair.hold.margin);
+            constexpr double kHoldTnsSafeTargetS = 0.35e-9;
+            std::vector<double> scene_w_hold(num_hold_scenes, 1.0);
+            std::vector<double> scene_w_setup(num_hold_scenes, 1.0);
+            {
+                size_t num_func_scenes = 0;
+                for (size_t si = 0; si < num_hold_scenes; ++si) {
+                    const std::string sname =
+                        hold_scenes[si] ? hold_scenes[si]->name() : "";
+                    const bool is_scan =
+                        sname.find("scan") != std::string::npos ||
+                        sname.find("test") != std::string::npos;
+                    if (!is_scan) {
+                        ++num_func_scenes;
+                    }
+                }
+                const double wh =
+                    1.0 / std::max<size_t>(1, num_hold_scenes);
+                const double ws =
+                    1.0 / std::max<size_t>(1, num_func_scenes);
+                for (size_t si = 0; si < num_hold_scenes; ++si) {
+                    const std::string sname =
+                        hold_scenes[si] ? hold_scenes[si]->name() : "";
+                    const bool is_scan =
+                        sname.find("scan") != std::string::npos ||
+                        sname.find("test") != std::string::npos;
+                    scene_w_hold[si] = wh;
+                    scene_w_setup[si] = is_scan ? 0.0 : ws;
+                }
+            }
+
+            const auto pinCap = [&](odb::dbITerm* it) -> double {
+                if (!it) {
+                    return 0.0;
+                }
+                auto* lp = network->libertyPort(network->dbToSta(it));
+                if (!lp) {
+                    return 0.0;
+                }
+                const double c = double(lp->capacitance(sta::MinMax::max()));
+                return (std::isfinite(c) && c > 0.0) ? c : 0.0;
+            };
+
+            const auto netDriverRes = [&](odb::dbNet* net, size_t si,
+                                          const sta::MinMax* mm) -> double {
+                if (!net) {
+                    return 0.0;
+                }
+                for (auto* it : net->getITerms()) {
+                    if (it->getIoType() == odb::dbIoType::OUTPUT) {
+                        if (auto* lp =
+                                network->libertyPort(network->dbToSta(it))) {
+                            auto* sc_lp =
+                                hold_scenes[si]
+                                    ? lp->scenePort(hold_scenes[si], mm)
+                                    : nullptr;
+                            const double r =
+                                double((sc_lp ? sc_lp : lp)->driveResistance());
+                            if (std::isfinite(r) && r > 0.0) {
+                                return r;
+                            }
+                        }
+                        break;
+                    }
+                }
+                return 0.0;
+            };
+
+            // Exact per-pin, per-scene NLDM loaded buffer delay evaluator:
+            // accounts for live pin input slew, actual load + local wire cap,
+            // upstream driver cap delta R_drv * max(0, C_buf_in - C_cluster),
+            // and downstream slew coupling when buffering upstream comb inputs.
+            const auto evalBufImpact = [&](odb::dbITerm* load_it, int tier,
+                                           size_t si, const sta::MinMax* mm,
+                                           double cluster_cap,
+                                           double cluster_hpwl_m,
+                                           bool is_upstream_comb) -> double {
+                const auto& tc = tier_cache[tier];
+                const bool is_min = (mm == sta::MinMax::min());
+                const double fb =
+                    is_min ? tc.intr_min[si] : tc.intr_max[si];
+                if (!tc.base_lc || !load_it) {
+                    return fb;
+                }
+                const sta::Pin* sp = network->dbToSta(load_it);
+                float in_slew = 20e-12f;
+                if (hold_graph && sp) {
+                    if (auto* v = hold_graph->pinLoadVertex(sp)) {
+                        const float sl = sta::delayAsFloat(sta->slew(
+                            v, sta::RiseFallBoth::riseFall(),
+                            single_hold_scenes[si], mm));
+                        if (std::isfinite(sl) && sl > 0.0f) {
+                            in_slew = sl;
+                        }
+                    }
+                }
+                const double local_wire_c =
+                    std::max(1.5e-6, cluster_hpwl_m) *
+                    scene_wire_cap_f_per_m[si];
+                const double c_load =
+                    std::max(1e-18, cluster_cap + local_wire_c);
+                double d_gate = fb;
+                double out_slew = double(in_slew);
+                evalSceneGateDelay(tc.base_lc, tc.in_name.c_str(),
+                                   tc.out_name.c_str(), hold_scenes[si], mm,
+                                   in_slew, float(c_load), d_gate, out_slew);
+                if (is_min) {
+                    return std::max(1e-12, d_gate);
+                }
+                double total_d = d_gate;
+                const double delta_c = tc.cin_max[si] - cluster_cap;
+                if (delta_c > 0.0 && load_it->getNet()) {
+                    const double r_drv =
+                        netDriverRes(load_it->getNet(), si, sta::MinMax::max());
+                    total_d += r_drv * delta_c;
+                }
+                if (is_upstream_comb && out_slew > double(in_slew)) {
+                    total_d += 0.5 * (out_slew - double(in_slew));
+                }
+                return std::max(1e-12, total_d);
+            };
+
+            const auto hasExactZeroDamageHeadroom =
+                [&](odb::dbITerm* load_it, int tier, double cluster_cap,
+                    double cluster_hpwl_m, bool is_upstream_comb) -> bool {
+                if (!load_it || !tier_bufs[tier]) {
+                    return false;
+                }
+                const sta::Pin* sp = network->dbToSta(load_it);
+                if (!sp) {
+                    return false;
+                }
+                const double mult = is_upstream_comb ? 1.22 : 1.18;
+                const double pad_s = is_upstream_comb ? 12.0e-12 : 10.0e-12;
+                for (size_t si = 0; si < num_hold_scenes; ++si) {
+                    const double s_slk = double(sta->slack(
+                        sp, sta::RiseFallBoth::riseFall(),
+                        single_hold_scenes[si], sta::MinMax::max()));
+                    if (std::isnan(s_slk)) {
+                        return false;
+                    }
+                    if (!std::isfinite(s_slk)) {
+                        continue;
+                    }
+                    const double d_est = evalBufImpact(
+                        load_it, tier, si, sta::MinMax::max(), cluster_cap,
+                        cluster_hpwl_m, is_upstream_comb);
+                    if (s_slk <= mult * d_est + pad_s) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+
+            const auto hasPerSceneSetupHeadroom =
+                [&](const sta::Pin* pin) -> bool {
+                if (!pin) {
+                    return false;
+                }
+                odb::dbITerm* it = nullptr;
+                odb::dbBTerm* bt = nullptr;
+                odb::dbModITerm* mit = nullptr;
+                network->staToDb(pin, it, bt, mit);
+                if (it) {
+                    return hasExactZeroDamageHeadroom(
+                        it, /*tier=*/0, pinCap(it), 0.0, false);
+                }
+                for (size_t si = 0; si < num_hold_scenes; ++si) {
+                    const double s_slk = double(sta->slack(
+                        pin, sta::RiseFallBoth::riseFall(),
+                        single_hold_scenes[si], sta::MinMax::max()));
+                    if (std::isnan(s_slk) ||
+                        s_slk <= 1.85 * tier_cache[0].intr_max[si]) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+
+            // Fast multi-round Setup-safe batch zero-displacement hold engine:
+            //   1) Exact per-pin NLDM loaded delay (live slew + load + wire +
+            //      upstream ΔC*R_drv) via LibertyCell::sceneCell(sc, mm).
+            //   2) Delay-matched narrow-first 4-tier buffer selection so small
+            //      and medium violations slide into narrow whitespace gaps.
+            //   3) Upstream Short-Branch Isolation: for shared-endpoint FFs
+            //      (e.g. DFFE enable/reset merge gates where a long setup path
+            //      converges with a short hold path), redirect hold buffers
+            //      onto upstream short-branch input pin(s) for 0.000 ps setup
+            //      damage to the critical path.
+            //   4) Exact sibling cap-delta guard + cluster loaded-delay
+            //      re-verification + 96.8% physical utilization ceiling.
+            if (!preplace && pin_hold_buf && use_inc_abacus) {
+                const double dbu =
+                    std::max(1.0, double(block->getDbUnitsPerMicron()));
+                const int max_cluster_hpwl = static_cast<int>(25.0 * dbu);
+                const std::unordered_set<odb::dbInst*> excl_inst_set(
+                    runtime.constraints.excluded_instances.begin(),
+                    runtime.constraints.excluded_instances.end());
+                unsigned total_batch_bufs = 0;
+                unsigned total_mid_bufs = 0;
+                unsigned total_small_bufs = 0;
+                unsigned total_tight_bufs = 0;
+                unsigned total_upstream_isolated = 0;
+                unsigned rounds_run = 0;
+                auto isClockAnyMode = [&](odb::dbNet* n) {
+                    if (!n) {
+                        return false;
+                    }
+                    if (n->getSigType() == odb::dbSigType::CLOCK) {
+                        return true;
+                    }
+                    auto* sn = network->dbToSta(n);
+                    for (sta::Mode* m : sta->modes()) {
+                        if (sta->isClock(sn, m)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                for (unsigned round = 0; round < 12u; ++round) {
+                    sta->ensureGraph();
+                    hold_graph = sta->graph();
+                    std::vector<double> cur_hold_wns(num_hold_scenes, 0.0);
+                    std::vector<double> cur_hold_tns(num_hold_scenes, 0.0);
+                    std::vector<double> cur_setup_wns(num_hold_scenes, 0.0);
+                    std::vector<bool> tns_over(num_hold_scenes, false);
+                    std::vector<bool> wns_over(num_hold_scenes, false);
+                    std::vector<double> ep_target(num_hold_scenes,
+                                                  hold_margin_s);
+                    bool any_scene_needs_fix = false;
+                    for (size_t si = 0; si < num_hold_scenes; ++si) {
+                        sta::Scene* sc = hold_scenes[si];
+                        if (!sc) {
+                            continue;
+                        }
+                        sta::Slack hw = 0.0f;
+                        sta::Slack sw = 0.0f;
+                        sta::Vertex* ignored = nullptr;
+                        sta->worstSlack(sc, sta::MinMax::min(), hw, ignored);
+                        sta->worstSlack(sc, sta::MinMax::max(), sw, ignored);
+                        const double ht = double(
+                            sta->totalNegativeSlack(sc, sta::MinMax::min()));
+                        cur_hold_wns[si] = std::isfinite(double(hw))
+                                               ? double(hw)
+                                               : 0.0;
+                        cur_hold_tns[si] = std::isfinite(ht) ? ht : 0.0;
+                        cur_setup_wns[si] =
+                            std::isfinite(double(sw))
+                                ? std::min(0.0, double(sw))
+                                : 0.0;
+                        tns_over[si] =
+                            (-cur_hold_tns[si]) > kHoldTnsSafeTargetS;
+                        wns_over[si] =
+                            cur_hold_wns[si] < (hold_margin_s - 1e-13);
+                        ep_target[si] =
+                            tns_over[si] ? strict_hold_margin_s : hold_margin_s;
+                        if (tns_over[si] || wns_over[si]) {
+                            any_scene_needs_fix = true;
+                        }
+                    }
+                    if (!any_scene_needs_fix) {
+                        break;
+                    }
+
+                    const double cur_round_util =
+                        computePhysicalRowUtilization(block).util;
+                    // minHoldFix(t) is the loaded NLDM min delay of 1 buffer
+                    // of tier t (with local wire cap only; actual post-route RC
+                    // adds ~15-25% more hold delay). At >=85% density, prefer
+                    // narrower tiers up to 1.25x/1.30x so dense designs avoid
+                    // inserting wide delay cells that trigger congestion/DRC.
+                    const double small_mult =
+                        (cur_round_util >= 0.85) ? 1.25 : 1.15;
+                    const double mid_mult =
+                        (cur_round_util >= 0.85) ? 1.30 : 1.15;
+
+                    // Exact sibling cap-delta guard: ensures replacing a load
+                    // pin (or cluster) with a buffer never slows down a tight
+                    // sibling on the same driver net.
+                    const auto siblingSafeForBuf =
+                        [&](odb::dbNet* net,
+                            const std::unordered_set<odb::dbITerm*>& skip_set,
+                            int tier, double removed_cap) -> bool {
+                        if (!net || !tier_bufs[tier]) {
+                            return false;
+                        }
+                        bool any_pos_dc = false;
+                        std::vector<double> d_sib_sc(num_hold_scenes, 0.0);
+                        for (size_t si = 0; si < num_hold_scenes; ++si) {
+                            if (scene_w_setup[si] <= 0.0) {
+                                continue;
+                            }
+                            const double dc =
+                                tier_cache[tier].cin_max[si] - removed_cap;
+                            if (dc > 0.0) {
+                                const double rd = netDriverRes(
+                                    net, si, sta::MinMax::max());
+                                d_sib_sc[si] = rd * dc;
+                                if (d_sib_sc[si] > 0.5e-12) {
+                                    any_pos_dc = true;
+                                }
+                            }
+                        }
+                        if (!any_pos_dc) {
+                            return true;
+                        }
+                        const auto checkSibPin = [&](const sta::Pin* sp) -> bool {
+                            if (!sp) {
+                                return true;
+                            }
+                            for (size_t si = 0; si < num_hold_scenes; ++si) {
+                                if (scene_w_setup[si] <= 0.0 ||
+                                    d_sib_sc[si] <= 0.5e-12) {
+                                    continue;
+                                }
+                                const double ss = double(sta->slack(
+                                    sp, sta::RiseFallBoth::riseFall(),
+                                    single_hold_scenes[si], sta::MinMax::max()));
+                                if (!std::isfinite(ss)) {
+                                    continue;
+                                }
+                                const double wns_floor =
+                                    cur_setup_wns[si] + 10.0e-12;
+                                if (ss > 0.0) {
+                                    if (ss - d_sib_sc[si] <= 2.0e-12) {
+                                        return false;
+                                    }
+                                } else {
+                                    if (d_sib_sc[si] > 1.5e-12 ||
+                                        ss - d_sib_sc[si] <= wns_floor) {
+                                        return false;
+                                    }
+                                }
+                            }
+                            return true;
+                        };
+                        for (auto* it : net->getITerms()) {
+                            if (!it || skip_set.contains(it) ||
+                                it->getIoType() == odb::dbIoType::OUTPUT) {
+                                continue;
+                            }
+                            if (!checkSibPin(network->dbToSta(it))) {
+                                return false;
+                            }
+                        }
+                        for (auto* bt : net->getBTerms()) {
+                            if (!bt ||
+                                bt->getIoType() == odb::dbIoType::INPUT) {
+                                continue;
+                            }
+                            if (!checkSibPin(network->dbToSta(bt))) {
+                                return false;
+                            }
+                        }
+                        return true;
+                    };
+
+                    // Pick the delay-matched narrow-first Zone-1 safe tier for
+                    // a single pin using exact NLDM loaded delay.
+                    const auto pickZone1Tier =
+                        [&](odb::dbITerm* load_it, double worst_h_viol,
+                            bool is_upstream_comb) -> int {
+                        const double pcap = pinCap(load_it);
+                        std::array<bool, kNumHoldTiers> fit{false, false, false,
+                                                            false};
+                        for (int t = 0; t < kNumHoldTiers; ++t) {
+                            if (tier_bufs[t] &&
+                                hasExactZeroDamageHeadroom(load_it, t, pcap,
+                                                           0.0,
+                                                           is_upstream_comb)) {
+                                fit[t] = true;
+                            }
+                        }
+                        auto minHoldFix = [&](int t) -> double {
+                            double m = std::numeric_limits<double>::infinity();
+                            for (size_t si = 0; si < num_hold_scenes; ++si) {
+                                m = std::min(
+                                    m, evalBufImpact(load_it, t, si,
+                                                     sta::MinMax::min(), pcap,
+                                                     0.0, is_upstream_comb));
+                            }
+                            return m;
+                        };
+                        if (fit[2] && worst_h_viol > 0.0) {
+                            const double md = minHoldFix(2);
+                            if (std::isfinite(md) &&
+                                worst_h_viol <= small_mult * md) {
+                                return 2;
+                            }
+                        }
+                        if (fit[1] && worst_h_viol > 0.0) {
+                            const double md = minHoldFix(1);
+                            if (std::isfinite(md) &&
+                                worst_h_viol <= mid_mult * md) {
+                                return 1;
+                            }
+                        }
+                        for (int t = 0; t < kNumHoldTiers; ++t) {
+                            if (fit[t]) {
+                                return t;
+                            }
+                        }
+                        return -1;
+                    };
+
+                    // Upstream Short-Branch Isolation (Branch Cut):
+                    // Walk 1..3 hops upstream through single-output comb merge
+                    // gates (e.g. DFFE enable/reset MUXes) to isolate
+                    // hold-violating short inputs that have ample Setup
+                    // headroom across all scenes -> fixes Hold with 0.000 ps
+                    // Setup damage to the long critical path.
+                    std::function<bool(
+                        odb::dbITerm*, const std::vector<bool>&, double,
+                        unsigned, unsigned, std::unordered_set<odb::dbInst*>&,
+                        std::vector<std::pair<odb::dbITerm*, int>>&)>
+                        tryFindSafeUpstreamCut =
+                            [&](odb::dbITerm* cur_load,
+                                const std::vector<bool>& ep_needs_sc,
+                                double worst_h_viol, unsigned depth,
+                                unsigned max_cut,
+                                std::unordered_set<odb::dbInst*>& visited_g,
+                                std::vector<std::pair<odb::dbITerm*, int>>&
+                                    out_cut) -> bool {
+                        if (depth > 3u || out_cut.size() >= max_cut ||
+                            !cur_load || !cur_load->getNet()) {
+                            return false;
+                        }
+                        odb::dbNet* net = cur_load->getNet();
+                        if (net->isDoNotTouch() || net->isSpecial() ||
+                            net->getSigType() != odb::dbSigType::SIGNAL ||
+                            isClockAnyMode(net)) {
+                            return false;
+                        }
+                        odb::dbITerm* drv_it = nullptr;
+                        unsigned drv_cnt = 0;
+                        unsigned load_cnt = 0;
+                        for (auto* it : net->getITerms()) {
+                            if (it->getIoType() == odb::dbIoType::OUTPUT) {
+                                drv_it = it;
+                                ++drv_cnt;
+                            } else if (it->getIoType() ==
+                                       odb::dbIoType::INPUT) {
+                                ++load_cnt;
+                            }
+                        }
+                        for (auto* bt : net->getBTerms()) {
+                            if (bt->getIoType() == odb::dbIoType::OUTPUT) {
+                                ++load_cnt;
+                            } else if (bt->getIoType() ==
+                                       odb::dbIoType::INPUT) {
+                                return false;
+                            }
+                        }
+                        if (drv_cnt != 1u || !drv_it || !drv_it->getInst() ||
+                            load_cnt > 4u) {
+                            return false;
+                        }
+                        odb::dbInst* drv_inst = drv_it->getInst();
+                        if (drv_inst->isFixed() || drv_inst->isDoNotTouch() ||
+                            excl_inst_set.contains(drv_inst) ||
+                            !visited_g.insert(drv_inst).second) {
+                            return false;
+                        }
+                        auto* m = drv_inst->getMaster();
+                        if (!m || !m->isCore()) {
+                            return false;
+                        }
+                        auto* lc = network->libertyCell(network->dbToSta(m));
+                        if (!lc || lc->hasSequentials() || lc->isMacro() ||
+                            lc->isPad()) {
+                            return false;
+                        }
+                        unsigned inst_out_cnt = 0;
+                        std::vector<odb::dbITerm*> viol_inputs;
+                        for (auto* in_it : drv_inst->getITerms()) {
+                            if (in_it->getIoType() == odb::dbIoType::OUTPUT) {
+                                ++inst_out_cnt;
+                                continue;
+                            }
+                            if (in_it->getIoType() != odb::dbIoType::INPUT ||
+                                !in_it->getNet() ||
+                                in_it->getModNet() != nullptr) {
+                                continue;
+                            }
+                            const sta::Pin* isp = network->dbToSta(in_it);
+                            if (!isp) {
+                                continue;
+                            }
+                            bool in_viol = false;
+                            for (size_t si = 0; si < num_hold_scenes; ++si) {
+                                if (!ep_needs_sc[si]) {
+                                    continue;
+                                }
+                                const double ih = double(sta->slack(
+                                    isp, sta::RiseFallBoth::riseFall(),
+                                    single_hold_scenes[si], sta::MinMax::min()));
+                                if (std::isfinite(ih) &&
+                                    ih < ep_target[si] + 2.0e-12) {
+                                    in_viol = true;
+                                    break;
+                                }
+                            }
+                            if (in_viol) {
+                                viol_inputs.push_back(in_it);
+                            }
+                        }
+                        if (inst_out_cnt != 1u || viol_inputs.empty() ||
+                            viol_inputs.size() > max_cut) {
+                            return false;
+                        }
+                        for (odb::dbITerm* in_it : viol_inputs) {
+                            odb::dbNet* in_net = in_it->getNet();
+                            if (!in_net || in_net->isDoNotTouch() ||
+                                in_net->isSpecial() ||
+                                in_net->getSigType() !=
+                                    odb::dbSigType::SIGNAL ||
+                                isClockAnyMode(in_net)) {
+                                return false;
+                            }
+                            const int t = pickZone1Tier(
+                                in_it, worst_h_viol, /*is_upstream_comb=*/true);
+                            if (t >= 0) {
+                                std::unordered_set<odb::dbITerm*> sk{in_it};
+                                int chosen_t = -1;
+                                for (int ct = t; ct < kNumHoldTiers; ++ct) {
+                                    if (!tier_bufs[ct]) {
+                                        continue;
+                                    }
+                                    if (ct != t &&
+                                        !hasExactZeroDamageHeadroom(
+                                            in_it, ct, pinCap(in_it), 0.0,
+                                            true)) {
+                                        continue;
+                                    }
+                                    if (siblingSafeForBuf(in_net, sk, ct,
+                                                          pinCap(in_it))) {
+                                        chosen_t = ct;
+                                        break;
+                                    }
+                                }
+                                if (chosen_t >= 0) {
+                                    out_cut.emplace_back(in_it, chosen_t);
+                                    if (out_cut.size() > max_cut) {
+                                        return false;
+                                    }
+                                    continue;
+                                }
+                            }
+                            if (depth < 3u) {
+                                if (!tryFindSafeUpstreamCut(
+                                        in_it, ep_needs_sc, worst_h_viol,
+                                        depth + 1u, max_cut, visited_g,
+                                        out_cut)) {
+                                    return false;
+                                }
+                            } else {
+                                return false;
+                            }
+                        }
+                        return !out_cut.empty() && out_cut.size() <= max_cut;
+                    };
+
+                    std::array<
+                        std::unordered_map<odb::dbNet*,
+                                           std::vector<odb::dbITerm*>>,
+                        kNumHoldTiers>
+                        net_groups_by_tier;
+                    std::vector<std::pair<odb::dbITerm*, int>> upstream_plans;
+                    std::vector<double> ep_h(num_hold_scenes, 0.0);
+                    std::vector<bool> ep_needs_sc(num_hold_scenes, false);
+                    std::unordered_set<odb::dbITerm*> seen_pins;
+
+                    for (sta::Vertex* ep : sta->endpoints()) {
+                        if (!ep || !ep->pin()) {
+                            continue;
+                        }
+                        bool needs_ep = false;
+                        double worst_h_viol = 0.0;
+                        for (size_t si = 0; si < num_hold_scenes; ++si) {
+                            const double hs = double(sta->slack(
+                                ep->pin(), sta::RiseFallBoth::riseFall(),
+                                single_hold_scenes[si], sta::MinMax::min()));
+                            ep_h[si] = hs;
+                            ep_needs_sc[si] =
+                                (std::isfinite(hs) && hs < ep_target[si]);
+                            if (ep_needs_sc[si]) {
+                                needs_ep = true;
+                                worst_h_viol = std::max(
+                                    worst_h_viol, ep_target[si] - hs);
+                            }
+                        }
+                        if (!needs_ep) {
+                            continue;
+                        }
+                        odb::dbITerm* iterm = nullptr;
+                        odb::dbBTerm* bterm = nullptr;
+                        odb::dbModITerm* moditerm = nullptr;
+                        network->staToDb(ep->pin(), iterm, bterm, moditerm);
+                        if (!iterm || !iterm->getNet() || !iterm->getInst() ||
+                            iterm->getIoType() != odb::dbIoType::INPUT ||
+                            iterm->getModNet() != nullptr) {
+                            continue;
+                        }
+                        auto* net = iterm->getNet();
+                        if (net->isDoNotTouch() || net->isSpecial() ||
+                            net->getSigType() != odb::dbSigType::SIGNAL ||
+                            isClockAnyMode(net)) {
+                            continue;
+                        }
+                        if (!seen_pins.insert(iterm).second) {
+                            continue;
+                        }
+                        // Zone 1 at endpoint D (zero setup damage across all
+                        // scenes using exact NLDM loaded delay). Keeping safe
+                        // endpoints here preserves multi-load clustering and
+                        // avoids splitting shared nets on dense designs.
+                        const int tier = pickZone1Tier(
+                            iterm, worst_h_viol, /*is_upstream_comb=*/false);
+                        if (tier >= 0) {
+                            net_groups_by_tier[tier][net].push_back(iterm);
+                            continue;
+                        }
+                        // Endpoint D is genuinely setup-tight: try Upstream
+                        // Short-Branch Isolation for 0.000 ps Setup damage on
+                        // the long path converging at this FF. On ultra-dense
+                        // chips (>=90% util), limit to 1-for-1 cuts so area
+                        // never expands into routing congestion.
+                        {
+                            const unsigned up_max_cut =
+                                (cur_round_util >= 0.90) ? 1u : 3u;
+                            std::unordered_set<odb::dbInst*> visited_g;
+                            std::vector<std::pair<odb::dbITerm*, int>> cut;
+                            if (tryFindSafeUpstreamCut(iterm, ep_needs_sc,
+                                                       worst_h_viol, 1u,
+                                                       up_max_cut, visited_g,
+                                                       cut)) {
+                                for (const auto& [up_it, up_t] : cut) {
+                                    if (seen_pins.insert(up_it).second) {
+                                        upstream_plans.emplace_back(up_it,
+                                                                    up_t);
+                                    }
+                                }
+                                ++total_upstream_isolated;
+                                continue;
+                            }
+                        }
+                        // Do not sacrifice Setup WNS for Hold via speculative
+                        // tradeoff insertion.
+                    }
+
+                    struct PlannedCluster {
+                        odb::dbNet* net = nullptr;
+                        odb::dbMaster* master = nullptr;
+                        int tier = 0;
+                        std::vector<odb::dbITerm*> loads;
+                        int x = 0;
+                        int y = 0;
+                    };
+                    std::vector<PlannedCluster> plans;
+                    plans.reserve(seen_pins.size());
+                    // 1) Enqueue upstream short-branch isolated plans (1-load
+                    //    placed right next to the combinational merge gate).
+                    std::sort(upstream_plans.begin(), upstream_plans.end(),
+                              [](const auto& a, const auto& b) {
+                                  return a.first->getInst()->getId() <
+                                         b.first->getInst()->getId();
+                              });
+                    for (const auto& [up_it, up_t] : upstream_plans) {
+                        int ux = 0, uy = 0;
+                        up_it->getInst()->getLocation(ux, uy);
+                        plans.push_back({up_it->getNet(), tier_bufs[up_t], up_t,
+                                         {up_it}, ux, uy});
+                    }
+                    // 2) Cluster Zone-1 endpoint pins while re-verifying exact
+                    //    loaded setup delay & sibling cap inside every cluster!
+                    for (int tier = 0; tier < kNumHoldTiers; ++tier) {
+                        auto& net_groups = net_groups_by_tier[tier];
+                        if (net_groups.empty() || !tier_bufs[tier]) {
+                            continue;
+                        }
+                        const double tier_max_cap = tier_max_caps[tier];
+                        std::vector<odb::dbNet*> ordered_nets;
+                        ordered_nets.reserve(net_groups.size());
+                        for (const auto& [n, _] : net_groups) {
+                            ordered_nets.push_back(n);
+                        }
+                        std::sort(ordered_nets.begin(), ordered_nets.end(),
+                                  [](odb::dbNet* a, odb::dbNet* b) {
+                                      return a->getId() < b->getId();
+                                  });
+                        for (odb::dbNet* net : ordered_nets) {
+                            auto& loads = net_groups[net];
+                            std::sort(loads.begin(), loads.end(),
+                                      [](odb::dbITerm* a, odb::dbITerm* b) {
+                                          int ax = 0, ay = 0, bx = 0, by = 0;
+                                          a->getInst()->getLocation(ax, ay);
+                                          b->getInst()->getLocation(bx, by);
+                                          if (ax != bx) {
+                                              return ax < bx;
+                                          }
+                                          if (ay != by) {
+                                              return ay < by;
+                                          }
+                                          return a->getInst()->getId() <
+                                                 b->getInst()->getId();
+                                      });
+                            std::vector<bool> used(loads.size(), false);
+                            for (size_t i = 0; i < loads.size(); ++i) {
+                                if (used[i]) {
+                                    continue;
+                                }
+                                used[i] = true;
+                                int lx = 0, ly = 0;
+                                loads[i]->getInst()->getLocation(lx, ly);
+                                int min_x = lx, max_x = lx, min_y = ly,
+                                    max_y = ly;
+                                double c_cap = pinCap(loads[i]);
+                                std::vector<odb::dbITerm*> cluster{loads[i]};
+                                for (size_t j = i + 1;
+                                     j < loads.size() && cluster.size() < 8u;
+                                     ++j) {
+                                    if (used[j]) {
+                                        continue;
+                                    }
+                                    int jx = 0, jy = 0;
+                                    loads[j]->getInst()->getLocation(jx, jy);
+                                    const int n_min_x = std::min(min_x, jx);
+                                    const int n_max_x = std::max(max_x, jx);
+                                    const int n_min_y = std::min(min_y, jy);
+                                    const int n_max_y = std::max(max_y, jy);
+                                    const int n_hpwl =
+                                        (n_max_x - n_min_x) +
+                                        (n_max_y - n_min_y);
+                                    const double j_cap = pinCap(loads[j]);
+                                    const double n_cap = c_cap + j_cap;
+                                    if (n_hpwl > max_cluster_hpwl ||
+                                        n_cap > tier_max_cap) {
+                                        continue;
+                                    }
+                                    const double n_hpwl_m =
+                                        (double(n_hpwl) / dbu) * 1e-6;
+                                    bool cluster_safe =
+                                        hasExactZeroDamageHeadroom(
+                                            loads[j], tier, n_cap, n_hpwl_m,
+                                            false);
+                                    if (cluster_safe) {
+                                        for (auto* cl : cluster) {
+                                            if (!hasExactZeroDamageHeadroom(
+                                                    cl, tier, n_cap, n_hpwl_m,
+                                                    false)) {
+                                                cluster_safe = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (!cluster_safe) {
+                                        continue;
+                                    }
+                                    used[j] = true;
+                                    min_x = n_min_x;
+                                    max_x = n_max_x;
+                                    min_y = n_min_y;
+                                    max_y = n_max_y;
+                                    c_cap = n_cap;
+                                    cluster.push_back(loads[j]);
+                                }
+                                std::unordered_set<odb::dbITerm*> cl_set(
+                                    cluster.begin(), cluster.end());
+                                int eff_tier = tier;
+                                odb::dbMaster* eff_master = tier_bufs[tier];
+                                if (!siblingSafeForBuf(net, cl_set, tier,
+                                                       c_cap)) {
+                                    bool demoted = false;
+                                    const double cl_hpwl_m =
+                                        (double((max_x - min_x) +
+                                                (max_y - min_y)) /
+                                         dbu) *
+                                        1e-6;
+                                    for (int dt = tier + 1; dt < kNumHoldTiers;
+                                         ++dt) {
+                                        if (!tier_bufs[dt] ||
+                                            c_cap > tier_max_caps[dt]) {
+                                            continue;
+                                        }
+                                        if (!siblingSafeForBuf(net, cl_set, dt,
+                                                               c_cap)) {
+                                            continue;
+                                        }
+                                        bool dt_ok = true;
+                                        for (auto* cl : cluster) {
+                                            if (!hasExactZeroDamageHeadroom(
+                                                    cl, dt, c_cap, cl_hpwl_m,
+                                                    false)) {
+                                                dt_ok = false;
+                                                break;
+                                            }
+                                        }
+                                        if (dt_ok) {
+                                            eff_tier = dt;
+                                            eff_master = tier_bufs[dt];
+                                            demoted = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!demoted) {
+                                        continue;
+                                    }
+                                }
+                                int64_t sx = 0, sy = 0;
+                                for (auto* cl : cluster) {
+                                    int cx = 0, cy = 0;
+                                    cl->getInst()->getLocation(cx, cy);
+                                    sx += cx;
+                                    sy += cy;
+                                }
+                                const int n_cl =
+                                    static_cast<int>(cluster.size());
+                                plans.push_back(
+                                    {net, eff_master, eff_tier,
+                                     std::move(cluster),
+                                     static_cast<int>(sx / n_cl),
+                                     static_cast<int>(sy / n_cl)});
+                            }
+                        }
+                    }
+
+                    if (plans.empty()) {
+                        break;
+                    }
+                    const PhysicalUtilization round_phys =
+                        computePhysicalRowUtilization(block);
+                    double batch_free_area = std::max(
+                        0.0, 0.968 * round_phys.placeable_area_dbu2 -
+                                 round_phys.movable_area_dbu2);
+                    if (batch_free_area <= 0.0) {
+                        spdlog::info(
+                            "hold: batch zero-disp pre-pass reached physical "
+                            "utilization ceiling ({:.1f}% >= 96.8%); stopping",
+                            100.0 * round_phys.util);
+                        break;
+                    }
+                    snapshot_before_pass();
+                    unsigned round_ins = 0;
+                    for (const auto& pl : plans) {
+                        const double buf_area =
+                            double(pl.master->getWidth()) *
+                            double(pl.master->getHeight());
+                        if (buf_area > batch_free_area) {
+                            continue;
+                        }
+                        BufferInsertionOptions bopt;
+                        bopt.location = BufferLocation{pl.x, pl.y};
+                        bopt.buffer_name_prefix = "hold_b";
+                        bopt.net_name_prefix = "hold_b_net";
+                        bool ok = false;
+                        if (pl.loads.size() == 1u) {
+                            ok = static_cast<bool>(
+                                OpenDbBufferInserter::insertBufferBeforeLoad(
+                                    pl.loads.front(), pl.master, bopt));
+                        } else {
+                            std::vector<odb::dbObject*> obj_loads;
+                            obj_loads.reserve(pl.loads.size());
+                            for (auto* it : pl.loads) {
+                                obj_loads.push_back(it);
+                            }
+                            ok = static_cast<bool>(
+                                OpenDbBufferInserter::insertBufferBeforeLoads(
+                                    pl.net, obj_loads, pl.master, bopt));
+                        }
+                        if (ok) {
+                            batch_free_area =
+                                std::max(0.0, batch_free_area - buf_area);
+                            ++round_ins;
+                            if (pl.tier == 1) {
+                                ++total_mid_bufs;
+                            } else if (pl.tier == 2) {
+                                ++total_small_bufs;
+                            } else if (pl.tier == 3) {
+                                ++total_tight_bufs;
+                            }
+                        }
+                    }
+                    if (round_ins == 0u) {
+                        break;
+                    }
+                    total_batch_bufs += round_ins;
+                    ++rounds_run;
+                    session.reconnectSupplies();
+                    hold_place_and_refresh();
+                    if (!use_inc_abacus) {
+                        break;
+                    }
+                }
+                if (total_batch_bufs > 0u) {
+                    const unsigned total_t0_bufs =
+                        total_batch_bufs - total_mid_bufs - total_small_bufs -
+                        total_tight_bufs;
+                    spdlog::info(
+                        "hold: batch zero-disp pre-pass inserted +{} buffers "
+                        "({}={} + {}={} + {}={} + {}={} [upstream_isolated={}]) "
+                        "in {} round(s); hold WNS={:.3f}ns TNS={:.3f}ns "
+                        "setup WNS={:.4f}ns TNS={:.2f}ns",
+                        total_batch_bufs, pin_hold_buf->getName(),
+                        total_t0_bufs,
+                        mid_hold_buf ? mid_hold_buf->getName() : "none",
+                        total_mid_bufs,
+                        small_hold_buf ? small_hold_buf->getName() : "none",
+                        total_small_bufs,
+                        trade_buf ? trade_buf->getName() : "none",
+                        total_tight_bufs, total_upstream_isolated, rounds_run,
+                        double(sta->worstSlack(sta::MinMax::min())) * 1e9,
+                        double(sta->totalNegativeSlack(sta::MinMax::min())) *
+                            1e9,
+                        double(sta->worstSlack(sta::MinMax::max())) * 1e9,
+                        double(sta->totalNegativeSlack(sta::MinMax::max())) *
+                            1e9);
+                }
+            }
+
             runOrdHold(session, options.repair.hold, hold_place_and_refresh,
                        snapshot_before_pass);
+
+            // Pin-isolated hold cleanup for multi-mode / scan endpoints (e.g.,
+            // scan SI pins sharing a functional setup-critical QN driver) that
+            // OpenROAD repair_timing -hold skipped to protect sibling setup
+            // paths: insert minimum-Cin delay buffers strictly before each
+            // remaining hold-violating load pin with positive setup slack.
+            if (!preplace && pin_hold_buf) {
+                {
+                    unsigned total_pin_bufs = 0;
+                    for (unsigned round = 0; round < 4u; ++round) {
+                        sta->ensureGraph();
+                        hold_graph = sta->graph();
+                        std::vector<odb::dbITerm*> target_pins;
+                        std::unordered_set<odb::dbITerm*> seen_pins;
+                        for (sta::Vertex* ep : sta->endpoints()) {
+                            if (!ep || !ep->pin()) {
+                                continue;
+                            }
+                            const double h_slk = double(sta->slack(
+                                ep->pin(), sta::RiseFallBoth::riseFall(),
+                                sta->scenes(), sta::MinMax::min()));
+                            if (!std::isfinite(h_slk) ||
+                                h_slk >= hold_margin_s) {
+                                continue;
+                            }
+                            if (!hasPerSceneSetupHeadroom(ep->pin())) {
+                                continue;
+                            }
+                            odb::dbITerm* iterm = nullptr;
+                            odb::dbBTerm* bterm = nullptr;
+                            odb::dbModITerm* moditerm = nullptr;
+                            network->staToDb(ep->pin(), iterm, bterm, moditerm);
+                            if (!iterm || !iterm->getNet() ||
+                                !iterm->getInst() ||
+                                iterm->getIoType() != odb::dbIoType::INPUT) {
+                                continue;
+                            }
+                            auto* net = iterm->getNet();
+                            if (net->isDoNotTouch() || net->isSpecial() ||
+                                net->getSigType().isSupply() ||
+                                sta->isClock(network->dbToSta(net),
+                                             sta->cmdMode())) {
+                                continue;
+                            }
+                            if (seen_pins.insert(iterm).second) {
+                                target_pins.push_back(iterm);
+                            }
+                        }
+                        if (target_pins.empty()) {
+                            break;
+                        }
+                        const PhysicalUtilization pin_phys =
+                            computePhysicalRowUtilization(block);
+                        double pin_free_area = std::max(
+                            0.0, 0.970 * pin_phys.placeable_area_dbu2 -
+                                     pin_phys.movable_area_dbu2);
+                        if (pin_free_area <= 0.0) {
+                            break;
+                        }
+                        const double pin_buf_area =
+                            double(pin_hold_buf->getWidth()) *
+                            double(pin_hold_buf->getHeight());
+                        snapshot_before_pass();
+                        unsigned round_ins = 0;
+                        for (auto* load_it : target_pins) {
+                            if (pin_buf_area > pin_free_area) {
+                                break;
+                            }
+                            int lx = 0, ly = 0;
+                            load_it->getInst()->getLocation(lx, ly);
+                            BufferInsertionOptions bopt;
+                            bopt.location = BufferLocation{lx, ly};
+                            bopt.buffer_name_prefix = "hold_pin";
+                            bopt.net_name_prefix = "hold_pin_net";
+                            auto ins =
+                                OpenDbBufferInserter::insertBufferBeforeLoad(
+                                    load_it, pin_hold_buf, bopt);
+                            if (ins) {
+                                pin_free_area =
+                                    std::max(0.0, pin_free_area - pin_buf_area);
+                                ++round_ins;
+                            }
+                        }
+                        if (round_ins == 0u) {
+                            break;
+                        }
+                        total_pin_bufs += round_ins;
+                        session.reconnectSupplies();
+                        hold_place_and_refresh();
+                    }
+                    if (total_pin_bufs > 0u) {
+                        spdlog::info(
+                            "hold: pin-isolated cleanup inserted +{} {} "
+                            "buffers on setup-safe hold endpoints",
+                            total_pin_bufs, pin_hold_buf->getName());
+                    }
+                }
+            }
+            if (!preplace && session.hasSeededGlobalRouting()) {
+                (void)runZeroDispSameFootprintPolish(
+                    session, hold_margin_s,
+                    runtime.constraints.excluded_instances);
+            }
             break;
         }
         case Stage::Preplace:
@@ -2180,13 +3953,17 @@ class ApplicationFlow {
             break;
         }
         case Stage::Midplace: {
-            // Mid-placement physical HFN tree rebuild + DRV + sensitivity sizing
-            // using real placement RC on an unlegalized coarse-GP layout (no
+            // Mid-placement flow on an unlegalized coarse-GP layout (no
             // legalization or check_placement so cells keep GP coordinates and
-            // newly inserted tree buffers stay at spatial cluster centroids).
-            // After the initial HFN+sizing pass exposes true logic-topology
-            // bottlenecks, diagnostic-gated ABC critical-cone resynthesis runs
-            // when needed, followed by a clean HFN+sizing pass for Phase-2 GP.
+            // newly inserted tree buffers stay at spatial cluster centroids):
+            //   1. Spatial HFN tree rebuild + utilization-gated DRV repair
+            //      (skipped when physical row utilization >= 85% to preserve
+            //      CTS headroom) + utilization-capped sensitivity sizing, so
+            //      resyn diagnostics see clean gate delays without bloating
+            //      already-dense floorplans.
+            //   2. Diagnostic-gated ABC critical-cone resynthesis.
+            //   3. If resyn commits, strip stale buffers and re-run the same
+            //      utilization-gated HFN + DRV + sizing pass for Phase-2 GP.
             // Protect bidirectional INOUT port nets from unidirectional buffering.
             std::vector<std::pair<odb::dbNet*, bool>> saved_inout_dt;
             auto* resizer = session.design().getResizer();
@@ -2212,31 +3989,27 @@ class ApplicationFlow {
             if (!clocks.empty()) {
                 session.command({"unset_propagated_clock", clocks});
             }
-            auto computeCoreUtil = [&]() -> double {
-                const odb::Rect core = block->getCoreArea();
-                const double core_area = static_cast<double>(core.dx()) *
-                                         static_cast<double>(core.dy());
-                if (core_area <= 0.0) {
-                    return 0.0;
-                }
-                double cell_area = 0.0;
-                for (odb::dbInst* inst : block->getInsts()) {
-                    odb::dbMaster* m = inst->getMaster();
-                    if (!m || !m->isCore() || m->isFiller() ||
-                        m->getType() == odb::dbMasterType::CORE_TIEHIGH ||
-                        m->getType() == odb::dbMasterType::CORE_TIELOW) {
-                        continue;
-                    }
-                    cell_area += static_cast<double>(m->getWidth()) *
-                                 static_cast<double>(m->getHeight());
-                }
-                return cell_area / core_area;
-            };
+            constexpr double kMidplaceOrdDesignMaxUtil = 0.85;
             auto runMidplacePass = [&]() {
                 buildMidplaceSpatialHfnTrees();
                 refresh();
-                runOrdDesign(session, options.repair.ord, refresh);
-                const double cur_util = computeCoreUtil();
+                const double pre_ord_util =
+                    computePhysicalRowUtilization(block).util;
+                if (pre_ord_util < kMidplaceOrdDesignMaxUtil) {
+                    spdlog::info(
+                        "midplace: running repair_design "
+                        "(phys_util={:.1f}% < {:.1f}% cap)",
+                        pre_ord_util * 100.0, kMidplaceOrdDesignMaxUtil * 100.0);
+                    runOrdDesign(session, options.repair.ord, refresh,
+                                 kMidplaceOrdDesignMaxUtil);
+                } else {
+                    spdlog::info(
+                        "midplace: skipping repair_design at high physical "
+                        "utilization ({:.1f}% >= {:.1f}%) to preserve CTS headroom",
+                        pre_ord_util * 100.0, kMidplaceOrdDesignMaxUtil * 100.0);
+                }
+                const double cur_util =
+                    computePhysicalRowUtilization(block).util;
                 SensitivitySetupOptions sens_options;
                 sens_options.common = options.repair.common;
                 sens_options.common.allow_sequential_resize = true;
@@ -2284,8 +4057,10 @@ class ApplicationFlow {
                 sta->maxSlewViolationCount() +
                 sta->maxCapacitanceViolationCount() +
                 sta->fanoutViolationCount(sta::MinMax::max(), sta->modes());
-            if (residual_drv > 0) {
-                runOrdDesign(session, options.repair.ord, refresh);
+            const double final_util = computePhysicalRowUtilization(block).util;
+            if (residual_drv > 0 && final_util < kMidplaceOrdDesignMaxUtil) {
+                runOrdDesign(session, options.repair.ord, refresh,
+                             kMidplaceOrdDesignMaxUtil);
             }
             for (const auto& [dnet, prev] : saved_inout_dt) {
                 dnet->setDoNotTouch(prev);

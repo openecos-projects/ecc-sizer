@@ -10,6 +10,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "db_sta/dbSta.hh"
 #include "ord/Design.h"
@@ -59,14 +60,16 @@ bool isResizerBudgetError(const std::exception& exc) {
 }
 } // namespace
 
-double applyResizerPhysicalUtilLimit(DesignSession& session,
-                                     double target_phys_util) {
+ResizerUtilLimit applyResizerPhysicalUtilLimit(DesignSession& session,
+                                               double target_phys_util) {
+    ResizerUtilLimit out;
     auto* block = session.block();
     auto* resizer = session.design().getResizer();
     if (!block || !resizer || target_phys_util <= 0.0) {
-        return 0.0;
+        return out;
     }
     const PhysicalUtilization phys = computePhysicalRowUtilization(block);
+    out.phys_util = phys.util;
     const double free_budget_dbu2 = std::max(
         0.0, target_phys_util * phys.placeable_area_dbu2 - phys.movable_area_dbu2);
     const double dbu_per_um =
@@ -78,21 +81,39 @@ double applyResizerPhysicalUtilLimit(DesignSession& session,
     const double core_area_m2 = resizer->coreArea();
     if (core_area_m2 > 0.0) {
         const double cur_rsz_area_m2 = cur_rsz_util * core_area_m2;
-        const double rsz_max_util =
-            std::max(1e-6, (cur_rsz_area_m2 + free_budget_m2) / core_area_m2);
+        const double rsz_max_util = std::clamp(
+            (cur_rsz_area_m2 + free_budget_m2) / core_area_m2, 1e-4, 1.0);
         resizer->setMaxUtilization(rsz_max_util);
+        out.rsz_max_util_pct = rsz_max_util * 100.0;
     }
-    return phys.util;
+    return out;
 }
 
 void runOrdDesign(DesignSession& session, const OrdFlowSettings& settings,
-                  const std::function<void()>& place_and_refresh) {
+                  const std::function<void()>& place_and_refresh,
+                  double target_phys_util) {
     settings.validate();
     session.prepareForOpenRoadRepair();
-    (void)applyResizerPhysicalUtilLimit(session, /*target_phys_util=*/0.970);
+    const ResizerUtilLimit limit =
+        applyResizerPhysicalUtilLimit(session, target_phys_util);
+    if (limit.phys_util >= target_phys_util) {
+        spdlog::warn("repair_design skipped: physical utilization {:.1f}% >= "
+                     "{:.1f}% cap",
+                     100.0 * limit.phys_util, 100.0 * target_phys_util);
+        return;
+    }
     try {
-        session.command({"repair_design", "-slew_margin", formatMargin(settings.slew_margin),
-                         "-cap_margin", formatMargin(settings.cap_margin), "-verbose"});
+        if (limit.rsz_max_util_pct > 0.0) {
+            session.command({"repair_design", "-slew_margin",
+                             formatMargin(settings.slew_margin), "-cap_margin",
+                             formatMargin(settings.cap_margin),
+                             "-max_utilization",
+                             formatMargin(limit.rsz_max_util_pct), "-verbose"});
+        } else {
+            session.command({"repair_design", "-slew_margin",
+                             formatMargin(settings.slew_margin), "-cap_margin",
+                             formatMargin(settings.cap_margin), "-verbose"});
+        }
     } catch (const std::exception& exc) {
         if (isResizerBudgetError(exc)) {
             spdlog::warn("repair_design stopped on utilization/buffer limit ({}); "
@@ -112,10 +133,20 @@ void runOrdSetup(DesignSession& session, const OrdFlowSettings& settings,
                  const std::function<void()>& place_and_refresh) {
     settings.validate();
     session.prepareForOpenRoadRepair();
-    (void)applyResizerPhysicalUtilLimit(session, /*target_phys_util=*/0.970);
+    const ResizerUtilLimit limit =
+        applyResizerPhysicalUtilLimit(session, /*target_phys_util=*/0.970);
     try {
-        session.command({"repair_timing", "-setup", "-setup_margin",
-                         formatMargin(settings.setup_margin), "-skip_pin_swap", "-verbose"});
+        if (limit.rsz_max_util_pct > 0.0) {
+            session.command({"repair_timing", "-setup", "-setup_margin",
+                             formatMargin(settings.setup_margin),
+                             "-max_utilization",
+                             formatMargin(limit.rsz_max_util_pct),
+                             "-skip_pin_swap", "-verbose"});
+        } else {
+            session.command({"repair_timing", "-setup", "-setup_margin",
+                             formatMargin(settings.setup_margin),
+                             "-skip_pin_swap", "-verbose"});
+        }
     } catch (const std::exception& exc) {
         if (isResizerBudgetError(exc)) {
             spdlog::warn("repair_timing -setup stopped on utilization/buffer limit ({}); "
@@ -142,12 +173,19 @@ void runOrdHold(DesignSession& session, const HoldRepairSettings& settings,
             before_pass();
         }
         session.prepareForOpenRoadRepair();
-        const double phys_util =
+        const ResizerUtilLimit limit =
             applyResizerPhysicalUtilLimit(session, /*target_phys_util=*/0.970);
         bool budget_reached = false;
         try {
-            session.command({"repair_timing", "-hold", "-hold_margin", margin,
-                             "-skip_pin_swap", "-verbose"});
+            if (limit.rsz_max_util_pct > 0.0) {
+                session.command({"repair_timing", "-hold", "-hold_margin",
+                                 margin, "-max_utilization",
+                                 formatMargin(limit.rsz_max_util_pct),
+                                 "-skip_pin_swap", "-verbose"});
+            } else {
+                session.command({"repair_timing", "-hold", "-hold_margin",
+                                 margin, "-skip_pin_swap", "-verbose"});
+            }
         } catch (const std::exception& exc) {
             if (isResizerBudgetError(exc)) {
                 // OpenROAD raises RSZ-0060 (max buffer count) or RSZ-0050 (max
@@ -156,7 +194,7 @@ void runOrdHold(DesignSession& session, const HoldRepairSettings& settings,
                 spdlog::warn("Hold pass {} stopped on budget limit ({}, "
                              "start_phys_util={:.1f}%); keeping inserted hold "
                              "buffers and legalizing",
-                             pass + 1, exc.what(), 100.0 * phys_util);
+                             pass + 1, exc.what(), 100.0 * limit.phys_util);
                 budget_reached = true;
             } else {
                 throw;

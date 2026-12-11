@@ -9,15 +9,24 @@
 namespace ecc {
 class DesignSession;
 
-// Set OpenROAD Resizer::max_area_ so that physical movable row utilization
-// does not exceed target_phys_util (e.g. 0.97). Returns current physical util.
-double applyResizerPhysicalUtilLimit(DesignSession& session,
-                                     double target_phys_util);
+struct ResizerUtilLimit {
+    double phys_util = 0.0;
+    double rsz_max_util_pct = 0.0;
+};
+
+// Compute the OpenROAD Resizer utilization ceiling (as both fraction and
+// -max_utilization percentage in (0, 100]) corresponding to target_phys_util
+// on deduplicated physical placeable row area, and apply it to Resizer.
+ResizerUtilLimit applyResizerPhysicalUtilLimit(DesignSession& session,
+                                               double target_phys_util);
 
 // Run OpenROAD `repair_design -slew_margin <M> -cap_margin <M> -verbose`,
 // reconnect supplies, then legalize and refresh parasitics/STA.
+// Defaults to 0.945 physical row utilization ceiling to reserve headroom for
+// downstream setup/hold repair and routing.
 void runOrdDesign(DesignSession& session, const OrdFlowSettings& settings,
-                  const std::function<void()>& place_and_refresh);
+                  const std::function<void()>& place_and_refresh,
+                  double target_phys_util = 0.945);
 
 // Run OpenROAD `repair_timing -setup -setup_margin <M> -skip_pin_swap -verbose`,
 // reconnect supplies, then legalize and refresh parasitics/STA.

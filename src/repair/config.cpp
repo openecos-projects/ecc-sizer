@@ -255,6 +255,7 @@ static void visitSettings(Config& c, Visitor&& visit) {
     visit("common.actions", c.common.actions, 1.0);
     visit("common.load_downsize_slack_margin_ns", c.common.load_downsize_slack_margin,
           1e9);
+    visit("common.whitespace_insert", c.common.whitespace_insert, 1.0);
     visit("drv.max_load_downsizes_per_pass", c.drv.max_load_downsizes_per_pass, 1.0);
     visit("drv.max_passes", c.drv.max_passes, 1.0);
     visit("drv.max_inserted_buffers", c.drv.max_inserted_buffers, 1.0);
@@ -316,6 +317,7 @@ static void visitSettings(Config& c, Visitor&& visit) {
     visit("ord.cap_margin", c.ord.cap_margin, 1.0);
     visit("ord.setup_margin", c.ord.setup_margin, 1.0);
     visit("hold.margin", c.hold.margin, 1.0);
+    visit("hold.deadband", c.hold.deadband, 1.0);
     visit("hold.useful_skew", c.hold.useful_skew, 1.0);
     visit("resyn.enable", c.resyn.enable, 1.0);
     visit("resyn.force", c.resyn.force, 1.0);
@@ -445,6 +447,7 @@ void OrdFlowSettings::validate() const {
 }
 void HoldRepairSettings::validate() const {
     require(std::isfinite(margin) && margin >= 0, "hold.margin >= 0");
+    require(std::isfinite(deadband) && deadband >= 0, "hold.deadband >= 0");
 }
 void SetupRepairOptions::validate() const {
     common.validate();
