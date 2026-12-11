@@ -1424,6 +1424,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         // real time (<0.2 ms/batch) BEFORE incremental GR runs, eliminating the
         // end-of-pass full-chip Abacus displacement cliff!
         IncrementalAbacus inc_abacus;
+        inc_abacus.setPreferZeroDispInsert(options.common.whitespace_insert);
         struct ScopedAbacusTx {
             IncrementalAbacus* ab = nullptr;
             bool open = false;
@@ -6141,8 +6142,14 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             zcfg.roi_cutoff = 0.012 * double(d_std);
             zcfg.min_gain = std::max(options.min_improvement, 0.012f * d_std);
             zcfg.zero_displacement_only = true;
-            zcfg.batch_limit = large_design ? 192u : 96u;
-            zcfg.max_driver_probes = large_design ? 4096u : 2048u;
+            zcfg.batch_limit =
+                large_design
+                    ? std::clamp<unsigned>(movable_insts / 120u, 192u, 1024u)
+                    : 96u;
+            zcfg.max_driver_probes =
+                large_design
+                    ? std::clamp<unsigned>(movable_insts / 8u, 4096u, 16384u)
+                    : 2048u;
 
             for (unsigned p = 0;
                  p < 10u && raw_wns < 0.0f && trialsAvailable(); ++p) {

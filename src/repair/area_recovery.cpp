@@ -3,6 +3,7 @@
 #include "repair/area_recovery.h"
 
 #include "actions/netlist.h"
+#include "actions/placement.h"
 #include "algorithms/cell_candidates.h"
 #include "repair/setup_ops.h"
 
@@ -10,6 +11,7 @@
 #include "db_sta/dbSta.hh"
 #include "odb/db.h"
 #include "spdlog/spdlog.h"
+#include "sta/Clock.hh"
 #include "sta/Graph.hh"
 #include "sta/Liberty.hh"
 #include "sta/Mode.hh"
@@ -1005,7 +1007,37 @@ AreaRecoveryResult AreaRecoveryRepairer::run(
                 buildNetMaps(net_to_state, inst_outputs, inst_order);
 
                 std::vector<DownsizeCandidate> r_cands;
-                const float slack_floor = std::max(0.0f, options.slack_floor);
+                const double ar_phys_util =
+                    computePhysicalRowUtilization(block).util;
+                double min_clk_period_s = 20.0 * double(d_std);
+                {
+                    double mc = std::numeric_limits<double>::infinity();
+                    for (sta::Mode* m : sta->modes()) {
+                        if (!m || !m->sdc()) {
+                            continue;
+                        }
+                        for (sta::Clock* clk : m->sdc()->clocks()) {
+                            if (!clk || clk->isVirtual()) {
+                                continue;
+                            }
+                            const double p = double(clk->period());
+                            if (std::isfinite(p) && p > 0.0) {
+                                mc = std::min(mc, p);
+                            }
+                        }
+                    }
+                    if (std::isfinite(mc) && mc > 0.0) {
+                        min_clk_period_s = mc;
+                    }
+                }
+                // On high-density designs (>=85% physical util), keep a 10%
+                // clock-period buffer above 0 slack so post-route RC detours
+                // never turn downsized near-critical gates into setup bombs.
+                const float slack_floor = std::max(
+                    std::max(0.0f, options.slack_floor),
+                    (ar_phys_util >= 0.85)
+                        ? float(0.10 * min_clk_period_s)
+                        : 0.0f);
 
                 for (odb::dbInst* inst : inst_order) {
                     auto* orig_cell = network->libertyCell(inst);
@@ -1321,6 +1353,30 @@ AreaRecoveryResult AreaRecoveryRepairer::run(
                                 std::max(0.0f, dn - orig_delays[k]);
                             const float ds_out =
                                 std::max(0.0f, sn - orig_slews[k]);
+                            // Anti-detour weak-driver guard on dense dies:
+                            // never downsize a near-critical (<25% T) gate
+                            // driving significant load into a much higher
+                            // output-resistance master whose 1.6x post-route
+                            // detour RC stage delay would exceed 8% of clock.
+                            if (ar_phys_util >= 0.80 &&
+                                double(min_slack) < 0.25 * min_clk_period_s) {
+                                const CellModel om_k =
+                                    analysis.driverModel(*os);
+                                const double orig_r =
+                                    om_k.output
+                                        ? double(om_k.output->driveResistance())
+                                        : 0.0;
+                                const double cand_r =
+                                    em.output
+                                        ? double(em.output->driveResistance())
+                                        : 0.0;
+                                if (orig_r > 0.0 && cand_r > 1.5 * orig_r &&
+                                    cand_r * (1.6 * double(os->capacitance)) >
+                                        0.08 * min_clk_period_s) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
                             // Never pollute slew into a tight/negative merge gate,
                             // and avoid single-step slew cliffs (> 2*d_std).
                             if (out_feeds_neg_merge[k] && ds_out > 1e-12f) {

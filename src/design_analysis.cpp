@@ -102,7 +102,8 @@ DesignAnalysis::DesignAnalysis(odb::dbBlock* block, sta::dbSta* sta,
                     input = port;
                     ++inputs;
                 } else if (term->getIoType() == odb::dbIoType::OUTPUT) {
-                    if (port->tristateEnable()) {
+                    if (port->tristateEnable() ||
+                        (!sequential && !port->function())) {
                         invalid = true;
                         break;
                     }
@@ -112,8 +113,7 @@ DesignAnalysis::DesignAnalysis(odb::dbBlock* block, sta::dbSta* sta,
                     invalid = true;
                 }
             }
-            if (invalid || inputs == 0 || (sequential ? outputs == 0 : outputs != 1) ||
-                (!sequential && (!output->function() || output->tristateEnable()))) {
+            if (invalid || inputs == 0 || outputs == 0) {
                 continue;
             }
             float cap = 0;
@@ -126,7 +126,7 @@ DesignAnalysis::DesignAnalysis(odb::dbBlock* block, sta::dbSta* sta,
                 cap = kInf;
             }
             cells_.push_back({master, cell, nullptr, output, area(master), cap});
-            if (!sequential && cell->isBuffer() && inputs == 1) {
+            if (!sequential && cell->isBuffer() && inputs == 1 && outputs == 1) {
                 buffers_.push_back({master, cell, input, output, area(master), cap});
             }
         }

@@ -48,7 +48,9 @@
 #include "spdlog/sinks/stdout_color_sinks.h"
 #include "spdlog/spdlog.h"
 #include <fmt/ranges.h>
+#include "sta/Clock.hh"
 #include "sta/Graph.hh"
+#include "sta/GraphDelayCalc.hh"
 #include "sta/Liberty.hh"
 #include "sta/Mode.hh"
 #include "sta/Scene.hh"
@@ -1388,6 +1390,8 @@ class ApplicationFlow {
                 options.inputs.global_routing && !session.hasExtractedParasitics();
             const bool was_gr_clean = session.isGrClean();
             IncrementalAbacus fwd_abacus;
+            fwd_abacus.setPreferZeroDispInsert(
+                options.repair.common.whitespace_insert);
             std::unordered_map<uint32_t, odb::dbMaster*> orig_masters;
             const bool use_inc_abacus =
                 gr_mode && was_gr_clean && !preplace &&
@@ -1608,6 +1612,10 @@ class ApplicationFlow {
                                      cone_runtime);
             last_cone_opt_legalized_ = cone_result.final_legalized;
             last_cone_opt_pad_sites_ = cone_result.final_legalized_pad_sites;
+            if (cone_result.final_legalized && options.inputs.global_routing &&
+                !session.hasExtractedParasitics()) {
+                session.markGrClean();
+            }
             report("cone-opt", cone_result);
             break;
         }
@@ -1638,6 +1646,8 @@ class ApplicationFlow {
             rec_opts.common = options.repair.common;
             rec_opts.recover_vt_leakage = true;
             IncrementalAbacus rec_ab;
+            rec_ab.setPreferZeroDispInsert(
+                options.repair.common.whitespace_insert);
             const bool ab_ok = rec_ab.init(
                 block, runtime.constraints.excluded_instances,
                 options.dp_padding);
@@ -1692,6 +1702,8 @@ class ApplicationFlow {
             const float wns_before = float(sta->worstSlack(sta::MinMax::max()));
 
             IncrementalAbacus ord_abacus;
+            ord_abacus.setPreferZeroDispInsert(
+                options.repair.common.whitespace_insert);
             std::unordered_map<uint32_t, std::pair<std::string, int>> pre_insts;
             const bool use_inc_abacus =
                 gr_mode && !preplace &&
@@ -1924,6 +1936,416 @@ class ApplicationFlow {
                             100.0 * post_ar_phys.util);
                         if (use_inc_abacus) {
                             placement_known_legal = hold_abacus.verifyLegal();
+                        }
+                    }
+                }
+
+                // Pre-hold Anti-Detour Fragile-Driver 1-Step Upsize:
+                // On near-critical paths (<14% clock period), weak minimum-drive
+                // cells with high output resistance can suffer severe stage
+                // delay blowups once detailed routing adds detour capacitance.
+                // Upsize only the highest-detour-risk weak drivers by 1 compact
+                // step within a strict <=0.8% area / 94.5% physical util budget
+                // BEFORE hold buffering (so hold pass cleans any fast-path side
+                // effects automatically).
+                const PhysicalUtilization ad_phys =
+                    computePhysicalRowUtilization(block);
+                if (use_inc_abacus && ad_phys.util < 0.945 &&
+                    ad_phys.placeable_area_dbu2 > 0.0) {
+                    auto* ad_netw = sta->getDbNetwork();
+                    auto* ad_rsz = session.design().getResizer();
+                    sta::Scene* setup_sc = sta->findScene("typ");
+                    if (!setup_sc && !sta->scenes().empty()) {
+                        setup_sc = sta->scenes().front();
+                    }
+                    double ad_clk_s = 1.0e-9;
+                    {
+                        double mc = std::numeric_limits<double>::infinity();
+                        for (sta::Mode* m : sta->modes()) {
+                            if (!m || !m->sdc()) {
+                                continue;
+                            }
+                            for (sta::Clock* clk : m->sdc()->clocks()) {
+                                if (!clk || clk->isVirtual()) {
+                                    continue;
+                                }
+                                const double p = double(clk->period());
+                                if (std::isfinite(p) && p > 0.0) {
+                                    mc = std::min(mc, p);
+                                }
+                            }
+                        }
+                        if (std::isfinite(mc) && mc > 0.0) {
+                            ad_clk_s = mc;
+                        }
+                    }
+                    if (ad_netw && setup_sc) {
+                        sta::SceneSeq setup_scs{setup_sc};
+                        const sta::Pvt* ad_pvt =
+                            setup_sc->sdc()
+                                ? setup_sc->sdc()->operatingConditions(
+                                      sta::MinMax::max())
+                                : nullptr;
+                        sta::LibertyLibrarySeq eq_libs;
+                        for (auto* lib :
+                             setup_sc->libertyLibraries(sta::MinMax::max())) {
+                            if (lib) {
+                                eq_libs.push_back(lib);
+                            }
+                        }
+                        if (!eq_libs.empty()) {
+                            sta->makeEquivCells(&eq_libs, nullptr);
+                        }
+                        auto evalArc = [&](sta::LibertyCell* lc,
+                                           const char* in_n, const char* out_n,
+                                           float in_sl, float load_c,
+                                           double& d_out) -> bool {
+                            if (!lc || !in_n || !out_n) {
+                                return false;
+                            }
+                            auto* sc_lc =
+                                lc->sceneCell(setup_sc, sta::MinMax::max());
+                            if (!sc_lc) {
+                                sc_lc = lc;
+                            }
+                            auto* ip = sc_lc->findLibertyPort(in_n);
+                            auto* op = sc_lc->findLibertyPort(out_n);
+                            if (!ip || !op) {
+                                return false;
+                            }
+                            double worst_d = 0.0;
+                            int cnt = 0;
+                            for (auto* aset : sc_lc->timingArcSets(ip, op)) {
+                                if (!aset) {
+                                    continue;
+                                }
+                                for (auto* arc : aset->arcs()) {
+                                    auto* model = dynamic_cast<
+                                        const sta::GateTimingModel*>(
+                                        arc->model());
+                                    if (!model) {
+                                        continue;
+                                    }
+                                    float d = 0.0f, s = 0.0f;
+                                    model->gateDelay(ad_pvt, in_sl, load_c, d,
+                                                     s);
+                                    if (std::isfinite(d) && d > 0.0f) {
+                                        worst_d = std::max(worst_d, double(d));
+                                        ++cnt;
+                                    }
+                                }
+                            }
+                            if (cnt == 0) {
+                                return false;
+                            }
+                            d_out = worst_d;
+                            return true;
+                        };
+                        auto compatPins = [](odb::dbMaster* a,
+                                             odb::dbMaster* b) -> bool {
+                            if (!a || !b || !b->isCore() ||
+                                a->getSite() != b->getSite() ||
+                                a->getHeight() != b->getHeight()) {
+                                return false;
+                            }
+                            unsigned na = 0, nb = 0;
+                            for (auto* mt : a->getMTerms()) {
+                                if (mt->getSigType().isSupply()) {
+                                    continue;
+                                }
+                                ++na;
+                                auto* bmt = b->findMTerm(mt->getConstName());
+                                if (!bmt ||
+                                    bmt->getIoType() != mt->getIoType()) {
+                                    return false;
+                                }
+                            }
+                            for (auto* mt : b->getMTerms()) {
+                                if (!mt->getSigType().isSupply()) {
+                                    ++nb;
+                                }
+                            }
+                            return na == nb && na > 0u;
+                        };
+                        const std::unordered_set<odb::dbInst*> ad_excl(
+                            runtime.constraints.excluded_instances.begin(),
+                            runtime.constraints.excluded_instances.end());
+                        sta->ensureGraph();
+                        auto* ad_graph = sta->graph();
+                        struct FragileCand {
+                            odb::dbInst* inst = nullptr;
+                            odb::dbMaster* master = nullptr;
+                            double detour_save = 0.0;
+                            double area_delta = 0.0;
+                            double worst_slk = 0.0;
+                        };
+                        std::vector<FragileCand> fcands;
+                        const double near_band = 0.14 * ad_clk_s;
+                        const double risk_thresh = 0.12 * ad_clk_s;
+                        for (auto* inst : block->getInsts()) {
+                            if (!inst || !inst->getMaster() ||
+                                inst->isFixed() || inst->isDoNotTouch() ||
+                                ad_excl.contains(inst) ||
+                                !inst->getMaster()->isCore()) {
+                                continue;
+                            }
+                            auto* lc = ad_netw->libertyCell(inst);
+                            if (!lc || lc->hasSequentials() ||
+                                lc->isClockGate()) {
+                                continue;
+                            }
+                            odb::dbITerm* crit_out = nullptr;
+                            double worst_slk =
+                                std::numeric_limits<double>::infinity();
+                            for (auto* it : inst->getITerms()) {
+                                if (!it || !it->getNet() ||
+                                    it->getIoType() != odb::dbIoType::OUTPUT) {
+                                    continue;
+                                }
+                                const sta::Pin* sp = ad_netw->dbToSta(it);
+                                if (!sp || sta->isClock(sp, sta->cmdMode())) {
+                                    continue;
+                                }
+                                const double sl = double(sta->slack(
+                                    sp, sta::RiseFallBoth::riseFall(),
+                                    setup_scs, sta::MinMax::max()));
+                                if (std::isfinite(sl) && sl < worst_slk) {
+                                    worst_slk = sl;
+                                    crit_out = it;
+                                }
+                            }
+                            if (!crit_out || !std::isfinite(worst_slk) ||
+                                worst_slk >= near_band) {
+                                continue;
+                            }
+                            odb::dbITerm* crit_in = nullptr;
+                            sta::Vertex* crit_in_v = nullptr;
+                            double worst_in_slk =
+                                std::numeric_limits<double>::infinity();
+                            for (auto* it : inst->getITerms()) {
+                                if (!it || !it->getNet() ||
+                                    it->getIoType() != odb::dbIoType::INPUT) {
+                                    continue;
+                                }
+                                const sta::Pin* sp = ad_netw->dbToSta(it);
+                                auto* iv =
+                                    sp ? ad_graph->pinLoadVertex(sp) : nullptr;
+                                if (!iv) {
+                                    continue;
+                                }
+                                const double sl = double(sta->slack(
+                                    sp, sta::RiseFallBoth::riseFall(),
+                                    setup_scs, sta::MinMax::max()));
+                                if (std::isfinite(sl) && sl < worst_in_slk) {
+                                    worst_in_slk = sl;
+                                    crit_in = it;
+                                    crit_in_v = iv;
+                                }
+                            }
+                            if (!crit_in || !crit_in_v) {
+                                continue;
+                            }
+                            const sta::Pin* sta_out =
+                                ad_netw->dbToSta(crit_out);
+                            const float out_cap =
+                                sta->graphDelayCalc()->loadCap(
+                                    sta_out, setup_sc, sta::MinMax::max());
+                            const float in_slew = sta::delayAsFloat(sta->slew(
+                                crit_in_v, sta::RiseFallBoth::riseFall(),
+                                setup_scs, sta::MinMax::max()));
+                            if (!std::isfinite(out_cap) || out_cap <= 0.0f ||
+                                !std::isfinite(in_slew) || in_slew < 0.0f) {
+                                continue;
+                            }
+                            const std::string in_n =
+                                crit_in->getMTerm()->getName();
+                            const std::string out_n =
+                                crit_out->getMTerm()->getName();
+                            const float detour_cap = 1.6f * out_cap;
+                            double orig_d = 0.0;
+                            if (!evalArc(lc, in_n.c_str(), out_n.c_str(),
+                                         in_slew, detour_cap, orig_d) ||
+                                orig_d < risk_thresh) {
+                                continue;
+                            }
+                            auto* orig_in_lp =
+                                lc->findLibertyPort(in_n.c_str());
+                            const double orig_cin =
+                                (orig_in_lp && orig_in_lp->capacitance() > 0.0f)
+                                    ? double(orig_in_lp->capacitance())
+                                    : 1e-15;
+                            auto* orig_m = inst->getMaster();
+                            const double orig_w = double(orig_m->getWidth());
+                            const double orig_a =
+                                orig_w * double(orig_m->getHeight());
+                            auto* eq_cells = sta->equivCells(lc);
+                            if (!eq_cells) {
+                                continue;
+                            }
+                            // Pick the narrowest equivalent master that cuts
+                            // detour-projected delay by >=25% with modest width
+                            // growth (<= 2.2x width and <= 2.5x input cap).
+                            odb::dbMaster* best_m = nullptr;
+                            double best_save = 0.0;
+                            double best_w = std::numeric_limits<double>::max();
+                            for (sta::LibertyCell* clc : *eq_cells) {
+                                if (!clc || clc == lc || clc->dontUse() ||
+                                    (ad_rsz && ad_rsz->dontUse(clc))) {
+                                    continue;
+                                }
+                                odb::dbMaster* cm = ad_netw->staToDb(clc);
+                                if (!cm || cm == orig_m ||
+                                    !compatPins(orig_m, cm) ||
+                                    double(cm->getWidth()) > 2.2 * orig_w) {
+                                    continue;
+                                }
+                                if (auto* cip =
+                                        clc->findLibertyPort(in_n.c_str())) {
+                                    if (double(cip->capacitance()) >
+                                        2.5 * orig_cin) {
+                                        continue;
+                                    }
+                                }
+                                double cd = 0.0;
+                                if (!evalArc(clc, in_n.c_str(), out_n.c_str(),
+                                             in_slew, detour_cap, cd)) {
+                                    continue;
+                                }
+                                if (cd > 0.75 * orig_d) {
+                                    continue;
+                                }
+                                const double save = orig_d - cd;
+                                const double cw = double(cm->getWidth());
+                                if (!best_m || cw < best_w ||
+                                    (cw == best_w && save > best_save)) {
+                                    best_m = cm;
+                                    best_save = save;
+                                    best_w = cw;
+                                }
+                            }
+                            if (best_m) {
+                                const double new_a =
+                                    double(best_m->getWidth()) *
+                                    double(best_m->getHeight());
+                                fcands.push_back(
+                                    {inst, best_m, best_save,
+                                     std::max(0.0, new_a - orig_a), worst_slk});
+                            }
+                        }
+                        if (!fcands.empty()) {
+                            std::sort(fcands.begin(), fcands.end(),
+                                      [](const FragileCand& a,
+                                         const FragileCand& b) {
+                                          if (a.detour_save != b.detour_save) {
+                                              return a.detour_save >
+                                                     b.detour_save;
+                                          }
+                                          return a.worst_slk < b.worst_slk;
+                                      });
+                            double area_budget = std::min(
+                                0.008 * ad_phys.placeable_area_dbu2,
+                                std::max(0.0, 0.945 * ad_phys.placeable_area_dbu2 -
+                                                  ad_phys.movable_area_dbu2));
+                            std::vector<FragileCand> chosen;
+                            for (const auto& fc : fcands) {
+                                if (chosen.size() >= 96u) {
+                                    break;
+                                }
+                                if (fc.area_delta > area_budget) {
+                                    continue;
+                                }
+                                area_budget -= fc.area_delta;
+                                chosen.push_back(fc);
+                            }
+                            if (!chosen.empty()) {
+                                sta::Slack wns_bef_s = 0.0f;
+                                sta::Vertex* wns_bef_v = nullptr;
+                                sta->worstSlack(setup_sc, sta::MinMax::max(),
+                                                wns_bef_s, wns_bef_v);
+                                const double wns_bef = double(wns_bef_s);
+                                std::vector<std::pair<odb::dbInst*, odb::dbMaster*>>
+                                    prev_masters;
+                                prev_masters.reserve(chosen.size());
+                                hold_abacus.beginTx();
+                                bool ad_ok = true;
+                                std::vector<odb::dbInst*> dirty_ad;
+                                for (const auto& fc : chosen) {
+                                    prev_masters.emplace_back(
+                                        fc.inst, fc.inst->getMaster());
+                                    fc.inst->swapMaster(fc.master);
+                                    dirty_ad.push_back(fc.inst);
+                                    if (fc.master->getWidth() !=
+                                        prev_masters.back().second->getWidth()) {
+                                        if (!hold_abacus.resizeCell(
+                                                fc.inst,
+                                                static_cast<int>(
+                                                    fc.master->getWidth()))) {
+                                            ad_ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                std::vector<odb::dbInst*> ad_moved;
+                                if (ad_ok) {
+                                    hold_abacus.applyPendingToDb(&ad_moved);
+                                    ad_ok = hold_abacus.verifyLegal();
+                                }
+                                if (ad_ok) {
+                                    try {
+                                        session.design()
+                                            .getOpendp()
+                                            ->checkPlacement(false);
+                                    } catch (const std::exception&) {
+                                        ad_ok = false;
+                                    }
+                                }
+                                if (ad_ok) {
+                                    if (gr_mode) {
+                                        dirty_ad.insert(dirty_ad.end(),
+                                                        ad_moved.begin(),
+                                                        ad_moved.end());
+                                        session
+                                            .markInstancesDirtyForIncrementalGr(
+                                                dirty_ad);
+                                    }
+                                    session.refresh();
+                                    if (gr_mode) {
+                                        session.markGrClean();
+                                    }
+                                    sta::Slack wns_aft_s = 0.0f;
+                                    sta::Vertex* wns_aft_v = nullptr;
+                                    sta->worstSlack(setup_sc,
+                                                    sta::MinMax::max(),
+                                                    wns_aft_s, wns_aft_v);
+                                    const double wns_aft = double(wns_aft_s);
+                                    if (std::isfinite(wns_bef) &&
+                                        std::isfinite(wns_aft) &&
+                                        wns_aft >= wns_bef - 10.0e-12) {
+                                        hold_abacus.commitTx();
+                                        placement_known_legal = true;
+                                        spdlog::info(
+                                            "hold: pre-hold anti-detour "
+                                            "upsized {} fragile weak drivers "
+                                            "(moved={}, setup WNS "
+                                            "{:.3f}->{:.3f}ns)",
+                                            chosen.size(), ad_moved.size(),
+                                            wns_bef * 1e9, wns_aft * 1e9);
+                                    } else {
+                                        ad_ok = false;
+                                    }
+                                }
+                                if (!ad_ok) {
+                                    for (auto it = prev_masters.rbegin();
+                                         it != prev_masters.rend(); ++it) {
+                                        it->first->swapMaster(it->second);
+                                    }
+                                    hold_abacus.rollbackTx();
+                                    session.refresh();
+                                    if (gr_mode) {
+                                        session.markGrClean();
+                                    }
+                                }
+                            }
                         }
                     }
                 }

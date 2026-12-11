@@ -343,10 +343,14 @@ std::vector<LoadDownsizeCandidate> LoadDownsizePlanner::candidates(
         // nets.
         const auto& output = *found->second;
         bool protected_net = false;
+        unsigned out_pins = 0;
         for (auto* pin : inst->getITerms()) {
             if (pin->getSigType() == odb::dbSigType::POWER ||
                 pin->getSigType() == odb::dbSigType::GROUND) {
                 continue;
+            }
+            if (pin->getIoType() == odb::dbIoType::OUTPUT) {
+                ++out_pins;
             }
             auto* net = pin->getNet();
             if (!net || pin->getIoType() == odb::dbIoType::INOUT ||
@@ -355,7 +359,7 @@ std::vector<LoadDownsizeCandidate> LoadDownsizePlanner::candidates(
                 protected_net = true;
             }
         }
-        if (protected_net) {
+        if (protected_net || out_pins != 1u) {
             continue;
         }
         const auto replacements = cells_->resize(output, true);
