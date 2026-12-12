@@ -8282,14 +8282,25 @@ std::vector<CloneGateMove> probeCloneGateMoves(
             int cy = int(std::llround((1.0 - alpha) * double(oy) +
                                       alpha * double(mean_y)));
             if (post_gr_focus && abacus && abacus->active()) {
+                const bool severe_clone_need =
+                    (drive_saturated || heavy_wire) && before_d >= 120e-12f;
+                const int search_rad =
+                    (high_chip_util && severe_clone_need)
+                        ? int(18.0 * dbu)
+                        : int(12.0 * dbu);
+                const double target_dens =
+                    (high_chip_util && severe_clone_need) ? 0.90 : 0.84;
+                const double max_local_dens =
+                    (high_chip_util && severe_clone_need) ? 0.965 : 0.92;
                 int sx = cx, sy = cy;
                 if (abacus->findLowDensityTarget(
                         cx, cy, orig_inst->getMaster()->getWidth(),
-                        int(12.0 * dbu), 0.84, sx, sy)) {
+                        search_rad, target_dens, sx, sy)) {
                     cx = sx;
                     cy = sy;
                 }
-                if (abacus->localDensityAt(cx, cy, int(6.0 * dbu), 2) > 0.91) {
+                if (abacus->localDensityAt(cx, cy, int(6.0 * dbu), 2) >
+                    max_local_dens) {
                     continue;
                 }
             }
@@ -8346,10 +8357,19 @@ std::vector<CloneGateMove> probeCloneGateMoves(
                         !heavy_wire && pair_area > 1.35 * orig_mod.area) {
                         continue;
                     }
-                    // On ultra-dense blocks (util > 76%), only permit strictly
-                    // area-neutral co-downsized splits (<=1.15x area, e.g.
-                    // X8->X4+X4 or X6->X3+X3) so dense rows never swell:
-                    if (high_chip_util && pair_area > 1.15 * orig_mod.area) {
+                    // On dense blocks (util > 76%), keep non-saturated splits
+                    // strictly area-neutral (<=1.15x) so rows never swell, but
+                    // allow drive-saturated / heavy-wire bottleneck gates
+                    // (e.g. overloaded high-stack cells already near max drive)
+                    // up to 1.75x pair area so ConeOpt can break 200-400ps
+                    // single-stage walls under area_limit & Abacus checks.
+                    const double dense_area_cap =
+                        ((drive_saturated || heavy_wire) &&
+                         before_d >= 120e-12f)
+                            ? 1.75
+                            : 1.15;
+                    if (high_chip_util &&
+                        pair_area > dense_area_cap * orig_mod.area) {
                         continue;
                     }
 

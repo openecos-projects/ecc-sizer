@@ -1806,17 +1806,49 @@ class ApplicationFlow {
                 sta->maxCapacitanceViolationCount() +
                 sta->fanoutViolationCount(sta::MinMax::max(), sta->modes());
             const float wns_after = float(sta->worstSlack(sta::MinMax::max()));
+            double ord_clk_period_s = 1.0e-9;
+            {
+                double min_p = std::numeric_limits<double>::infinity();
+                for (sta::Mode* m : sta->modes()) {
+                    if (!m || !m->sdc()) {
+                        continue;
+                    }
+                    for (sta::Clock* clk : m->sdc()->clocks()) {
+                        if (!clk || clk->isVirtual()) {
+                            continue;
+                        }
+                        const double p = double(clk->period());
+                        if (std::isfinite(p) && p > 0.0) {
+                            min_p = std::min(min_p, p);
+                        }
+                    }
+                }
+                if (std::isfinite(min_p) && min_p > 0.0) {
+                    ord_clk_period_s = min_p;
+                }
+            }
+            const bool major_drv_fix =
+                drv_before >= 10u && drv_after < drv_before &&
+                (drv_before - drv_after) >= 10u &&
+                (double(drv_before - drv_after) / double(drv_before) >= 0.25);
+            const float wns_tol =
+                major_drv_fix
+                    ? float(std::min(350e-12,
+                                     std::max(120e-12,
+                                              0.12 * ord_clk_period_s)))
+                    : 120e-12f;
             const bool sabotaged =
                 (drv_before == 0 &&
                  (drv_after > 0 || wns_after < wns_before - 20e-12f)) ||
                 (drv_after >= drv_before && wns_after < wns_before - 40e-12f) ||
-                (wns_after < wns_before - 120e-12f);
+                (wns_after < wns_before - wns_tol);
             if (sabotaged) {
                 spdlog::warn(
                     "ord-design degraded design (WNS {:.4f}->{:.4f}ns, "
-                    "DRV {}->{}); rolling back pre-cone-opt repair_design",
+                    "DRV {}->{}, tol={:.0f}ps); rolling back pre-cone-opt "
+                    "repair_design",
                     double(wns_before) * 1e9, double(wns_after) * 1e9,
-                    drv_before, drv_after);
+                    drv_before, drv_after, double(wns_tol) * 1e12);
                 if (gr_mode) {
                     session.suspendIncrementalGr();
                 }
@@ -1860,14 +1892,19 @@ class ApplicationFlow {
                 int y = 0;
             };
             std::unordered_map<uint32_t, HoldInstSnap> pre_insts;
+            const unsigned hold_pad =
+                (!preplace &&
+                 computePhysicalRowUtilization(block).util >= 0.75)
+                    ? 0u
+                    : options.dp_padding;
             IncrementalAbacus hold_abacus;
             hold_abacus.setPreferZeroDispInsert(
                 options.repair.common.whitespace_insert,
-                /*max_row_radius=*/20, /*max_l1_rows=*/28);
+                /*max_row_radius=*/8, /*max_l1_rows=*/12);
             bool use_inc_abacus =
                 !preplace &&
                 hold_abacus.init(block, runtime.constraints.excluded_instances,
-                                 options.dp_padding);
+                                 hold_pad);
 
             const double eff_hold_margin_ui = std::max(
                 0.0, options.repair.hold.margin - options.repair.hold.deadband);
@@ -1908,6 +1945,9 @@ class ApplicationFlow {
                     hold_ar_opts.max_overdrive_passes = 1u;
                     hold_ar_opts.max_resize_passes = 3u;
                     hold_ar_opts.max_unbuffer_passes = 0u;
+                    if (pre_hold_phys.util >= 0.88) {
+                        hold_ar_opts.drv_cushion = 0.72f;
+                    }
                     AreaRecoveryRuntime hold_ar_rt;
                     hold_ar_rt.base = runtime;
                     hold_ar_rt.abacus = use_inc_abacus ? &hold_abacus : nullptr;
@@ -2429,7 +2469,7 @@ class ApplicationFlow {
                         hold_protected_insts.push_back(inst);
                     }
                     if (hold_abacus.init(block, hold_protected_insts,
-                                         options.dp_padding)) {
+                                         hold_pad)) {
                         spdlog::info(
                             "hold: locked {} setup-critical instances "
                             "({:.1f}% of {} movable, slack <= {:.3f}ns) "
@@ -2442,7 +2482,7 @@ class ApplicationFlow {
                         hold_protected_insts =
                             runtime.constraints.excluded_instances;
                         use_inc_abacus = hold_abacus.init(
-                            block, hold_protected_insts, options.dp_padding);
+                            block, hold_protected_insts, hold_pad);
                     }
                 }
             }
@@ -2465,7 +2505,12 @@ class ApplicationFlow {
                 }
             };
 
-            auto hold_place_and_refresh = [&]() {
+            auto hold_place_and_refresh =
+                [&](EcoTransaction* tx_to_suspend = nullptr,
+                    bool* out_abacus_reinit = nullptr) -> bool {
+                if (out_abacus_reinit) {
+                    *out_abacus_reinit = false;
+                }
                 std::vector<odb::dbInst*> inserted;
                 std::vector<odb::dbInst*> resized;
                 std::vector<odb::dbInst*> moved_by_rsz;
@@ -2510,7 +2555,7 @@ class ApplicationFlow {
                     spdlog::info(
                         "hold: pass made 0 netlist/placement edits; skipping "
                         "legalization");
-                    return;
+                    return true;
                 }
 
                 bool inc_ok = false;
@@ -2595,6 +2640,9 @@ class ApplicationFlow {
                                         rok = false;
                                     }
                                 }
+                                if (rok && out_abacus_reinit) {
+                                    *out_abacus_reinit = true;
+                                }
                                 return rok;
                             }
                             hold_abacus.beginTx();
@@ -2648,12 +2696,13 @@ class ApplicationFlow {
                             hold_abacus.rollbackTx();
                             return false;
                         };
-                        ok = retryHoldAbacus(hold_abacus.rightPadSites(), 64,
-                                             80);
+                        ok = retryHoldAbacus(hold_abacus.rightPadSites(), 16,
+                                             24);
                         if (!ok && hold_abacus.rightPadSites() > 0) {
-                            ok = retryHoldAbacus(/*pad_sites=*/0, 64, 80);
+                            ok = retryHoldAbacus(/*pad_sites=*/0, 16, 24);
                         }
-                        hold_abacus.setPreferZeroDispInsert(true, 20, 28);
+                        hold_abacus.setPreferZeroDispInsert(
+                            options.repair.common.whitespace_insert, 8, 12);
                     }
                     if (ok) {
                         if (tx_open) {
@@ -2661,6 +2710,9 @@ class ApplicationFlow {
                         }
                         placement_known_legal = true;
                         inc_ok = true;
+                        if (tx_to_suspend && tx_to_suspend->active()) {
+                            tx_to_suspend->suspend();
+                        }
                         if (gr_mode) {
                             std::vector<odb::dbInst*> dirty_insts = moved_insts;
                             dirty_insts.insert(dirty_insts.end(),
@@ -2692,14 +2744,21 @@ class ApplicationFlow {
                 }
 
                 if (!inc_ok) {
+                    if (tx_to_suspend && tx_to_suspend->active()) {
+                        tx_to_suspend->suspend();
+                    }
                     placeAndFullRefresh();
                     placement_known_legal = true;
                     use_inc_abacus =
                         !preplace &&
                         hold_abacus.init(
                             block, hold_protected_insts,
-                            options.dp_padding);
+                            hold_pad);
+                    if (out_abacus_reinit) {
+                        *out_abacus_reinit = true;
+                    }
                 }
+                return inc_ok;
             };
 
             const double hold_margin_s =
@@ -3479,6 +3538,28 @@ class ApplicationFlow {
             if (!preplace && pin_hold_buf && use_inc_abacus) {
                 const double dbu =
                     std::max(1.0, double(block->getDbUnitsPerMicron()));
+                const double row_h_um =
+                    (!block->getRows().empty() &&
+                     block->getRows().begin()->getSite() &&
+                     block->getRows().begin()->getSite()->getHeight() > 0)
+                        ? double(block->getRows().begin()
+                                     ->getSite()
+                                     ->getHeight()) /
+                              dbu
+                        : 2.8;
+                const double max_hold_buf_disp_um =
+                    std::clamp(12.0 * row_h_um, 20.0, 40.0);
+                const double weak_hold_buf_disp_um =
+                    std::clamp(8.0 * row_h_um, 15.0, 26.0);
+                const size_t base_round_ins_cap = std::clamp<size_t>(
+                    std::max<size_t>(1, block->getInsts().size() / 15u), 200u,
+                    800u);
+                size_t round_ins_cap = base_round_ins_cap;
+                size_t plan_start_offset = 0u;
+                std::unordered_set<odb::dbITerm*> quarantined_hold_pins;
+                double orig_disp_cap_rows = 30.0;
+                unsigned round_rollbacks = 0u;
+                unsigned total_disp_skipped = 0u;
                 const int max_cluster_hpwl = static_cast<int>(25.0 * dbu);
                 const std::unordered_set<odb::dbInst*> excl_inst_set(
                     runtime.constraints.excluded_instances.begin(),
@@ -3504,7 +3585,7 @@ class ApplicationFlow {
                     }
                     return false;
                 };
-                for (unsigned round = 0; round < 12u; ++round) {
+                for (unsigned round = 0; round < 24u; ++round) {
                     sta->ensureGraph();
                     hold_graph = sta->graph();
                     std::vector<double> cur_hold_wns(num_hold_scenes, 0.0);
@@ -4126,13 +4207,79 @@ class ApplicationFlow {
                             100.0 * round_phys.util);
                         break;
                     }
+                    double setup_wns_pre =
+                        std::numeric_limits<double>::infinity();
+                    for (size_t si = 0; si < num_hold_scenes; ++si) {
+                        if (scene_w_setup[si] > 0.0 && hold_scenes[si]) {
+                            sta::Slack sw = 0.0f;
+                            sta::Vertex* ign = nullptr;
+                            sta->worstSlack(hold_scenes[si], sta::MinMax::max(),
+                                            sw, ign);
+                            if (std::isfinite(double(sw))) {
+                                setup_wns_pre =
+                                    std::min(setup_wns_pre, double(sw));
+                            }
+                        }
+                    }
+                    if (!std::isfinite(setup_wns_pre)) {
+                        setup_wns_pre =
+                            double(sta->worstSlack(sta::MinMax::max()));
+                    }
+                    sta->checkSlewsPreamble();
+                    sta->checkCapacitancesPreamble(sta->scenes());
+                    const unsigned slew_pre = sta->maxSlewViolationCount();
+                    const unsigned cap_pre =
+                        sta->maxCapacitanceViolationCount();
+
                     snapshot_before_pass();
+                    EcoTransaction round_tx(block);
+                    hold_abacus.beginTx();
                     unsigned round_ins = 0;
-                    for (const auto& pl : plans) {
+                    unsigned r_mid = 0, r_small = 0, r_tight = 0;
+                    std::vector<odb::dbITerm*> round_touched_pins;
+                    const size_t n_plans = plans.size();
+                    const size_t start_off =
+                        (n_plans > 0u) ? (plan_start_offset % n_plans) : 0u;
+                    for (size_t pi = 0; pi < n_plans; ++pi) {
+                        const auto& pl = plans[(start_off + pi) % n_plans];
+                        if (round_ins >= round_ins_cap) {
+                            break;
+                        }
+                        bool any_quarantined = false;
+                        for (auto* it : pl.loads) {
+                            if (quarantined_hold_pins.contains(it)) {
+                                any_quarantined = true;
+                                break;
+                            }
+                        }
+                        if (any_quarantined) {
+                            continue;
+                        }
                         const double buf_area =
                             double(pl.master->getWidth()) *
                             double(pl.master->getHeight());
                         if (buf_area > batch_free_area) {
+                            continue;
+                        }
+                        // Pre-check local placement distance so dense hotspots
+                        // never teleport weak hold buffers across the chip and
+                        // trigger max_slew / setup detours.
+                        const auto disp_est =
+                            hold_abacus.estimateInsertDisplacement(
+                                pl.x, pl.y,
+                                static_cast<int>(pl.master->getWidth()), dbu);
+                        const double tier_disp_lim =
+                            (pl.tier >= 2) ? weak_hold_buf_disp_um
+                                           : max_hold_buf_disp_um;
+                        const double snap_disp_um =
+                            (std::abs(disp_est.snapped_x_dbu - pl.x) +
+                             std::abs(disp_est.snapped_y_dbu - pl.y)) /
+                            dbu;
+                        if (!disp_est.feasible ||
+                            snap_disp_um > tier_disp_lim ||
+                            disp_est.orig_disp_delta_um >
+                                orig_disp_cap_rows * row_h_um) {
+                            ++total_disp_skipped;
                             continue;
                         }
                         BufferInsertionOptions bopt;
@@ -4158,33 +4305,130 @@ class ApplicationFlow {
                             batch_free_area =
                                 std::max(0.0, batch_free_area - buf_area);
                             ++round_ins;
+                            for (auto* it : pl.loads) {
+                                round_touched_pins.push_back(it);
+                            }
                             if (pl.tier == 1) {
-                                ++total_mid_bufs;
+                                ++r_mid;
                             } else if (pl.tier == 2) {
-                                ++total_small_bufs;
+                                ++r_small;
                             } else if (pl.tier == 3) {
-                                ++total_tight_bufs;
+                                ++r_tight;
                             }
                         }
                     }
                     if (round_ins == 0u) {
+                        round_tx.commit();
+                        hold_abacus.commitTx();
                         break;
                     }
-                    total_batch_bufs += round_ins;
-                    ++rounds_run;
                     session.reconnectSupplies();
-                    hold_place_and_refresh();
+                    bool abacus_reinit = false;
+                    const bool round_inc_ok =
+                        hold_place_and_refresh(&round_tx, &abacus_reinit);
+
+                    double setup_wns_post =
+                        std::numeric_limits<double>::infinity();
+                    for (size_t si = 0; si < num_hold_scenes; ++si) {
+                        if (scene_w_setup[si] > 0.0 && hold_scenes[si]) {
+                            sta::Slack sw = 0.0f;
+                            sta::Vertex* ign = nullptr;
+                            sta->worstSlack(hold_scenes[si], sta::MinMax::max(),
+                                            sw, ign);
+                            if (std::isfinite(double(sw))) {
+                                setup_wns_post =
+                                    std::min(setup_wns_post, double(sw));
+                            }
+                        }
+                    }
+                    if (!std::isfinite(setup_wns_post)) {
+                        setup_wns_post =
+                            double(sta->worstSlack(sta::MinMax::max()));
+                    }
+                    sta->checkSlewsPreamble();
+                    sta->checkCapacitancesPreamble(sta->scenes());
+                    const unsigned slew_post = sta->maxSlewViolationCount();
+                    const unsigned cap_post =
+                        sta->maxCapacitanceViolationCount();
+                    const double setup_guard =
+                        std::max(35e-12, 0.02 * ref_clk_period_s);
+                    const bool setup_damaged =
+                        std::isfinite(setup_wns_pre) &&
+                        std::isfinite(setup_wns_post) &&
+                        (setup_wns_post < setup_wns_pre - setup_guard);
+                    const bool drv_exploded =
+                        (slew_post >
+                         slew_pre + std::max<unsigned>(35u, slew_pre / 5u)) ||
+                        (cap_post >
+                         cap_pre + std::max<unsigned>(10u, cap_pre / 5u));
+                    if ((setup_damaged || drv_exploded) && round_inc_ok) {
+                        spdlog::warn(
+                            "hold: batch pre-pass round {} (+{} bufs) degraded "
+                            "setup/DRV (WNS {:.4f}->{:.4f}ns, slew {}->{}, cap "
+                            "{}->{}); rolling back round",
+                            round + 1, round_ins, setup_wns_pre * 1e9,
+                            setup_wns_post * 1e9, slew_pre, slew_post, cap_pre,
+                            cap_post);
+                        // Keep incremental GR live across undoEco (identical to
+                        // ConeOpt rollback) so seeded GR guides are never wiped
+                        // and only rolled-back nets are incrementally refreshed.
+                        round_tx.rollback();
+                        if (!abacus_reinit) {
+                            hold_abacus.rollbackTx();
+                        } else {
+                            use_inc_abacus = hold_abacus.init(
+                                block, hold_protected_insts, hold_pad);
+                        }
+                        session.refresh();
+                        if (gr_mode) {
+                            session.markGrClean();
+                        }
+                        ++round_rollbacks;
+                        if (round_ins <= 64u) {
+                            // Quarantine this small failing slice so a single
+                            // setup-sensitive pin cannot stall the remaining
+                            // thousands of clean hold endpoints.
+                            for (auto* it : round_touched_pins) {
+                                quarantined_hold_pins.insert(it);
+                            }
+                            round_ins_cap =
+                                std::min<size_t>(400u, base_round_ins_cap);
+                        } else {
+                            // Halve batch cap and rotate start offset so the
+                            // next trial skips past the failing leading slice.
+                            plan_start_offset += round_ins;
+                            round_ins_cap =
+                                std::max<size_t>(48u, round_ins_cap / 2u);
+                        }
+                        orig_disp_cap_rows =
+                            std::max(8.0, orig_disp_cap_rows * 0.75);
+                        if (round_rollbacks >= 8u || !use_inc_abacus) {
+                            break;
+                        }
+                        continue;
+                    }
+                    round_tx.commit();
+                    if (!abacus_reinit && round_inc_ok) {
+                        hold_abacus.commitTx();
+                    }
+                    plan_start_offset = 0u;
+                    total_batch_bufs += round_ins;
+                    total_mid_bufs += r_mid;
+                    total_small_bufs += r_small;
+                    total_tight_bufs += r_tight;
+                    ++rounds_run;
                     if (!use_inc_abacus) {
                         break;
                     }
                 }
-                if (total_batch_bufs > 0u) {
+                if (total_batch_bufs > 0u || total_disp_skipped > 0u) {
                     const unsigned total_t0_bufs =
                         total_batch_bufs - total_mid_bufs - total_small_bufs -
                         total_tight_bufs;
                     spdlog::info(
                         "hold: batch zero-disp pre-pass inserted +{} buffers "
-                        "({}={} + {}={} + {}={} + {}={} [upstream_isolated={}]) "
+                        "({}={} + {}={} + {}={} + {}={} [upstream_isolated={}, "
+                        "disp_skipped={}]) "
                         "in {} round(s); hold WNS={:.3f}ns TNS={:.3f}ns "
                         "setup WNS={:.4f}ns TNS={:.2f}ns",
                         total_batch_bufs, pin_hold_buf->getName(),
@@ -4194,7 +4438,8 @@ class ApplicationFlow {
                         small_hold_buf ? small_hold_buf->getName() : "none",
                         total_small_bufs,
                         trade_buf ? trade_buf->getName() : "none",
-                        total_tight_bufs, total_upstream_isolated, rounds_run,
+                        total_tight_bufs, total_upstream_isolated,
+                        total_disp_skipped, rounds_run,
                         double(sta->worstSlack(sta::MinMax::min())) * 1e9,
                         double(sta->totalNegativeSlack(sta::MinMax::min())) *
                             1e9,
@@ -4204,8 +4449,10 @@ class ApplicationFlow {
                 }
             }
 
-            runOrdHold(session, options.repair.hold, hold_place_and_refresh,
-                       snapshot_before_pass);
+            runOrdHold(
+                session, options.repair.hold,
+                [&]() { (void)hold_place_and_refresh(nullptr, nullptr); },
+                snapshot_before_pass);
 
             // Pin-isolated hold cleanup for multi-mode / scan endpoints (e.g.,
             // scan SI pins sharing a functional setup-critical QN driver) that
@@ -4294,7 +4541,7 @@ class ApplicationFlow {
                         }
                         total_pin_bufs += round_ins;
                         session.reconnectSupplies();
-                        hold_place_and_refresh();
+                        (void)hold_place_and_refresh(nullptr, nullptr);
                     }
                     if (total_pin_bufs > 0u) {
                         spdlog::info(

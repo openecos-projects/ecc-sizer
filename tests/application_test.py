@@ -2,6 +2,7 @@
 """Exercise the real CLI, OpenROAD loader, stage composition and ODB output."""
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -852,6 +853,92 @@ read_spef {{{spef}}}
         self.assertIn("incremental GR enabled", out_seeded)
         self.assertIn("drv finished", out_seeded)
         self.assertIn("setup finished", out_seeded)
+
+    def test_midplace_hfn_buffer_tree_preserves_connectivity(self):
+        # Build a high-fanout net with 260 normal sinks plus a cascade-HFN
+        # priority sink (driving 30 loads) to exercise multi-level spatial
+        # buffering and mixed priority/normal branch polarity invariance.
+        hfn_v = self.work / "hfn_inv_top.v"
+        lines = [
+            "module hfn_inv_top(input clk, input d, output [259:0] q, output [29:0] qp);",
+            "  wire root_sig, prio_sig;",
+            "  DFF_X1 src (.CK(clk), .D(d), .Q(root_sig));",
+            "  INV_X1 prio_drv (.A(root_sig), .ZN(prio_sig));",
+        ]
+        for i in range(260):
+            lines.append(f"  DFF_X1 dst_{i} (.CK(clk), .D(root_sig), .Q(q[{i}]));")
+        for i in range(30):
+            lines.append(f"  DFF_X1 pdst_{i} (.CK(clk), .D(prio_sig), .Q(qp[{i}]));")
+        lines.append("endmodule")
+        hfn_v.write_text("\n".join(lines) + "\n")
+
+        hfn_sdc = self.work / "hfn_inv_top.sdc"
+        hfn_sdc.write_text(
+            "create_clock -name clk -period 2.0 [get_ports clk]\n"
+            "set_input_delay 0.05 -clock clk [get_ports d]\n"
+            "set_output_delay 0.05 -clock clk [get_ports q*]\n"
+        )
+
+        hfn_tcl = self.work / "hfn_inv_seed.tcl"
+        hfn_tcl.write_text(
+            f"read_lef {{{TECH}}}\n"
+            f"read_liberty {{{LIB}}}\n"
+            f"read_verilog {{{hfn_v}}}\n"
+            f"link_design hfn_inv_top\n"
+            f"add_global_connection -net VDD -inst_pattern .* -pin_pattern VDD -power\n"
+            f"add_global_connection -net VSS -inst_pattern .* -pin_pattern VSS -ground\n"
+            f"global_connect\n"
+            f"initialize_floorplan -die_area {{0 0 120 120}} -core_area {{5 5 115 115}} "
+            f"-site FreePDK45_38x28_10R_NP_162NW_34O\n"
+            f"set idx 0\n"
+            f"foreach inst [[ord::get_db_block] getInsts] {{\n"
+            f"  set row [expr {{$idx / 20}}]\n"
+            f"  set col [expr {{$idx % 20}}]\n"
+            f"  $inst setLocation [expr {{10000 + $col * 4500}}] [expr {{10000 + $row * 4200}}]\n"
+            f"  $inst setPlacementStatus PLACED\n"
+            f"  incr idx\n"
+            f"}}\n"
+            f"read_sdc {{{hfn_sdc}}}\n"
+        )
+
+        out = self.run_sizer(
+            hfn_tcl, "--flow", "midplace", "--set", "resyn.enable=false",
+            "--threads", "1", "--output", self.work / "hfn_inv_out",
+        )
+        self.assertIn("midplace-hfn: rebuilt", out)
+        m = re.search(r"midplace-hfn: rebuilt \d+ high-fanout nets with (\d+) buffers", out)
+        self.assertIsNotNone(m, f"unexpected midplace-hfn log line:\n{out}")
+        self.assertGreater(int(m.group(1)), 0, f"expected buffers in midplace-hfn:\n{out}")
+
+        # Verify exact even inversion parity from root_sig to every dst_i and prio_drv
+        # in the emitted post-midplace Verilog netlist.
+        verilog = (self.work / "hfn_inv_out.v").read_text()
+        net_driver = {}
+        sink_net = {}
+        inst_re = re.compile(r"\b(\w+)\s+(\S+)\s*\(([^;]+)\);")
+        pin_re = re.compile(r"\.(\w+)\(\s*([^\s\)]+)\s*\)")
+        for cell_type, inst_name, body in inst_re.findall(verilog):
+            pins = dict(pin_re.findall(body))
+            if cell_type.startswith("INV_") and "A" in pins and "ZN" in pins:
+                net_driver[pins["ZN"]] = (pins["A"], 1)
+            elif cell_type.startswith(("BUF_", "CLKBUF_")) and "A" in pins and "Z" in pins:
+                net_driver[pins["Z"]] = (pins["A"], 0)
+            if inst_name.startswith("dst_") and "D" in pins:
+                sink_net[inst_name] = pins["D"]
+            elif inst_name == "prio_drv" and "A" in pins:
+                sink_net[inst_name] = pins["A"]
+
+        self.assertEqual(len(sink_net), 261)
+        for name, cur_net in sink_net.items():
+            parity = 0
+            hops = 0
+            while cur_net != "root_sig":
+                self.assertIn(cur_net, net_driver, f"broken net chain for {name} at {cur_net}")
+                cur_net, inv = net_driver[cur_net]
+                parity ^= inv
+                hops += 1
+                self.assertLess(hops, 32)
+            self.assertEqual(parity, 0, f"odd inversion parity on sink {name}")
 
 
 if __name__ == "__main__":

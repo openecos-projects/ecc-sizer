@@ -1030,13 +1030,14 @@ AreaRecoveryResult AreaRecoveryRepairer::run(
                         min_clk_period_s = mc;
                     }
                 }
-                // On high-density designs (>=85% physical util), keep a 10%
+                // On high-density designs (>=85% physical util), keep a 7.5%
                 // clock-period buffer above 0 slack so post-route RC detours
-                // never turn downsized near-critical gates into setup bombs.
+                // never turn downsized near-critical gates into setup bombs,
+                // while reclaiming meaningful whitespace for dense WNS cones.
                 const float slack_floor = std::max(
                     std::max(0.0f, options.slack_floor),
                     (ar_phys_util >= 0.85)
-                        ? float(0.10 * min_clk_period_s)
+                        ? float(0.075 * min_clk_period_s)
                         : 0.0f);
 
                 for (odb::dbInst* inst : inst_order) {

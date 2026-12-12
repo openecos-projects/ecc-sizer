@@ -1522,18 +1522,32 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 ? init_phys_util.placeable_area_dbu2
                 : std::numeric_limits<double>::infinity();
         const double fixed_inst_area = init_phys_util.fixed_area_dbu2;
-        constexpr double kMaxSetupPhysicalUtil = 0.965;
-        const double phys_area_ceiling =
+        const bool high_init_util =
+            std::isfinite(init_phys_util.util) && init_phys_util.util >= 0.88;
+        const double kMaxPass1PhysicalUtil = high_init_util ? 0.962 : 0.965;
+        constexpr double kMaxWnsFocusPhysicalUtil = 0.972;
+        const double phys_area_ceiling_p1 =
             std::isfinite(placeable_area)
                 ? std::max(result.before.area,
                            fixed_inst_area +
-                               kMaxSetupPhysicalUtil * placeable_area)
+                               kMaxPass1PhysicalUtil * placeable_area)
+                : std::numeric_limits<double>::infinity();
+        const double phys_area_ceiling_wns =
+            std::isfinite(placeable_area)
+                ? std::max(result.before.area,
+                           fixed_inst_area +
+                               kMaxWnsFocusPhysicalUtil * placeable_area)
                 : std::numeric_limits<double>::infinity();
         const double user_area_limit =
             options.max_area_growth
                 ? result.before.area * (1.0 + *options.max_area_growth)
                 : std::numeric_limits<double>::infinity();
-        const double area_limit = std::min(user_area_limit, phys_area_ceiling);
+        // Reserve dedicated physical area headroom for Pass-2 WnsFocusPass so
+        // Pass-1 WideBand/TnsBand waves never starve the final critical paths
+        // on dense (>=88%) designs.
+        double area_limit = std::min(user_area_limit, phys_area_ceiling_p1);
+        const double wns_area_limit =
+            std::min(user_area_limit, phys_area_ceiling_wns);
         const double core_area = placeable_area;
 
         const TechDesignScale& tech_scale = analysis.techScale();
@@ -5093,18 +5107,31 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                         inspected_this_trial = true;
                         inspect(measured_after, &measured_raw_wns);
 
-                        // Controlled DRV discipline: strict zero
-                        // new DRV in Polish/StarFlatten; bounded transient margin
-                        // (+2 cap / +4 slew per batch, hard ceiling +5/+10) in
-                        // bulk waves so GR-noise doesn't kill 96-cell VT batches,
-                        // while preventing +16/+36 DRV cliffs.
+                        // Controlled DRV discipline: strict zero new DRV in
+                        // Polish/StarFlatten; bounded transient margin in bulk
+                        // waves so GR noise on pre-existing high-slew designs
+                        // doesn't reject hundreds of WNS/TNS-improving batches,
+                        // while still capping runaway DRV growth.
                         const bool strict_zero_new_drv =
                             (cfg.phase == ConePhaseKind::PostLegalizePolish ||
                              cfg.row == ConeWaveKind::StarFlatten);
+                        const unsigned slew_batch_allow =
+                            (result.after.total_slew_violations >= 30u)
+                                ? std::clamp(
+                                      result.after.total_slew_violations / 40u,
+                                      4u, 16u)
+                                : 4u;
+                        const unsigned slew_extra_ceil =
+                            (result.before.total_slew_violations >= 50u)
+                                ? std::clamp(
+                                      result.before.total_slew_violations / 20u,
+                                      10u, 40u)
+                                : 10u;
                         const unsigned cap_ceil =
                             result.before.total_cap_violations + 5u;
                         const unsigned slew_ceil =
-                            result.before.total_slew_violations + 10u;
+                            result.before.total_slew_violations +
+                            slew_extra_ceil;
                         const unsigned max_cap =
                             strict_zero_new_drv
                                 ? result.after.total_cap_violations
@@ -5118,7 +5145,8 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                                 : std::min(
                                       std::max(slew_ceil,
                                                result.after.total_slew_violations),
-                                      result.after.total_slew_violations + 4u);
+                                      result.after.total_slew_violations +
+                                          slew_batch_allow);
                         const bool drv_ok =
                             tol.check_drv ||
                             (measured_after.total_cap_violations <= max_cap &&
@@ -6553,14 +6581,18 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                 runRefresh(/*restoring=*/true);
                 inspect(result.after, &raw_wns);
             }
+            const double ar_cur_util =
+                computePhysicalRowUtilization(block).util;
+            const bool dense_starved =
+                (ar_cur_util >= 0.90) && (raw_wns < 0.0f);
             AreaRecoveryOptions ropts;
             ropts.common = options.common;
             ropts.run_overdrive_trim = true;
             ropts.run_positive_resize = (max_rsz_passes > 0u);
             ropts.run_delete_buffer = (max_ub_passes > 0u);
             ropts.recover_vt_leakage = allow_vt;
-            ropts.slack_floor = 3.50f * d_std;
-            ropts.drv_cushion = 0.50f;
+            ropts.slack_floor = dense_starved ? (2.50f * d_std) : (3.50f * d_std);
+            ropts.drv_cushion = dense_starved ? 0.72f : 0.50f;
             ropts.max_resize_hpwl_um = area_max_resize_hpwl_um;
             ropts.max_unbuffer_hpwl_um = area_max_unbuffer_hpwl_um;
             ropts.wns_tolerance = 0.5f * noise;
@@ -6954,8 +6986,12 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             if (inc_abacus.quantileSubrowUtilization(0.95) >= 0.85 ||
                 result.after.area > result.before.area * 1.012 ||
                 result.net_buffer_delta >= 20) {
+                const double p2_pre_util =
+                    computePhysicalRowUtilization(block).util;
+                const unsigned p2_pre_rsz_passes =
+                    (p2_pre_util >= 0.90 && raw_wns < 0.0f) ? 3u : 2u;
                 const unsigned pre_ar_del = result.area_recovery_deleted_bufs;
-                runAreaRecoveryCheckpoint("P2-pre", /*max_rsz_passes=*/2u,
+                runAreaRecoveryCheckpoint("P2-pre", p2_pre_rsz_passes,
                                           /*max_ub_passes=*/1u,
                                           /*allow_vt=*/false, /*max_rejs=*/3u);
                 if (result.area_recovery_deleted_bufs > pre_ar_del) {
@@ -7094,6 +7130,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
         //   incremental GR evaluates it, eliminating the end-of-pass full-chip
         //   legalization shock and repeated full-GR net-order churn!
         // =====================================================================
+        area_limit = wns_area_limit;
         const float wns_target = float(options.wns_over_target_d_std) * d_std;
         startPhaseBudget(eff_wns_trials, /*ignore_global=*/false,
                          eff_wns_trials + (large_design ? 100u : 50u));

@@ -273,10 +273,13 @@ struct ResynSettings {
     // Run in-memory ABC combinational equivalence checking before committing.
     bool verify_cec = true;
     // Diagnostic thresholds for automatic triggering inside midplace.
-    double diag_min_lvt_ratio = 0.85;
-    double diag_max_wire_ratio = 0.12;
-    double diag_min_complex_delay_ratio = 0.40;
-    double diag_min_depth_clock_ratio = 0.70;
+    // Calibrated against Liberty FO4 delay scale: trigger on deep logic-depth
+    // bottlenecks (depth/clk >= 44%) or heavy complex-gate delay (>= 39%)
+    // while keeping shallow dense designs from expanding cell count needlessly.
+    double diag_min_lvt_ratio = 0.80;
+    double diag_max_wire_ratio = 0.18;
+    double diag_min_complex_delay_ratio = 0.39;
+    double diag_min_depth_clock_ratio = 0.44;
     void validate() const;
 };
 
