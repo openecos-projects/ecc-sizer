@@ -7533,14 +7533,24 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                      inc_abacus.totalMovedCells() >= 64u);
                 if (need_p2_auth_gr) {
                     EcoTransaction p2_leg_tx(block);
-                    ScopedAbacusTx p2_drv_atx(&inc_abacus);
+                    std::optional<ScopedAbacusTx> p2_drv_atx;
                     if (!abacus_legal_p2) {
                         ScopedTimer ltimer{result.legalize_ms};
                         if (runtime.suspend_incremental_gr) {
                             runtime.suspend_incremental_gr();
                         }
                         runtime.prepare();
+                        if (pass2_atx) {
+                            pass2_atx->commit();
+                        }
+                        // Re-sync IncrementalAbacus to the newly legalized
+                        // layout before DRV repair / Post-GR50 Recovery run
+                        // displacement edits on top of Pass 2.
+                        inc_abacus.init(block,
+                                        runtime.constraints.excluded_instances,
+                                        runtime.dp_padding);
                     }
+                    p2_drv_atx.emplace(&inc_abacus);
                     // Suspend BEFORE runAuthoritativeRefresh() so full
                     // global_route dbGuide creation is never journaled in
                     // p2_leg_tx (avoiding stale dbGuide double-free on rollback
@@ -7705,7 +7715,7 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             double(pre_p2_wns) * 1e9, double(raw_wns) * 1e9,
                             double(pre_p2_tns) * 1e9,
                             double(result.after.setup_tns) * 1e9);
-                        p2_drv_atx.commit();
+                        p2_drv_atx->commit();
                         p2_leg_tx.commit();
                         pass2_parent->commit();
                         if (pass2_atx) {
@@ -7732,10 +7742,19 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
                             sta->deleteParasitics();
                         }
                         p2_leg_tx.rollback();
-                        p2_drv_atx.rollback();
+                        p2_drv_atx->rollback();
                         pass2_parent->rollback();
-                        if (pass2_atx) {
-                            pass2_atx->rollback();
+                        if (abacus_legal_p2) {
+                            if (pass2_atx) {
+                                pass2_atx->rollback();
+                            }
+                        } else {
+                            // IncrementalAbacus was re-initialized after
+                            // fallback prepare(); re-sync to the rolled-back DB.
+                            ScopedTimer ltimer{result.legalize_ms};
+                            inc_abacus.init(
+                                block, runtime.constraints.excluded_instances,
+                                runtime.dp_padding);
                         }
                         need_full_analysis = true;
                         result.inserted_buffers = pre_p2_bufs;
@@ -7838,18 +7857,37 @@ ConeOptResult ConeOptRepairer::run(odb::dbBlock* block, sta::dbSta* sta,
             }
         }
 
-        if (options.final_legalize && inc_abacus.active() &&
-            inc_abacus.verifyLegal()) {
-            result.final_legalized = true;
-            result.final_legalized_pad_sites = inc_abacus.rightPadSites();
-            const double dbu =
-                std::max(1.0, double(block->getDbUnitsPerMicron()));
-            spdlog::info(
-                "ConeOpt incremental Abacus summary: moved={} cells, "
-                "max_disp={:.2f}um, right_pad={} sites, legalize={:.1f}ms",
-                inc_abacus.totalMovedCells(),
-                inc_abacus.maxDisplacementDbu() / dbu,
-                inc_abacus.rightPadSites(), result.legalize_ms);
+        if (options.final_legalize) {
+            if (inc_abacus.active() && inc_abacus.verifyLegal()) {
+                result.final_legalized = true;
+                result.final_legalized_pad_sites = inc_abacus.rightPadSites();
+                const double dbu =
+                    std::max(1.0, double(block->getDbUnitsPerMicron()));
+                spdlog::info(
+                    "ConeOpt incremental Abacus summary: moved={} cells, "
+                    "max_disp={:.2f}um, right_pad={} sites, legalize={:.1f}ms",
+                    inc_abacus.totalMovedCells(),
+                    inc_abacus.maxDisplacementDbu() / dbu,
+                    inc_abacus.rightPadSites(), result.legalize_ms);
+            } else if (runtime.prepare) {
+                // Ensure ConeOpt always exits legally before reportStage()'s
+                // check_placement even if late edits invalidated incremental
+                // Abacus state.
+                ScopedTimer ltimer{result.legalize_ms};
+                if (runtime.suspend_incremental_gr) {
+                    runtime.suspend_incremental_gr();
+                }
+                runtime.prepare();
+                result.final_legalized = true;
+                result.final_legalized_pad_sites = 0u;
+                if (runtime.authoritative_refresh) {
+                    runtime.authoritative_refresh();
+                }
+                inspect(result.after, &raw_wns);
+            } else {
+                result.final_legalized = false;
+                result.final_legalized_pad_sites = 0u;
+            }
         }
 
         if (result.area_recovery_overdrive + result.area_recovery_resized +
