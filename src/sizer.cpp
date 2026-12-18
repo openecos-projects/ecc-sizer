@@ -1413,7 +1413,7 @@ designTiming *Sizer::LaunchPTimer(unsigned thread_id, unsigned view) {
     }
     else {
         printf("Error: OpenSTA is not enabled\n");
-        exit(0);
+        exit(1);
     }
 #if 0
     else if(!useETS) {
@@ -1459,7 +1459,7 @@ designTiming *Sizer::LaunchPTimer(unsigned thread_id, unsigned view) {
     ofstream fout(clientTcl.c_str());
     if(!fout) {
         printf("Error: Open file failed");
-        exit(0);
+        exit(1);
     }
     fout << "proc GetData {} {" << endl;
     fout << "  global chan" << endl;
@@ -2567,7 +2567,7 @@ void Sizer::exePTServer(string &serverName, int &port, unsigned view) {
         flag = false;
         if(port > 9999) {
             cout << "Error: cannot open PT socket" << endl;
-            exit(0);
+            exit(1);
         }
         std::ostringstream ostr;
         ostr.str("");
@@ -2633,7 +2633,7 @@ void Sizer::exeETSServer(string &serverName, int &port, unsigned view) {
         flag = false;
         if(port > 9999) {
             cout << "Error: cannot open ETS socket" << endl;
-            exit(0);
+            exit(1);
         }
         exeETSServerOne(port, view);
         bool flag2 = true;
@@ -2703,7 +2703,7 @@ void Sizer::exeOSServer(string &serverName, int &port, unsigned view) {
         flag = false;
         if(port > 9999) {
             cout << "Error: cannot open OpenSTA socket" << endl;
-            exit(0);
+            exit(1);
         }
         std::ostringstream ostr;
         ostr.str("");
@@ -9366,7 +9366,7 @@ void Sizer::readMMMCFile(string envFileStr) {
     file.open(envFileStr.c_str());
     if(!file) {
         cout << "Cannot open file:" << envFileStr << endl;
-        exit(0);
+        exit(1);
     }
 
     vector< string > mmmcLibs;
@@ -9477,7 +9477,7 @@ void Sizer::readEnvFile(string envFileStr) {
     file.open(envFileStr.c_str());
     if(!file) {
         cout << "Cannot open file:" << envFileStr << endl;
-        exit(0);
+        exit(1);
     }
 
     // default environments
@@ -9570,7 +9570,7 @@ void Sizer::readCmdFile(string cmdFileStr) {
     file.open(cmdFileStr.c_str());
     if(!file) {
         cout << "Cannot open file :" << cmdFileStr << endl;
-        exit(0);
+        exit(1);
     }
 
     string line, temp;
@@ -10256,7 +10256,7 @@ void Sizer::readCmdFile(string cmdFileStr) {
     if(benchname == "") {
         cout << "Error: design name (-top design) should be specified!!"
              << endl;
-        exit(0);
+        exit(1);
     }
     if(defFile == "")
         defFile = benchname + ".def";
@@ -10278,7 +10278,7 @@ void Sizer::readCmdFile(string cmdFileStr) {
         file.open(dontTouchFile.c_str());
         if(!file) {
             cout << "Cannot open file :" << dontTouchFile << endl;
-            exit(0);
+            exit(1);
         }
         while(std::getline(file, line)) {
             if(line != "")
@@ -10291,7 +10291,7 @@ void Sizer::readCmdFile(string cmdFileStr) {
         file.open(dontUseFile.c_str());
         if(!file) {
             cout << "Cannot open file :" << dontUseFile << endl;
-            exit(0);
+            exit(1);
         }
         while(std::getline(file, line)) {
             if(line != "")
@@ -10304,7 +10304,7 @@ void Sizer::readCmdFile(string cmdFileStr) {
         file.open(dontTouchCellFile.c_str());
         if(!file) {
             cout << "Cannot open file :" << dontTouchCellFile << endl;
-            exit(0);
+            exit(1);
         }
         while(std::getline(file, line)) {
             if(line != "")
@@ -10736,6 +10736,7 @@ void Sizer::Profile() {
 }
 
 int main(int argc, char **argv) {
+    try {
     ecc::replay::initialize();
     int agc = 0;
     char **arv = nullptr;
@@ -10748,15 +10749,23 @@ int main(int argc, char **argv) {
 
     if(argc < 3) {
         cout << "Usage : sizer -env <env_file> -f <cmd_file>" << endl;
-        exit(1);
+        return 2;
     }
 
     for(int i = 1; i < argc; i++) {
         string input_option = string(argv[i]);
         if(input_option == "-env") {
+            if(i + 1 >= argc) {
+                cerr << "Error: -env requires an argument" << endl;
+                return 2;
+            }
             ENV_FI = string(argv[++i]);
         }
         else if(input_option == "-f") {
+            if(i + 1 >= argc) {
+                cerr << "Error: -f requires an argument" << endl;
+                return 2;
+            }
             CMD_FI = string(argv[++i]);
         }
         else if(input_option == "-profile") {
@@ -11077,11 +11086,32 @@ int main(int argc, char **argv) {
         _sizer.resultVerilogFile = _sizer.benchname + ".size.v";
     }
     _sizer._ckt->_ord_design->writeDef(_sizer.resultDefFile);
+    {
+        ifstream checkDef(_sizer.resultDefFile);
+        if(!checkDef.good()) {
+            cerr << "Error: failed to verify written DEF file: " << _sizer.resultDefFile << endl;
+            return 1;
+        }
+    }
     _sizer._ckt->_ord_design->evalTclString("write_verilog " +
                                             _sizer.resultVerilogFile);
+    {
+        ifstream checkVerilog(_sizer.resultVerilogFile);
+        if(!checkVerilog.good()) {
+            cerr << "Error: failed to verify written Verilog file: " << _sizer.resultVerilogFile << endl;
+            return 1;
+        }
+    }
     // Tcl_Main(1, argv, ord::tclAppInit);
     if(NO_LOG)
         _sizer.CleanIntFiles();
 
     return 0;
+    } catch (const std::exception& exc) {
+        cerr << "Fatal exception in ecc-sizer: " << exc.what() << endl;
+        return 1;
+    } catch (...) {
+        cerr << "Fatal unknown exception in ecc-sizer" << endl;
+        return 1;
+    }
 }
