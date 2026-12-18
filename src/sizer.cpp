@@ -10766,6 +10766,8 @@ std::string escapeTclWord(const std::string& raw) {
 struct timespec g_invocation_start_ts {0, 0};
 
 std::string stripVerilogCommentsForValidation(const std::string& input) {
+    // Strip // and /* */ comments AND blank out "..." string literal interiors so
+    // `initial $display("endmodule");` cannot spoof structural endmodule closure (P0-16).
     std::string out;
     out.reserve(input.size());
     bool in_block = false;
@@ -10779,17 +10781,22 @@ std::string stripVerilogCommentsForValidation(const std::string& input) {
             continue;
         }
         if (in_str) {
-            out.push_back(input[i]);
             if (input[i] == '\\' && i + 1 < input.size()) {
-                out.push_back(input[++i]);
+                ++i;
                 continue;
             }
-            if (input[i] == '"') in_str = false;
+            if (input[i] == '"') {
+                in_str = false;
+                out.push_back('"');
+            } else if (input[i] == '\n') {
+                in_str = false;
+                out.push_back('\n');
+            }
             continue;
         }
         if (input[i] == '"') {
             in_str = true;
-            out.push_back(input[i]);
+            out.push_back('"');
             continue;
         }
         if (input[i] == '/' && i + 1 < input.size()) {
@@ -10811,9 +10818,31 @@ std::string stripVerilogCommentsForValidation(const std::string& input) {
 }
 
 std::string stripDefCommentsForValidation(const std::string& input) {
+    // Strip # comments and blank out "..." quoted string interiors so DEF properties
+    // containing "END DESIGN" cannot spoof structural closure (P0-16).
     std::string out;
     out.reserve(input.size());
+    bool in_str = false;
     for (size_t i = 0; i < input.size(); ++i) {
+        if (in_str) {
+            if (input[i] == '\\' && i + 1 < input.size()) {
+                ++i;
+                continue;
+            }
+            if (input[i] == '"') {
+                in_str = false;
+                out.push_back('"');
+            } else if (input[i] == '\n') {
+                in_str = false;
+                out.push_back('\n');
+            }
+            continue;
+        }
+        if (input[i] == '"') {
+            in_str = true;
+            out.push_back('"');
+            continue;
+        }
         if (input[i] == '#') {
             while (i < input.size() && input[i] != '\n') ++i;
             if (i < input.size()) out.push_back('\n');
