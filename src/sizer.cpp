@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <cstring>
+#include <ctime>
 #include "replay_capture.h"
 #include "ecos_diag/CrashSignalHandler.hpp"
 #include "ecos_diag/ToolResultWriter.hpp"
@@ -10760,7 +10763,10 @@ std::string escapeTclWord(const std::string& raw) {
     return out;
 }
 
-bool verifyWrittenOutputFile(const std::string& path, const char* label) {
+time_t g_invocation_start_time = 0;
+
+bool verifyWrittenOutputFile(const std::string& path, const char* label, std::string& sha256_out) {
+    sha256_out.clear();
     if (path.empty()) {
         cerr << "Error: empty output " << label << " path" << endl;
         return false;
@@ -10770,13 +10776,26 @@ bool verifyWrittenOutputFile(const std::string& path, const char* label) {
         cerr << "Error: failed to verify non-empty regular " << label << " file: " << path << endl;
         return false;
     }
+    // P0-16: Bind verified output to the current invocation (reject stale pre-existing artifacts!).
+    if (g_invocation_start_time > 0 && st.st_mtime + 1 < g_invocation_start_time) {
+        cerr << "Error: stale pre-existing " << label << " output predates current invocation: " << path << endl;
+        return false;
+    }
     ifstream checkFile(path, ios::binary);
     if (!checkFile.good()) {
         cerr << "Error: unreadable " << label << " file: " << path << endl;
         return false;
     }
-    // Structural tail completeness check (P0-16): reject truncated DEF / Verilog files!
+    // Structural header + tail completeness check (P0-16): reject truncated DEF / Verilog files!
+    const std::streamoff headBytes = std::min<std::streamoff>(st.st_size, 4096);
+    std::string head(static_cast<size_t>(headBytes), '\0');
+    checkFile.read(head.data(), headBytes);
+    if (checkFile.gcount() <= 0) {
+        cerr << "Error: unable to read header of " << label << " file: " << path << endl;
+        return false;
+    }
     const std::streamoff tailBytes = std::min<std::streamoff>(st.st_size, 4096);
+    checkFile.clear();
     checkFile.seekg(st.st_size - tailBytes, ios::beg);
     std::string tail(static_cast<size_t>(tailBytes), '\0');
     checkFile.read(tail.data(), tailBytes);
@@ -10784,12 +10803,21 @@ bool verifyWrittenOutputFile(const std::string& path, const char* label) {
         cerr << "Error: unable to read tail of " << label << " file: " << path << endl;
         return false;
     }
-    if (std::strcmp(label, "DEF") == 0 && tail.find("END DESIGN") == std::string::npos) {
-        cerr << "Error: truncated or invalid DEF output (missing END DESIGN): " << path << endl;
-        return false;
+    if (std::strcmp(label, "DEF") == 0) {
+        if ((head.find("DESIGN") == std::string::npos && head.find("VERSION") == std::string::npos) ||
+            tail.find("END DESIGN") == std::string::npos) {
+            cerr << "Error: truncated or invalid DEF output (missing DESIGN/END DESIGN): " << path << endl;
+            return false;
+        }
     }
-    if (std::strcmp(label, "Verilog") == 0 && tail.find("endmodule") == std::string::npos) {
-        cerr << "Error: truncated or invalid Verilog output (missing endmodule): " << path << endl;
+    if (std::strcmp(label, "Verilog") == 0) {
+        if (head.find("module ") == std::string::npos || tail.find("endmodule") == std::string::npos) {
+            cerr << "Error: truncated or invalid Verilog output (missing module/endmodule): " << path << endl;
+            return false;
+        }
+    }
+    if (!ecos::diag::ToolResultWriter::ComputeFileSha256Hex(path, sha256_out)) {
+        cerr << "Error: failed to compute SHA-256 for " << label << " file: " << path << endl;
         return false;
     }
     return true;
@@ -10809,16 +10837,24 @@ bool publishSizerToolResult(const std::string& status,
                             const std::string& rule_id = "",
                             const std::string& summary = "",
                             const std::string& def_path = "",
-                            const std::string& verilog_path = "") {
+                            const std::string& verilog_path = "",
+                            const std::string& def_sha256 = "",
+                            const std::string& verilog_sha256 = "") {
+    const char* dir_fd_env = std::getenv("ECOS_TOOL_RESULT_DIR_FD");
     const char* out_env = std::getenv("ECOS_TOOL_RESULT_PATH");
-    if (out_env == nullptr || out_env[0] == '\0') {
+    if ((dir_fd_env == nullptr || dir_fd_env[0] == '\0') &&
+        (out_env == nullptr || out_env[0] == '\0')) {
         return true;
     }
     const char* att_env = std::getenv("ECOS_ATTEMPT_ID");
     const char* inv_env = std::getenv("ECOS_INVOCATION_ID");
+    const char* pass_env = std::getenv("ECOS_PASS_ID");
     ecos::diag::ToolResultPayload payload;
     payload.attempt_id = (att_env && att_env[0] != '\0') ? att_env : "att_local";
     payload.invocation_id = (inv_env && inv_env[0] != '\0') ? inv_env : "inv_01";
+    if (pass_env && pass_env[0] != '\0') {
+        payload.pass_id = pass_env;
+    }
     payload.tool_id = "sizer";
     payload.tool_version = "0.1.0-alpha";
     payload.backend = "cpu";
@@ -10833,15 +10869,14 @@ bool publishSizerToolResult(const std::string& status,
     }
     const std::string rel_def = toSafeRelArtifactPath(def_path);
     if (!rel_def.empty()) {
-        payload.artifacts.push_back({"def", rel_def, ""});
+        payload.artifacts.push_back({"def", rel_def, def_sha256});
     }
     const std::string rel_v = toSafeRelArtifactPath(verilog_path);
     if (!rel_v.empty()) {
-        payload.artifacts.push_back({"verilog", rel_v, ""});
+        payload.artifacts.push_back({"verilog", rel_v, verilog_sha256});
     }
     std::string write_err;
-    ecos::diag::ToolResultWriter writer(out_env);
-    if (!writer.Publish(payload, write_err)) {
+    if (!ecos::diag::ToolResultWriter::PublishFromEnv(payload, write_err)) {
         cerr << "Error: failed to publish tool-result.v1.json: " << write_err << endl;
         return false;
     }
@@ -10850,6 +10885,7 @@ bool publishSizerToolResult(const std::string& status,
 }  // namespace
 
 int main(int argc, char **argv) {
+    g_invocation_start_time = ::time(nullptr);
     const char* crash_pipe_fd_env = std::getenv("ECOS_CRASH_PIPE_FD");
     const char* crash_fifo_env = std::getenv("ECOS_CRASH_RAW_PATH");
     bool crash_guard_ok = false;
@@ -10872,7 +10908,11 @@ int main(int argc, char **argv) {
             return 2;
         }
     } else {
-        (void)ecos::diag::CrashSignalGuard::InstallWithPipeFd(-1, true);
+        crash_guard_ok = ecos::diag::CrashSignalGuard::InstallWithPipeFd(-1, true);
+        if (!crash_guard_ok) {
+            cerr << "Error: failed to install default CrashSignalGuard (RLIMIT_CORE=0 / altstack)" << endl;
+            return 2;
+        }
     }
     ecos::diag::CrashSignalGuard::SetStageId(1);
     try {
@@ -11066,12 +11106,13 @@ int main(int argc, char **argv) {
 
     if(_sizer.preplaceMode) {
         _sizer.runPreplace();
-        if(!verifyWrittenOutputFile(_sizer.resultDefFile, "DEF") ||
-           !verifyWrittenOutputFile(_sizer.resultVerilogFile, "Verilog")) {
+        std::string def_sha, v_sha;
+        if(!verifyWrittenOutputFile(_sizer.resultDefFile, "DEF", def_sha) ||
+           !verifyWrittenOutputFile(_sizer.resultVerilogFile, "Verilog", v_sha)) {
             publishSizerToolResult("failed", "sizer.def_write_failed", "Preplace mode failed output verification");
             return 1;
         }
-        if (!publishSizerToolResult("ok", "", "", _sizer.resultDefFile, _sizer.resultVerilogFile)) {
+        if (!publishSizerToolResult("ok", "", "", _sizer.resultDefFile, _sizer.resultVerilogFile, def_sha, v_sha)) {
             return 1;
         }
         return 0;
@@ -11079,12 +11120,13 @@ int main(int argc, char **argv) {
 
     if(_sizer.holdOnlyMode) {
         _sizer.runHoldOnly();
-        if(!verifyWrittenOutputFile(_sizer.resultDefFile, "DEF") ||
-           !verifyWrittenOutputFile(_sizer.resultVerilogFile, "Verilog")) {
+        std::string def_sha, v_sha;
+        if(!verifyWrittenOutputFile(_sizer.resultDefFile, "DEF", def_sha) ||
+           !verifyWrittenOutputFile(_sizer.resultVerilogFile, "Verilog", v_sha)) {
             publishSizerToolResult("failed", "sizer.def_write_failed", "Hold-only mode failed output verification");
             return 1;
         }
-        if (!publishSizerToolResult("ok", "", "", _sizer.resultDefFile, _sizer.resultVerilogFile)) {
+        if (!publishSizerToolResult("ok", "", "", _sizer.resultDefFile, _sizer.resultVerilogFile, def_sha, v_sha)) {
             return 1;
         }
         return 0;
@@ -11092,12 +11134,13 @@ int main(int argc, char **argv) {
 
     if(_sizer.legalizeOnlyMode) {
         _sizer.runLegalizeOnly();
-        if(!verifyWrittenOutputFile(_sizer.resultDefFile, "DEF") ||
-           !verifyWrittenOutputFile(_sizer.resultVerilogFile, "Verilog")) {
+        std::string def_sha, v_sha;
+        if(!verifyWrittenOutputFile(_sizer.resultDefFile, "DEF", def_sha) ||
+           !verifyWrittenOutputFile(_sizer.resultVerilogFile, "Verilog", v_sha)) {
             publishSizerToolResult("failed", "sizer.def_write_failed", "Legalize-only mode failed output verification");
             return 1;
         }
-        if (!publishSizerToolResult("ok", "", "", _sizer.resultDefFile, _sizer.resultVerilogFile)) {
+        if (!publishSizerToolResult("ok", "", "", _sizer.resultDefFile, _sizer.resultVerilogFile, def_sha, v_sha)) {
             return 1;
         }
         return 0;
@@ -11253,14 +11296,15 @@ int main(int argc, char **argv) {
     if(_sizer.resultVerilogFile == "") {
         _sizer.resultVerilogFile = _sizer.benchname + ".size.v";
     }
+    std::string def_sha, v_sha;
     _sizer._ckt->_ord_design->writeDef(_sizer.resultDefFile);
-    if(!verifyWrittenOutputFile(_sizer.resultDefFile, "DEF")) {
+    if(!verifyWrittenOutputFile(_sizer.resultDefFile, "DEF", def_sha)) {
         publishSizerToolResult("failed", "sizer.def_write_failed", "Failed to verify written DEF file");
         return 1;
     }
     _sizer._ckt->_ord_design->evalTclString("write_verilog " +
                                             escapeTclWord(_sizer.resultVerilogFile));
-    if(!verifyWrittenOutputFile(_sizer.resultVerilogFile, "Verilog")) {
+    if(!verifyWrittenOutputFile(_sizer.resultVerilogFile, "Verilog", v_sha)) {
         publishSizerToolResult("failed", "sizer.verilog_write_failed", "Failed to verify written Verilog file");
         return 1;
     }
@@ -11268,7 +11312,7 @@ int main(int argc, char **argv) {
     if(NO_LOG)
         _sizer.CleanIntFiles();
 
-    if (!publishSizerToolResult("ok", "", "", _sizer.resultDefFile, _sizer.resultVerilogFile)) {
+    if (!publishSizerToolResult("ok", "", "", _sizer.resultDefFile, _sizer.resultVerilogFile, def_sha, v_sha)) {
         return 1;
     }
     return 0;
