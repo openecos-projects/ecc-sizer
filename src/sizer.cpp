@@ -10763,7 +10763,66 @@ std::string escapeTclWord(const std::string& raw) {
     return out;
 }
 
-time_t g_invocation_start_time = 0;
+struct timespec g_invocation_start_ts {0, 0};
+
+std::string stripVerilogCommentsForValidation(const std::string& input) {
+    std::string out;
+    out.reserve(input.size());
+    bool in_block = false;
+    bool in_str = false;
+    for (size_t i = 0; i < input.size(); ++i) {
+        if (in_block) {
+            if (input[i] == '*' && i + 1 < input.size() && input[i + 1] == '/') {
+                in_block = false;
+                ++i;
+            }
+            continue;
+        }
+        if (in_str) {
+            out.push_back(input[i]);
+            if (input[i] == '\\' && i + 1 < input.size()) {
+                out.push_back(input[++i]);
+                continue;
+            }
+            if (input[i] == '"') in_str = false;
+            continue;
+        }
+        if (input[i] == '"') {
+            in_str = true;
+            out.push_back(input[i]);
+            continue;
+        }
+        if (input[i] == '/' && i + 1 < input.size()) {
+            if (input[i + 1] == '/') {
+                while (i < input.size() && input[i] != '\n') ++i;
+                if (i < input.size()) out.push_back('\n');
+                continue;
+            }
+            if (input[i + 1] == '*') {
+                in_block = true;
+                out.push_back(' ');
+                ++i;
+                continue;
+            }
+        }
+        out.push_back(input[i]);
+    }
+    return out;
+}
+
+std::string stripDefCommentsForValidation(const std::string& input) {
+    std::string out;
+    out.reserve(input.size());
+    for (size_t i = 0; i < input.size(); ++i) {
+        if (input[i] == '#') {
+            while (i < input.size() && input[i] != '\n') ++i;
+            if (i < input.size()) out.push_back('\n');
+            continue;
+        }
+        out.push_back(input[i]);
+    }
+    return out;
+}
 
 bool verifyWrittenOutputFile(const std::string& path, const char* label, std::string& sha256_out) {
     sha256_out.clear();
@@ -10776,17 +10835,22 @@ bool verifyWrittenOutputFile(const std::string& path, const char* label, std::st
         cerr << "Error: failed to verify non-empty regular " << label << " file: " << path << endl;
         return false;
     }
-    // P0-16: Bind verified output to the current invocation (reject stale pre-existing artifacts!).
-    if (g_invocation_start_time > 0 && st.st_mtime + 1 < g_invocation_start_time) {
-        cerr << "Error: stale pre-existing " << label << " output predates current invocation: " << path << endl;
-        return false;
+    // P0-16: Strict nanosecond invocation freshness check (rejects same-second pre-existing stale outputs!).
+    if (g_invocation_start_ts.tv_sec > 0) {
+        const bool older = (st.st_mtim.tv_sec < g_invocation_start_ts.tv_sec) ||
+                           (st.st_mtim.tv_sec == g_invocation_start_ts.tv_sec &&
+                            st.st_mtim.tv_nsec < g_invocation_start_ts.tv_nsec);
+        if (older) {
+            cerr << "Error: stale pre-existing " << label << " output predates current invocation: " << path << endl;
+            return false;
+        }
     }
     ifstream checkFile(path, ios::binary);
     if (!checkFile.good()) {
         cerr << "Error: unreadable " << label << " file: " << path << endl;
         return false;
     }
-    // Structural header + tail completeness check (P0-16): reject truncated DEF / Verilog files!
+    // Structural header + tail completeness check with comment lexing (P0-16): reject truncated/comment-spoofed files!
     const std::streamoff headBytes = std::min<std::streamoff>(st.st_size, 4096);
     std::string head(static_cast<size_t>(headBytes), '\0');
     checkFile.read(head.data(), headBytes);
@@ -10804,14 +10868,18 @@ bool verifyWrittenOutputFile(const std::string& path, const char* label, std::st
         return false;
     }
     if (std::strcmp(label, "DEF") == 0) {
-        if ((head.find("DESIGN") == std::string::npos && head.find("VERSION") == std::string::npos) ||
-            tail.find("END DESIGN") == std::string::npos) {
+        const std::string cleanHead = stripDefCommentsForValidation(head);
+        const std::string cleanTail = stripDefCommentsForValidation(tail);
+        if ((cleanHead.find("DESIGN") == std::string::npos && cleanHead.find("VERSION") == std::string::npos) ||
+            cleanTail.find("END DESIGN") == std::string::npos) {
             cerr << "Error: truncated or invalid DEF output (missing DESIGN/END DESIGN): " << path << endl;
             return false;
         }
     }
     if (std::strcmp(label, "Verilog") == 0) {
-        if (head.find("module ") == std::string::npos || tail.find("endmodule") == std::string::npos) {
+        const std::string cleanHead = stripVerilogCommentsForValidation(head);
+        const std::string cleanTail = stripVerilogCommentsForValidation(tail);
+        if (cleanHead.find("module ") == std::string::npos || cleanTail.find("endmodule") == std::string::npos) {
             cerr << "Error: truncated or invalid Verilog output (missing module/endmodule): " << path << endl;
             return false;
         }
@@ -10885,7 +10953,7 @@ bool publishSizerToolResult(const std::string& status,
 }  // namespace
 
 int main(int argc, char **argv) {
-    g_invocation_start_time = ::time(nullptr);
+    ::clock_gettime(CLOCK_REALTIME, &g_invocation_start_ts);
     const char* crash_pipe_fd_env = std::getenv("ECOS_CRASH_PIPE_FD");
     const char* crash_fifo_env = std::getenv("ECOS_CRASH_RAW_PATH");
     bool crash_guard_ok = false;
