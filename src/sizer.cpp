@@ -6688,7 +6688,9 @@ void Sizer::Post_PowerOpt(int thread_id) {
         pins[i] = new PIN[numpins];
         for(unsigned j = 0; j < numpins; j++) {
             pins[i][j] = g_pins[i][j];
-            assert(pins[i][j].cap < 1e31);
+            if (!(pins[i][j].cap < 1e31)) {
+                throw std::runtime_error("Invalid pin capacitance >= 1e31 detected in sizer");
+            }
         }
     }
 
@@ -10768,22 +10770,49 @@ bool verifyWrittenOutputFile(const std::string& path, const char* label) {
         cerr << "Error: failed to verify non-empty regular " << label << " file: " << path << endl;
         return false;
     }
-    ifstream checkFile(path);
+    ifstream checkFile(path, ios::binary);
     if (!checkFile.good()) {
         cerr << "Error: unreadable " << label << " file: " << path << endl;
+        return false;
+    }
+    // Structural tail completeness check (P0-16): reject truncated DEF / Verilog files!
+    const std::streamoff tailBytes = std::min<std::streamoff>(st.st_size, 4096);
+    checkFile.seekg(st.st_size - tailBytes, ios::beg);
+    std::string tail(static_cast<size_t>(tailBytes), '\0');
+    checkFile.read(tail.data(), tailBytes);
+    if (checkFile.gcount() <= 0) {
+        cerr << "Error: unable to read tail of " << label << " file: " << path << endl;
+        return false;
+    }
+    if (std::strcmp(label, "DEF") == 0 && tail.find("END DESIGN") == std::string::npos) {
+        cerr << "Error: truncated or invalid DEF output (missing END DESIGN): " << path << endl;
+        return false;
+    }
+    if (std::strcmp(label, "Verilog") == 0 && tail.find("endmodule") == std::string::npos) {
+        cerr << "Error: truncated or invalid Verilog output (missing endmodule): " << path << endl;
         return false;
     }
     return true;
 }
 
-void publishSizerToolResult(const std::string& status,
+std::string toSafeRelArtifactPath(const std::string& raw) {
+    if (raw.empty()) return "";
+    if (ecos::diag::ToolResultWriter::IsSafeRelPath(raw)) {
+        return raw;
+    }
+    const auto slash = raw.find_last_of('/');
+    const std::string base = (slash == std::string::npos) ? raw : raw.substr(slash + 1);
+    return ecos::diag::ToolResultWriter::IsSafeRelPath(base) ? base : "";
+}
+
+bool publishSizerToolResult(const std::string& status,
                             const std::string& rule_id = "",
                             const std::string& summary = "",
                             const std::string& def_path = "",
                             const std::string& verilog_path = "") {
     const char* out_env = std::getenv("ECOS_TOOL_RESULT_PATH");
     if (out_env == nullptr || out_env[0] == '\0') {
-        return;
+        return true;
     }
     const char* att_env = std::getenv("ECOS_ATTEMPT_ID");
     const char* inv_env = std::getenv("ECOS_INVOCATION_ID");
@@ -10799,25 +10828,52 @@ void publishSizerToolResult(const std::string& status,
         obs.rule_id = rule_id;
         obs.rule_version = 1;
         obs.severity = (status == "ok") ? "info" : "error";
-        obs.summary = summary.empty() ? rule_id : summary;
+        obs.summary = summary.empty() ? rule_id : summary.substr(0, 512);
         payload.observations.push_back(std::move(obs));
     }
-    if (!def_path.empty()) {
-        payload.artifacts.push_back({"def", def_path, ""});
+    const std::string rel_def = toSafeRelArtifactPath(def_path);
+    if (!rel_def.empty()) {
+        payload.artifacts.push_back({"def", rel_def, ""});
     }
-    if (!verilog_path.empty()) {
-        payload.artifacts.push_back({"verilog", verilog_path, ""});
+    const std::string rel_v = toSafeRelArtifactPath(verilog_path);
+    if (!rel_v.empty()) {
+        payload.artifacts.push_back({"verilog", rel_v, ""});
     }
     std::string write_err;
     ecos::diag::ToolResultWriter writer(out_env);
     if (!writer.Publish(payload, write_err)) {
         cerr << "Error: failed to publish tool-result.v1.json: " << write_err << endl;
+        return false;
     }
+    return true;
 }
 }  // namespace
 
 int main(int argc, char **argv) {
-    ecos::diag::CrashSignalGuard::InstallProcessHandlers(std::getenv("ECOS_CRASH_RAW_PATH"), true);
+    const char* crash_pipe_fd_env = std::getenv("ECOS_CRASH_PIPE_FD");
+    const char* crash_fifo_env = std::getenv("ECOS_CRASH_RAW_PATH");
+    bool crash_guard_ok = false;
+    if (crash_pipe_fd_env != nullptr && crash_pipe_fd_env[0] != '\0') {
+        char* endptr = nullptr;
+        const long parsed_fd = std::strtol(crash_pipe_fd_env, &endptr, 10);
+        if (endptr == crash_pipe_fd_env || *endptr != '\0' || parsed_fd < 0 || parsed_fd > 65535) {
+            cerr << "Error: invalid ECOS_CRASH_PIPE_FD value" << endl;
+            return 2;
+        }
+        crash_guard_ok = ecos::diag::CrashSignalGuard::InstallWithPipeFd(static_cast<int>(parsed_fd), true);
+        if (!crash_guard_ok) {
+            cerr << "Error: failed to install CrashSignalGuard on ECOS_CRASH_PIPE_FD" << endl;
+            return 2;
+        }
+    } else if (crash_fifo_env != nullptr && crash_fifo_env[0] != '\0') {
+        crash_guard_ok = ecos::diag::CrashSignalGuard::InstallProcessHandlers(crash_fifo_env, true);
+        if (!crash_guard_ok) {
+            cerr << "Error: failed to install CrashSignalGuard on ECOS_CRASH_RAW_PATH" << endl;
+            return 2;
+        }
+    } else {
+        (void)ecos::diag::CrashSignalGuard::InstallWithPipeFd(-1, true);
+    }
     ecos::diag::CrashSignalGuard::SetStageId(1);
     try {
     ecc::replay::initialize();
@@ -11015,7 +11071,9 @@ int main(int argc, char **argv) {
             publishSizerToolResult("failed", "sizer.def_write_failed", "Preplace mode failed output verification");
             return 1;
         }
-        publishSizerToolResult("ok", "", "", _sizer.resultDefFile, _sizer.resultVerilogFile);
+        if (!publishSizerToolResult("ok", "", "", _sizer.resultDefFile, _sizer.resultVerilogFile)) {
+            return 1;
+        }
         return 0;
     }
 
@@ -11026,7 +11084,9 @@ int main(int argc, char **argv) {
             publishSizerToolResult("failed", "sizer.def_write_failed", "Hold-only mode failed output verification");
             return 1;
         }
-        publishSizerToolResult("ok", "", "", _sizer.resultDefFile, _sizer.resultVerilogFile);
+        if (!publishSizerToolResult("ok", "", "", _sizer.resultDefFile, _sizer.resultVerilogFile)) {
+            return 1;
+        }
         return 0;
     }
 
@@ -11037,7 +11097,9 @@ int main(int argc, char **argv) {
             publishSizerToolResult("failed", "sizer.def_write_failed", "Legalize-only mode failed output verification");
             return 1;
         }
-        publishSizerToolResult("ok", "", "", _sizer.resultDefFile, _sizer.resultVerilogFile);
+        if (!publishSizerToolResult("ok", "", "", _sizer.resultDefFile, _sizer.resultVerilogFile)) {
+            return 1;
+        }
         return 0;
     }
 
@@ -11206,7 +11268,9 @@ int main(int argc, char **argv) {
     if(NO_LOG)
         _sizer.CleanIntFiles();
 
-    publishSizerToolResult("ok", "", "", _sizer.resultDefFile, _sizer.resultVerilogFile);
+    if (!publishSizerToolResult("ok", "", "", _sizer.resultDefFile, _sizer.resultVerilogFile)) {
+        return 1;
+    }
     return 0;
     } catch (const std::exception& exc) {
         cerr << "Fatal exception in ecc-sizer: " << exc.what() << endl;
