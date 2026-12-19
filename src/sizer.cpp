@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <ctime>
 #include "replay_capture.h"
@@ -10765,92 +10766,245 @@ std::string escapeTclWord(const std::string& raw) {
 
 struct timespec g_invocation_start_ts {0, 0};
 
-std::string stripVerilogCommentsForValidation(const std::string& input) {
-    // Strip // and /* */ comments AND blank out "..." string literal interiors so
-    // `initial $display("endmodule");` cannot spoof structural endmodule closure (P0-16).
-    std::string out;
-    out.reserve(input.size());
+bool validateVerilogStream(std::istream& stream) {
+    // Full-file streaming Verilog lexer (P0-16): carries comment/string/escape/token state across
+    // 16 KiB chunks from byte 0 to EOF so long strings (>4 KiB), multiline \-continued strings,
+    // block comments, or nested unclosed modules cannot spoof structural `module ... endmodule`.
+    char buf[16384];
     bool in_block = false;
+    bool in_line_comment = false;
     bool in_str = false;
-    for (size_t i = 0; i < input.size(); ++i) {
-        if (in_block) {
-            if (input[i] == '*' && i + 1 < input.size() && input[i + 1] == '/') {
-                in_block = false;
-                ++i;
+    bool str_escape = false;
+    bool str_escape_cr = false;
+    bool pending_slash = false;
+    bool pending_star = false;
+    bool in_escaped_ident = false;
+    bool saw_module = false;
+    bool saw_endmodule = false;
+    bool in_module = false;
+    bool structural_error = false;
+    std::string cur_tok;
+
+    auto flush_tok = [&]() {
+        if (cur_tok.empty()) return;
+        if (cur_tok == "module") {
+            if (in_module) {
+                structural_error = true;
             }
-            continue;
+            saw_module = true;
+            in_module = true;
+        } else if (cur_tok == "endmodule") {
+            if (!in_module) {
+                structural_error = true;
+            } else {
+                saw_endmodule = true;
+                in_module = false;
+            }
         }
-        if (in_str) {
-            if (input[i] == '\\' && i + 1 < input.size()) {
-                ++i;
+        cur_tok.clear();
+    };
+
+    auto emit_code = [&](char c) {
+        if (in_escaped_ident) {
+            if (std::isspace(static_cast<unsigned char>(c))) {
+                in_escaped_ident = false;
+            }
+            return;
+        }
+        if (c == '\\') {
+            flush_tok();
+            in_escaped_ident = true;
+            return;
+        }
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (std::isalnum(uc) || c == '_' || c == '$') {
+            if (cur_tok.size() < 32) {
+                cur_tok.push_back(c);
+            } else {
+                cur_tok.assign("#LONG#");
+            }
+        } else {
+            flush_tok();
+        }
+    };
+
+    while (stream.read(buf, sizeof(buf)) || stream.gcount() > 0) {
+        const std::streamsize n = stream.gcount();
+        for (std::streamsize idx = 0; idx < n; ++idx) {
+            const char ch = buf[idx];
+            if (in_line_comment) {
+                if (ch == '\n') {
+                    in_line_comment = false;
+                    emit_code('\n');
+                }
                 continue;
             }
-            if (input[i] == '"') {
-                in_str = false;
-                out.push_back('"');
-            } else if (input[i] == '\n') {
-                in_str = false;
-                out.push_back('\n');
-            }
-            continue;
-        }
-        if (input[i] == '"') {
-            in_str = true;
-            out.push_back('"');
-            continue;
-        }
-        if (input[i] == '/' && i + 1 < input.size()) {
-            if (input[i + 1] == '/') {
-                while (i < input.size() && input[i] != '\n') ++i;
-                if (i < input.size()) out.push_back('\n');
+            if (in_block) {
+                if (pending_star) {
+                    if (ch == '/') {
+                        in_block = false;
+                        pending_star = false;
+                        emit_code(' ');
+                        continue;
+                    }
+                    pending_star = (ch == '*');
+                    continue;
+                }
+                if (ch == '*') {
+                    pending_star = true;
+                }
                 continue;
             }
-            if (input[i + 1] == '*') {
-                in_block = true;
-                out.push_back(' ');
-                ++i;
+            if (in_str) {
+                if (str_escape_cr) {
+                    str_escape_cr = false;
+                    if (ch == '\n') {
+                        continue;
+                    }
+                }
+                if (str_escape) {
+                    str_escape = false;
+                    if (ch == '\r') {
+                        str_escape_cr = true;
+                    }
+                    continue;
+                }
+                if (ch == '\\') {
+                    str_escape = true;
+                    continue;
+                }
+                if (ch == '"') {
+                    in_str = false;
+                    emit_code('"');
+                    continue;
+                }
+                if (ch == '\n') {
+                    in_str = false;
+                    emit_code('\n');
+                    continue;
+                }
                 continue;
             }
+            if (pending_slash) {
+                pending_slash = false;
+                if (ch == '/') {
+                    flush_tok();
+                    in_line_comment = true;
+                    continue;
+                }
+                if (ch == '*') {
+                    flush_tok();
+                    in_block = true;
+                    continue;
+                }
+                emit_code('/');
+            }
+            if (ch == '"') {
+                flush_tok();
+                in_str = true;
+                emit_code('"');
+                continue;
+            }
+            if (ch == '/') {
+                pending_slash = true;
+                continue;
+            }
+            emit_code(ch);
         }
-        out.push_back(input[i]);
     }
-    return out;
+    if (pending_slash) {
+        emit_code('/');
+    }
+    flush_tok();
+    return !structural_error && saw_module && saw_endmodule && !in_module;
 }
 
-std::string stripDefCommentsForValidation(const std::string& input) {
-    // Strip # comments and blank out "..." quoted string interiors so DEF properties
-    // containing "END DESIGN" cannot spoof structural closure (P0-16).
-    std::string out;
-    out.reserve(input.size());
+bool validateDefStream(std::istream& stream) {
+    // Full-file streaming DEF lexer (P0-16): carries # comment and "..." quoted-string state across
+    // 16 KiB chunks from byte 0 to EOF so long property strings (>4 KiB) cannot spoof `END DESIGN`.
+    char buf[16384];
+    bool in_line_comment = false;
     bool in_str = false;
-    for (size_t i = 0; i < input.size(); ++i) {
-        if (in_str) {
-            if (input[i] == '\\' && i + 1 < input.size()) {
-                ++i;
+    bool str_escape = false;
+    bool str_escape_cr = false;
+    bool saw_design_or_version = false;
+    bool saw_end_design = false;
+    std::string cur_tok;
+    std::string prev_tok;
+
+    auto flush_tok = [&]() {
+        if (cur_tok.empty()) return;
+        if ((cur_tok == "DESIGN" && prev_tok != "END") || cur_tok == "VERSION") {
+            saw_design_or_version = true;
+        }
+        if (prev_tok == "END" && cur_tok == "DESIGN") {
+            saw_end_design = true;
+        }
+        prev_tok = cur_tok;
+        cur_tok.clear();
+    };
+
+    while (stream.read(buf, sizeof(buf)) || stream.gcount() > 0) {
+        const std::streamsize n = stream.gcount();
+        for (std::streamsize idx = 0; idx < n; ++idx) {
+            const char ch = buf[idx];
+            if (in_line_comment) {
+                if (ch == '\n') {
+                    in_line_comment = false;
+                }
                 continue;
             }
-            if (input[i] == '"') {
-                in_str = false;
-                out.push_back('"');
-            } else if (input[i] == '\n') {
-                in_str = false;
-                out.push_back('\n');
+            if (in_str) {
+                if (str_escape_cr) {
+                    str_escape_cr = false;
+                    if (ch == '\n') {
+                        continue;
+                    }
+                }
+                if (str_escape) {
+                    str_escape = false;
+                    if (ch == '\r') {
+                        str_escape_cr = true;
+                    }
+                    continue;
+                }
+                if (ch == '\\') {
+                    str_escape = true;
+                    continue;
+                }
+                if (ch == '"') {
+                    in_str = false;
+                }
+                continue;
             }
-            continue;
+            if (ch == '#') {
+                flush_tok();
+                in_line_comment = true;
+                continue;
+            }
+            if (ch == '"') {
+                flush_tok();
+                prev_tok = "\"\"";
+                in_str = true;
+                continue;
+            }
+            const unsigned char uc = static_cast<unsigned char>(ch);
+            if (std::isalnum(uc) || ch == '_') {
+                if (cur_tok.size() < 32) {
+                    cur_tok.push_back(ch);
+                } else {
+                    cur_tok.assign("#LONG#");
+                }
+            } else if (std::isspace(uc)) {
+                flush_tok();
+            } else {
+                flush_tok();
+                prev_tok.assign(1, ch);
+            }
         }
-        if (input[i] == '"') {
-            in_str = true;
-            out.push_back('"');
-            continue;
-        }
-        if (input[i] == '#') {
-            while (i < input.size() && input[i] != '\n') ++i;
-            if (i < input.size()) out.push_back('\n');
-            continue;
-        }
-        out.push_back(input[i]);
     }
-    return out;
+    flush_tok();
+    return saw_design_or_version && saw_end_design && !in_str;
 }
 
 bool verifyWrittenOutputFile(const std::string& path, const char* label, std::string& sha256_out) {
@@ -10879,36 +11033,15 @@ bool verifyWrittenOutputFile(const std::string& path, const char* label, std::st
         cerr << "Error: unreadable " << label << " file: " << path << endl;
         return false;
     }
-    // Structural header + tail completeness check with comment lexing (P0-16): reject truncated/comment-spoofed files!
-    const std::streamoff headBytes = std::min<std::streamoff>(st.st_size, 4096);
-    std::string head(static_cast<size_t>(headBytes), '\0');
-    checkFile.read(head.data(), headBytes);
-    if (checkFile.gcount() <= 0) {
-        cerr << "Error: unable to read header of " << label << " file: " << path << endl;
-        return false;
-    }
-    const std::streamoff tailBytes = std::min<std::streamoff>(st.st_size, 4096);
-    checkFile.clear();
-    checkFile.seekg(st.st_size - tailBytes, ios::beg);
-    std::string tail(static_cast<size_t>(tailBytes), '\0');
-    checkFile.read(tail.data(), tailBytes);
-    if (checkFile.gcount() <= 0) {
-        cerr << "Error: unable to read tail of " << label << " file: " << path << endl;
-        return false;
-    }
+    // Full-file streaming lexical structural check (P0-16): reject truncated or comment/string-spoofed files!
     if (std::strcmp(label, "DEF") == 0) {
-        const std::string cleanHead = stripDefCommentsForValidation(head);
-        const std::string cleanTail = stripDefCommentsForValidation(tail);
-        if ((cleanHead.find("DESIGN") == std::string::npos && cleanHead.find("VERSION") == std::string::npos) ||
-            cleanTail.find("END DESIGN") == std::string::npos) {
+        if (!validateDefStream(checkFile)) {
             cerr << "Error: truncated or invalid DEF output (missing DESIGN/END DESIGN): " << path << endl;
             return false;
         }
     }
     if (std::strcmp(label, "Verilog") == 0) {
-        const std::string cleanHead = stripVerilogCommentsForValidation(head);
-        const std::string cleanTail = stripVerilogCommentsForValidation(tail);
-        if (cleanHead.find("module ") == std::string::npos || cleanTail.find("endmodule") == std::string::npos) {
+        if (!validateVerilogStream(checkFile)) {
             cerr << "Error: truncated or invalid Verilog output (missing module/endmodule): " << path << endl;
             return false;
         }
@@ -10939,11 +11072,14 @@ bool publishSizerToolResult(const std::string& status,
                             const std::string& verilog_sha256 = "") {
     const char* dir_fd_env = std::getenv("ECOS_TOOL_RESULT_DIR_FD");
     const char* out_env = std::getenv("ECOS_TOOL_RESULT_PATH");
+    const char* att_env = std::getenv("ECOS_ATTEMPT_ID");
+    // P0-21: Only skip publishing in standalone unmanaged CLI runs (no DIR_FD, no PATH, AND no ECOS_ATTEMPT_ID).
+    // When ECOS_ATTEMPT_ID is set, fall through to PublishFromEnv() which fails closed if DIR_FD is missing!
     if ((dir_fd_env == nullptr || dir_fd_env[0] == '\0') &&
-        (out_env == nullptr || out_env[0] == '\0')) {
+        (out_env == nullptr || out_env[0] == '\0') &&
+        (att_env == nullptr || att_env[0] == '\0')) {
         return true;
     }
-    const char* att_env = std::getenv("ECOS_ATTEMPT_ID");
     const char* inv_env = std::getenv("ECOS_INVOCATION_ID");
     const char* pass_env = std::getenv("ECOS_PASS_ID");
     ecos::diag::ToolResultPayload payload;
