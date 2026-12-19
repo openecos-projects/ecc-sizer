@@ -11022,19 +11022,19 @@ bool validateDefStream(std::istream& stream) {
                 continue;
             }
             const unsigned char uc = static_cast<unsigned char>(ch);
-            if (std::isalnum(uc) || ch == '_') {
-                if (cur_tok != "#ESC#") {
-                    if (cur_tok.size() < 32) {
-                        cur_tok.push_back(ch);
-                    } else {
-                        cur_tok.assign("#LONG#");
-                    }
-                }
-            } else if (std::isspace(uc)) {
+            // F13 / R6-14: Only whitespace and DEF statement punctuation (`;`, `(`, `)`) delimit tokens!
+            // Hierarchical path separators (`x0/DESIGN`, `x0/PROPERTYDEFINITIONS`, `u0.END`) stay ONE token.
+            if (std::isspace(uc)) {
                 flush_tok();
-            } else {
+            } else if (ch == ';' || ch == '(' || ch == ')') {
                 flush_tok();
                 prev_tok.assign(1, ch);
+            } else if (cur_tok != "#ESC#") {
+                if (cur_tok.size() < 32) {
+                    cur_tok.push_back(ch);
+                } else {
+                    cur_tok.assign("#LONG#");
+                }
             }
         }
     }
@@ -11108,10 +11108,14 @@ bool publishSizerToolResult(const std::string& status,
     const char* dir_fd_env = std::getenv("ECOS_TOOL_RESULT_DIR_FD");
     const char* out_env = std::getenv("ECOS_TOOL_RESULT_PATH");
     const char* att_env = std::getenv("ECOS_ATTEMPT_ID");
-    // P0-21 / R6-10: Skip ONLY when ALL THREE env vars are literally unset (nullptr).
-    // Any set variable (including empty string `ECOS_ATTEMPT_ID=""`) falls through and fails closed!
+    // P0-21 / R6-10 / F10: Skip ONLY when ALL THREE env vars are literally unset (nullptr).
+    // Even if ECOS_TOOL_RESULT_DIR_FD is valid, an empty ECOS_ATTEMPT_ID="" MUST fail closed!
     if (dir_fd_env == nullptr && out_env == nullptr && att_env == nullptr) {
         return true;
+    }
+    if (att_env != nullptr && att_env[0] == '\0') {
+        cerr << "Error: ECOS_ATTEMPT_ID is set but empty" << endl;
+        return false;
     }
     const char* inv_env = std::getenv("ECOS_INVOCATION_ID");
     const char* pass_env = std::getenv("ECOS_PASS_ID");
