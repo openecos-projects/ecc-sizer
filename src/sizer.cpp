@@ -4,6 +4,7 @@
 #include <ctime>
 #include "replay_capture.h"
 #include "ecos_diag/CrashSignalHandler.hpp"
+#include "ecos_diag/OutputValidation.hpp"
 #include "ecos_diag/ToolResultWriter.hpp"
 ///////////////////////////////////////////////////////////////////////////////
 // Authors: Hyein Lee and Jiajia Li
@@ -10766,326 +10767,8 @@ std::string escapeTclWord(const std::string& raw) {
 
 struct timespec g_invocation_start_ts {0, 0};
 
-bool validateVerilogStream(std::istream& stream) {
-    // Full-file streaming Verilog lexer (P0-16): carries comment/string/escape/token state across
-    // 16 KiB chunks from byte 0 to EOF so long strings (>4 KiB), multiline \-continued strings,
-    // block comments, or nested unclosed modules cannot spoof structural `module ... endmodule`.
-    char buf[16384];
-    bool in_block = false;
-    bool in_line_comment = false;
-    bool in_str = false;
-    bool str_escape = false;
-    bool str_escape_cr = false;
-    bool pending_slash = false;
-    bool pending_star = false;
-    bool in_escaped_ident = false;
-    bool saw_module = false;
-    bool saw_endmodule = false;
-    bool in_module = false;
-    bool structural_error = false;
-    std::string cur_tok;
-
-    auto flush_tok = [&]() {
-        if (cur_tok.empty()) return;
-        if (cur_tok == "module") {
-            if (in_module) {
-                structural_error = true;
-            }
-            saw_module = true;
-            in_module = true;
-        } else if (cur_tok == "endmodule") {
-            if (!in_module) {
-                structural_error = true;
-            } else {
-                saw_endmodule = true;
-                in_module = false;
-            }
-        }
-        cur_tok.clear();
-    };
-
-    auto emit_code = [&](char c) {
-        const unsigned char uc = static_cast<unsigned char>(c);
-        if (std::isalnum(uc) || c == '_' || c == '$') {
-            if (cur_tok.size() < 32) {
-                cur_tok.push_back(c);
-            } else {
-                cur_tok.assign("#LONG#");
-            }
-        } else {
-            flush_tok();
-        }
-    };
-
-    while (stream.read(buf, sizeof(buf)) || stream.gcount() > 0) {
-        const std::streamsize n = stream.gcount();
-        for (std::streamsize idx = 0; idx < n; ++idx) {
-            const char ch = buf[idx];
-            if (in_line_comment) {
-                if (ch == '\n') {
-                    in_line_comment = false;
-                    emit_code('\n');
-                }
-                continue;
-            }
-            if (in_block) {
-                if (pending_star) {
-                    if (ch == '/') {
-                        in_block = false;
-                        pending_star = false;
-                        emit_code(' ');
-                        continue;
-                    }
-                    pending_star = (ch == '*');
-                    continue;
-                }
-                if (ch == '*') {
-                    pending_star = true;
-                }
-                continue;
-            }
-            if (in_str) {
-                if (str_escape_cr) {
-                    str_escape_cr = false;
-                    if (ch == '\n') {
-                        continue;
-                    }
-                }
-                if (str_escape) {
-                    str_escape = false;
-                    if (ch == '\r') {
-                        str_escape_cr = true;
-                    }
-                    continue;
-                }
-                if (ch == '\\') {
-                    str_escape = true;
-                    continue;
-                }
-                if (ch == '"') {
-                    in_str = false;
-                    emit_code('"');
-                    continue;
-                }
-                if (ch == '\n') {
-                    // Unescaped newline inside a Verilog string literal is malformed/unterminated.
-                    structural_error = true;
-                    in_str = false;
-                    emit_code('\n');
-                    continue;
-                }
-                continue;
-            }
-            // R6-14: Handle escaped identifiers (\a//b ) BEFORE comment/string/slash recognition!
-            if (in_escaped_ident) {
-                if (std::isspace(static_cast<unsigned char>(ch))) {
-                    in_escaped_ident = false;
-                }
-                continue;
-            }
-            if (pending_slash) {
-                pending_slash = false;
-                if (ch == '/') {
-                    flush_tok();
-                    in_line_comment = true;
-                    continue;
-                }
-                if (ch == '*') {
-                    flush_tok();
-                    in_block = true;
-                    continue;
-                }
-                emit_code('/');
-            }
-            if (ch == '\\') {
-                flush_tok();
-                in_escaped_ident = true;
-                continue;
-            }
-            if (ch == '"') {
-                flush_tok();
-                in_str = true;
-                emit_code('"');
-                continue;
-            }
-            if (ch == '/') {
-                pending_slash = true;
-                continue;
-            }
-            emit_code(ch);
-        }
-    }
-    if (pending_slash) {
-        emit_code('/');
-    }
-    flush_tok();
-    // R6-14: Reject unterminated block comments (`/*`) or string literals (`"`) at EOF!
-    return !structural_error && !in_block && !in_str && saw_module && saw_endmodule && !in_module;
-}
-
-bool validateDefStream(std::istream& stream) {
-    // Full-file streaming DEF lexer (P0-16 / R6-14): carries # comment, "..." quoted-string,
-    // backslash escape, PROPERTYDEFINITIONS scope, and DESIGN/END DESIGN state across 16 KiB chunks.
-    char buf[16384];
-    bool in_line_comment = false;
-    bool in_str = false;
-    bool str_escape = false;
-    bool str_escape_cr = false;
-    bool escaped_next = false;
-    bool in_prop_defs = false;
-    bool in_design = false;
-    bool structural_error = false;
-    bool saw_design = false;
-    bool saw_version = false;
-    bool saw_end_design = false;
-    std::string cur_tok;
-    std::string prev_tok;
-
-    auto flush_tok = [&]() {
-        if (cur_tok.empty()) return;
-        if (cur_tok == "PROPERTYDEFINITIONS" && prev_tok != "END") {
-            in_prop_defs = true;
-        } else if (prev_tok == "END" && cur_tok == "PROPERTYDEFINITIONS") {
-            in_prop_defs = false;
-        } else if (cur_tok == "DESIGN" && prev_tok != "END" && !in_prop_defs) {
-            if (in_design) {
-                structural_error = true;
-            }
-            saw_design = true;
-            in_design = true;
-        } else if (prev_tok == "END" && cur_tok == "DESIGN" && !in_prop_defs) {
-            if (!in_design) {
-                structural_error = true;
-            } else {
-                saw_end_design = true;
-                in_design = false;
-            }
-        } else if (cur_tok == "VERSION" && prev_tok != "END") {
-            saw_version = true;
-        }
-        prev_tok = cur_tok;
-        cur_tok.clear();
-    };
-
-    while (stream.read(buf, sizeof(buf)) || stream.gcount() > 0) {
-        const std::streamsize n = stream.gcount();
-        for (std::streamsize idx = 0; idx < n; ++idx) {
-            const char ch = buf[idx];
-            if (in_line_comment) {
-                if (ch == '\n') {
-                    in_line_comment = false;
-                }
-                continue;
-            }
-            if (in_str) {
-                if (str_escape_cr) {
-                    str_escape_cr = false;
-                    if (ch == '\n') {
-                        continue;
-                    }
-                }
-                if (str_escape) {
-                    str_escape = false;
-                    if (ch == '\r') {
-                        str_escape_cr = true;
-                    }
-                    continue;
-                }
-                if (ch == '\\') {
-                    str_escape = true;
-                    continue;
-                }
-                if (ch == '"') {
-                    in_str = false;
-                }
-                continue;
-            }
-            if (escaped_next) {
-                escaped_next = false;
-                cur_tok.assign("#ESC#");
-                continue;
-            }
-            if (ch == '\\') {
-                escaped_next = true;
-                cur_tok.assign("#ESC#");
-                continue;
-            }
-            if (ch == '#') {
-                flush_tok();
-                in_line_comment = true;
-                continue;
-            }
-            if (ch == '"') {
-                flush_tok();
-                prev_tok = "\"\"";
-                in_str = true;
-                continue;
-            }
-            const unsigned char uc = static_cast<unsigned char>(ch);
-            // F13 / R6-14: Only whitespace and DEF statement punctuation (`;`, `(`, `)`) delimit tokens!
-            // Hierarchical path separators (`x0/DESIGN`, `x0/PROPERTYDEFINITIONS`, `u0.END`) stay ONE token.
-            if (std::isspace(uc)) {
-                flush_tok();
-            } else if (ch == ';' || ch == '(' || ch == ')') {
-                flush_tok();
-                prev_tok.assign(1, ch);
-            } else if (cur_tok != "#ESC#") {
-                if (cur_tok.size() < 32) {
-                    cur_tok.push_back(ch);
-                } else {
-                    cur_tok.assign("#LONG#");
-                }
-            }
-        }
-    }
-    flush_tok();
-    return !structural_error && !in_str && !escaped_next && (saw_design || saw_version) && saw_end_design && !in_design;
-}
-
 bool verifyWrittenOutputFile(const std::string& path, const char* label, std::string& sha256_out) {
-    sha256_out.clear();
-    if (path.empty()) {
-        cerr << "Error: empty output " << label << " path" << endl;
-        return false;
-    }
-    struct stat st {};
-    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
-        cerr << "Error: failed to verify non-empty regular " << label << " file: " << path << endl;
-        return false;
-    }
-    // P0-16: Strict nanosecond invocation freshness check (rejects same-second pre-existing stale outputs!).
-    if (g_invocation_start_ts.tv_sec > 0) {
-        const bool older = (st.st_mtim.tv_sec < g_invocation_start_ts.tv_sec) ||
-                           (st.st_mtim.tv_sec == g_invocation_start_ts.tv_sec &&
-                            st.st_mtim.tv_nsec < g_invocation_start_ts.tv_nsec);
-        if (older) {
-            cerr << "Error: stale pre-existing " << label << " output predates current invocation: " << path << endl;
-            return false;
-        }
-    }
-    ifstream checkFile(path, ios::binary);
-    if (!checkFile.good()) {
-        cerr << "Error: unreadable " << label << " file: " << path << endl;
-        return false;
-    }
-    // Full-file streaming lexical structural check (P0-16): reject truncated or comment/string-spoofed files!
-    if (std::strcmp(label, "DEF") == 0) {
-        if (!validateDefStream(checkFile)) {
-            cerr << "Error: truncated or invalid DEF output (missing DESIGN/END DESIGN): " << path << endl;
-            return false;
-        }
-    }
-    if (std::strcmp(label, "Verilog") == 0) {
-        if (!validateVerilogStream(checkFile)) {
-            cerr << "Error: truncated or invalid Verilog output (missing module/endmodule): " << path << endl;
-            return false;
-        }
-    }
-    if (!ecos::diag::ToolResultWriter::ComputeFileSha256Hex(path, sha256_out)) {
-        cerr << "Error: failed to compute SHA-256 for " << label << " file: " << path << endl;
-        return false;
-    }
-    return true;
+    return ecos::diag::verifyWrittenOutputFile(path, label, g_invocation_start_ts, sha256_out);
 }
 
 std::string toSafeRelArtifactPath(const std::string& raw) {
@@ -11151,6 +10834,20 @@ bool publishSizerToolResult(const std::string& status,
         return false;
     }
     return true;
+}
+
+int publishVerifiedSizerOutputs(const std::string& mode, const std::string& def_path,
+                                const std::string& verilog_path) {
+    std::string def_sha, verilog_sha;
+    if (!verifyWrittenOutputFile(def_path, "DEF", def_sha)) {
+        publishSizerToolResult("failed", "sizer.def_write_failed", mode + " failed DEF verification");
+        return 1;
+    }
+    if (!verifyWrittenOutputFile(verilog_path, "Verilog", verilog_sha)) {
+        publishSizerToolResult("failed", "sizer.verilog_write_failed", mode + " failed Verilog verification");
+        return 1;
+    }
+    return publishSizerToolResult("ok", "", "", def_path, verilog_path, def_sha, verilog_sha) ? 0 : 1;
 }
 }  // namespace
 
@@ -11376,44 +11073,17 @@ int main(int argc, char **argv) {
 
     if(_sizer.preplaceMode) {
         _sizer.runPreplace();
-        std::string def_sha, v_sha;
-        if(!verifyWrittenOutputFile(_sizer.resultDefFile, "DEF", def_sha) ||
-           !verifyWrittenOutputFile(_sizer.resultVerilogFile, "Verilog", v_sha)) {
-            publishSizerToolResult("failed", "sizer.def_write_failed", "Preplace mode failed output verification");
-            return 1;
-        }
-        if (!publishSizerToolResult("ok", "", "", _sizer.resultDefFile, _sizer.resultVerilogFile, def_sha, v_sha)) {
-            return 1;
-        }
-        return 0;
+        return publishVerifiedSizerOutputs("Preplace", _sizer.resultDefFile, _sizer.resultVerilogFile);
     }
 
     if(_sizer.holdOnlyMode) {
         _sizer.runHoldOnly();
-        std::string def_sha, v_sha;
-        if(!verifyWrittenOutputFile(_sizer.resultDefFile, "DEF", def_sha) ||
-           !verifyWrittenOutputFile(_sizer.resultVerilogFile, "Verilog", v_sha)) {
-            publishSizerToolResult("failed", "sizer.def_write_failed", "Hold-only mode failed output verification");
-            return 1;
-        }
-        if (!publishSizerToolResult("ok", "", "", _sizer.resultDefFile, _sizer.resultVerilogFile, def_sha, v_sha)) {
-            return 1;
-        }
-        return 0;
+        return publishVerifiedSizerOutputs("Hold-only", _sizer.resultDefFile, _sizer.resultVerilogFile);
     }
 
     if(_sizer.legalizeOnlyMode) {
         _sizer.runLegalizeOnly();
-        std::string def_sha, v_sha;
-        if(!verifyWrittenOutputFile(_sizer.resultDefFile, "DEF", def_sha) ||
-           !verifyWrittenOutputFile(_sizer.resultVerilogFile, "Verilog", v_sha)) {
-            publishSizerToolResult("failed", "sizer.def_write_failed", "Legalize-only mode failed output verification");
-            return 1;
-        }
-        if (!publishSizerToolResult("ok", "", "", _sizer.resultDefFile, _sizer.resultVerilogFile, def_sha, v_sha)) {
-            return 1;
-        }
-        return 0;
+        return publishVerifiedSizerOutputs("Legalize-only", _sizer.resultDefFile, _sizer.resultVerilogFile);
     }
 
     if(GTR_IN) {

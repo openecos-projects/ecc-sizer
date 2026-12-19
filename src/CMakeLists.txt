@@ -84,6 +84,14 @@ if(BUILD_TESTING)
     )
     add_test(NAME ecc_sizer_option_line COMMAND ecc_sizer_option_line_test)
 
+    find_package(ZLIB REQUIRED)
+    add_executable(ecc_sizer_output_validation_test
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tests/output_validation_test.cpp
+    )
+    target_include_directories(ecc_sizer_output_validation_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(ecc_sizer_output_validation_test PRIVATE ZLIB::ZLIB)
+    add_test(NAME ecc_sizer_output_validation COMMAND ecc_sizer_output_validation_test)
+
     add_executable(ecc_sizer_liberty_lut_test
         ${CMAKE_CURRENT_SOURCE_DIR}/../tests/liberty_lut_test.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/liberty_lut.cpp
