@@ -10805,17 +10805,6 @@ bool validateVerilogStream(std::istream& stream) {
     };
 
     auto emit_code = [&](char c) {
-        if (in_escaped_ident) {
-            if (std::isspace(static_cast<unsigned char>(c))) {
-                in_escaped_ident = false;
-            }
-            return;
-        }
-        if (c == '\\') {
-            flush_tok();
-            in_escaped_ident = true;
-            return;
-        }
         const unsigned char uc = static_cast<unsigned char>(c);
         if (std::isalnum(uc) || c == '_' || c == '$') {
             if (cur_tok.size() < 32) {
@@ -10879,9 +10868,18 @@ bool validateVerilogStream(std::istream& stream) {
                     continue;
                 }
                 if (ch == '\n') {
+                    // Unescaped newline inside a Verilog string literal is malformed/unterminated.
+                    structural_error = true;
                     in_str = false;
                     emit_code('\n');
                     continue;
+                }
+                continue;
+            }
+            // R6-14: Handle escaped identifiers (\a//b ) BEFORE comment/string/slash recognition!
+            if (in_escaped_ident) {
+                if (std::isspace(static_cast<unsigned char>(ch))) {
+                    in_escaped_ident = false;
                 }
                 continue;
             }
@@ -10898,6 +10896,11 @@ bool validateVerilogStream(std::istream& stream) {
                     continue;
                 }
                 emit_code('/');
+            }
+            if (ch == '\\') {
+                flush_tok();
+                in_escaped_ident = true;
+                continue;
             }
             if (ch == '"') {
                 flush_tok();
@@ -10916,29 +10919,49 @@ bool validateVerilogStream(std::istream& stream) {
         emit_code('/');
     }
     flush_tok();
-    return !structural_error && saw_module && saw_endmodule && !in_module;
+    // R6-14: Reject unterminated block comments (`/*`) or string literals (`"`) at EOF!
+    return !structural_error && !in_block && !in_str && saw_module && saw_endmodule && !in_module;
 }
 
 bool validateDefStream(std::istream& stream) {
-    // Full-file streaming DEF lexer (P0-16): carries # comment and "..." quoted-string state across
-    // 16 KiB chunks from byte 0 to EOF so long property strings (>4 KiB) cannot spoof `END DESIGN`.
+    // Full-file streaming DEF lexer (P0-16 / R6-14): carries # comment, "..." quoted-string,
+    // backslash escape, PROPERTYDEFINITIONS scope, and DESIGN/END DESIGN state across 16 KiB chunks.
     char buf[16384];
     bool in_line_comment = false;
     bool in_str = false;
     bool str_escape = false;
     bool str_escape_cr = false;
-    bool saw_design_or_version = false;
+    bool escaped_next = false;
+    bool in_prop_defs = false;
+    bool in_design = false;
+    bool structural_error = false;
+    bool saw_design = false;
+    bool saw_version = false;
     bool saw_end_design = false;
     std::string cur_tok;
     std::string prev_tok;
 
     auto flush_tok = [&]() {
         if (cur_tok.empty()) return;
-        if ((cur_tok == "DESIGN" && prev_tok != "END") || cur_tok == "VERSION") {
-            saw_design_or_version = true;
-        }
-        if (prev_tok == "END" && cur_tok == "DESIGN") {
-            saw_end_design = true;
+        if (cur_tok == "PROPERTYDEFINITIONS" && prev_tok != "END") {
+            in_prop_defs = true;
+        } else if (prev_tok == "END" && cur_tok == "PROPERTYDEFINITIONS") {
+            in_prop_defs = false;
+        } else if (cur_tok == "DESIGN" && prev_tok != "END" && !in_prop_defs) {
+            if (in_design) {
+                structural_error = true;
+            }
+            saw_design = true;
+            in_design = true;
+        } else if (prev_tok == "END" && cur_tok == "DESIGN" && !in_prop_defs) {
+            if (!in_design) {
+                structural_error = true;
+            } else {
+                saw_end_design = true;
+                in_design = false;
+            }
+        } else if (cur_tok == "VERSION" && prev_tok != "END") {
+            saw_version = true;
         }
         prev_tok = cur_tok;
         cur_tok.clear();
@@ -10977,6 +11000,16 @@ bool validateDefStream(std::istream& stream) {
                 }
                 continue;
             }
+            if (escaped_next) {
+                escaped_next = false;
+                cur_tok.assign("#ESC#");
+                continue;
+            }
+            if (ch == '\\') {
+                escaped_next = true;
+                cur_tok.assign("#ESC#");
+                continue;
+            }
             if (ch == '#') {
                 flush_tok();
                 in_line_comment = true;
@@ -10990,10 +11023,12 @@ bool validateDefStream(std::istream& stream) {
             }
             const unsigned char uc = static_cast<unsigned char>(ch);
             if (std::isalnum(uc) || ch == '_') {
-                if (cur_tok.size() < 32) {
-                    cur_tok.push_back(ch);
-                } else {
-                    cur_tok.assign("#LONG#");
+                if (cur_tok != "#ESC#") {
+                    if (cur_tok.size() < 32) {
+                        cur_tok.push_back(ch);
+                    } else {
+                        cur_tok.assign("#LONG#");
+                    }
                 }
             } else if (std::isspace(uc)) {
                 flush_tok();
@@ -11004,7 +11039,7 @@ bool validateDefStream(std::istream& stream) {
         }
     }
     flush_tok();
-    return saw_design_or_version && saw_end_design && !in_str;
+    return !structural_error && !in_str && !escaped_next && (saw_design || saw_version) && saw_end_design && !in_design;
 }
 
 bool verifyWrittenOutputFile(const std::string& path, const char* label, std::string& sha256_out) {
@@ -11073,11 +11108,9 @@ bool publishSizerToolResult(const std::string& status,
     const char* dir_fd_env = std::getenv("ECOS_TOOL_RESULT_DIR_FD");
     const char* out_env = std::getenv("ECOS_TOOL_RESULT_PATH");
     const char* att_env = std::getenv("ECOS_ATTEMPT_ID");
-    // P0-21: Only skip publishing in standalone unmanaged CLI runs (no DIR_FD, no PATH, AND no ECOS_ATTEMPT_ID).
-    // When ECOS_ATTEMPT_ID is set, fall through to PublishFromEnv() which fails closed if DIR_FD is missing!
-    if ((dir_fd_env == nullptr || dir_fd_env[0] == '\0') &&
-        (out_env == nullptr || out_env[0] == '\0') &&
-        (att_env == nullptr || att_env[0] == '\0')) {
+    // P0-21 / R6-10: Skip ONLY when ALL THREE env vars are literally unset (nullptr).
+    // Any set variable (including empty string `ECOS_ATTEMPT_ID=""`) falls through and fails closed!
+    if (dir_fd_env == nullptr && out_env == nullptr && att_env == nullptr) {
         return true;
     }
     const char* inv_env = std::getenv("ECOS_INVOCATION_ID");
