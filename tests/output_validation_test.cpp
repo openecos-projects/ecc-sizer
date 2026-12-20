@@ -1,9 +1,15 @@
 #include "ecos_diag/OutputValidation.hpp"
 
-#include <ctime>
-#include <filesystem>
-#include <stdexcept>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
 
 namespace {
 std::string gzip(const std::string& text) {
@@ -35,19 +41,38 @@ int main() {
         const std::string end = def ? "END DESIGN\n" : "endmodule\n";
         const std::string valid = start + std::string(65536, ' ') + end;
         const std::string compressed = gzip(valid);
+        // Independent SHA-256 fixtures for the exact plain bytes above.
+        const std::string plain_sha = def ? "75d7dae700e69026e825eaad4a026883ba5171a4477344466fb075cf36e72681"
+                                          : "242ee823641b48d81cb5c1d5dc4dd296bd44b954ec13f4eccd1bd5464a2d115e";
         const auto check = [&](const std::string& data, bool expected, const char* file = "out.gz",
                                timespec since = {}) {
             const auto path = (directory / file).string();
-            std::ofstream(path, std::ios::binary) << data;
-            std::string sha, raw;
+            std::ofstream output(path, std::ios::binary);
+            output << data;
+            output.close();
+            const timespec stamp[] = {{0, UTIME_OMIT}, {1700000000, 100}};
+            if (!output || ::utimensat(AT_FDCWD, path.c_str(), stamp, 0) != 0) {
+                throw std::runtime_error("failed to prepare output fixture");
+            }
+            std::string sha = "old digest", raw;
+            std::ostringstream diagnostic;
+            auto* previous = std::cerr.rdbuf(diagnostic.rdbuf());
             const bool ok = ecos::diag::verifyWrittenOutputFile(path, label, since, sha);
+            std::cerr.rdbuf(previous);
             ++checks;
-            if (ok != expected || (ok && (!ecos::diag::ToolResultWriter::ComputeFileSha256Hex(path, raw)
-                                          || raw != sha)) || (!ok && !sha.empty())) {
-                std::cerr << "Failed check " << checks << " for " << label << '\n';
+            bool verified = sha.empty() && !diagnostic.str().empty();
+            if (ok) {
+                verified = ecos::diag::ToolResultWriter::ComputeFileSha256Hex(path, raw) && raw == sha;
+                if (data == valid) verified = verified && sha == plain_sha;
+                if (data == compressed) verified = verified && sha != plain_sha;
+            }
+            if (ok != expected || !verified) {
+                std::cerr << "Failed check " << checks << " for " << label << '\n' << diagnostic.str();
                 ++failures;
             }
         };
+        check("", false, "empty");
+        check(gzip(""), false);
         check(valid, true, "plain");
         check(valid, true);
         check(compressed, true);
@@ -63,7 +88,10 @@ int main() {
             corrupt[corrupt.size() - offset] ^= 1;
             check(corrupt, false);
         }
-        check(compressed, false, "stale.gz", {time(nullptr) + 60, 0});
+        check(compressed + gzip("").substr(0, 10), false);
+        check(compressed, false, "stale.gz", {1700000001, 0});
+        check(valid, false, "stale", {1700000000, 101});
+        check(compressed, true, "equal.gz", {1700000000, 100});
     }
     std::filesystem::remove_all(directory);
     std::cout << checks - failures << "/" << checks << " checks passed\n";

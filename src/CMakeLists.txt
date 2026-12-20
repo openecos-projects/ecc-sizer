@@ -84,6 +84,10 @@ if(BUILD_TESTING)
     )
     add_test(NAME ecc_sizer_option_line COMMAND ecc_sizer_option_line_test)
 
+    add_executable(ecc_sizer_sdk_test ${CMAKE_CURRENT_SOURCE_DIR}/../tests/sdk_test.cpp)
+    target_include_directories(ecc_sizer_sdk_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    add_test(NAME ecc_sizer_sdk COMMAND ecc_sizer_sdk_test)
+
     find_package(ZLIB REQUIRED)
     add_executable(ecc_sizer_output_validation_test
         ${CMAKE_CURRENT_SOURCE_DIR}/../tests/output_validation_test.cpp
@@ -170,6 +174,9 @@ if(BUILD_TESTING)
     target_include_directories(ecc_sizer_replay_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(ecc_sizer_replay_test PRIVATE odb)
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(NAME ecc_sizer_sdk_parity
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tests/check_sdk_parity.py)
+    set_tests_properties(ecc_sizer_sdk_parity PROPERTIES SKIP_REGULAR_EXPRESSION "^SKIP:")
     add_test(NAME ecc_sizer_replay
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tests/replay_test.py
                 $<TARGET_FILE:ecc_sizer_replay_test>)
