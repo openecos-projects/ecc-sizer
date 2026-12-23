@@ -198,7 +198,7 @@ void check_ics55_9t_vt_groups(const std::vector<VtLibraryCell>& extra_cells)
 
 void check_ics55_9t_with_io_and_macros()
 {
-  VtLibraryCell io{"ICsprout_55LLULP1225_IO_0901", 0.0};
+  VtLibraryCell io{"ic055l_gpio3p3v_cdg_tt_v1p20_v3p30_25c", 0.0};
   io.is_pad = true;
   io.has_core_master = false;
 
