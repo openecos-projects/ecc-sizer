@@ -42,7 +42,7 @@
 
 stdenv.mkDerivation {
   pname = "Sizer";
-  version = "0.1.0-alpha.1";
+  version = "0.2.0-alpha.1";
 
   src = with lib.fileset; toSource {
     root = ./.;
@@ -132,7 +132,7 @@ stdenv.mkDerivation {
     # Python bindings entirely.
     (lib.cmakeBool "BUILD_PYTHON" false)
     (lib.cmakeBool "USE_SYSTEM_OPENSTA" false)
-    (lib.cmakeFeature "OPENROAD_VERSION" "v0.1.0-alpha")
+    (lib.cmakeFeature "OPENROAD_VERSION" "v0.2.0-alpha.1")
     (lib.cmakeBool "CMAKE_RULE_MESSAGES" false)
     (lib.cmakeFeature "TCL_HEADER" "${tcl}/include/tcl.h")
     (lib.cmakeFeature "TCL_LIBRARY" "${tcl}/lib/libtcl${stdenv.hostPlatform.extensions.sharedLibrary}")

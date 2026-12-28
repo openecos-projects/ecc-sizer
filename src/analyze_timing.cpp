@@ -180,7 +180,7 @@ void designTiming::getFFDelay(double &rdelay, double &fdelay,
     //_tclExpression = (char *)_tclInputString.c_str();
     double begin = cpuTime();
     printf("Error : don't have getFFDelay !\n");
-    exit(0);
+    exit(1);
     _sizer->_ckt->_ord_design->evalTclString(_tclInputString);
 
     string _tclAnswer(Tcl_GetStringResult(sta::Sta::sta()->tclInterp()));
@@ -591,7 +591,7 @@ double designTiming::getTNSHold(string _clkName) {
     }
     else {
         printf("error: no getTNSHold !");
-        exit(0);
+        exit(1);
     }
     //_tclExpression = (char *)_tclInputString.c_str();
     double begin = cpuTime();
@@ -614,7 +614,7 @@ bool designTiming::sizeCell(string cellInstance, string cellMaster) {
     else if(program == OS) {
         _tclInputString = "OSSizeCell " + cellInstance + " " + cellMaster;
         printf("Error: don't have OSSizeCell !\n");
-        exit(0);
+        exit(1);
     }
     //_tclExpression = (char *)_tclInputString.c_str();
     double begin = cpuTime();
@@ -641,7 +641,7 @@ bool designTiming::writeECOChange(string filename) {
     }
     else {
         printf("error: no writeECOChange !");
-        exit(0);
+        exit(1);
     }
 
     // cout << _tclInputString << endl;
@@ -666,7 +666,7 @@ double designTiming::getCellSlack(string CellName) {
         }
         else {
             printf("error: no getCellSlack !");
-            exit(0);
+            exit(1);
         }
         //_tclExpression = (char *)_tclInputString.c_str();
         double begin = cpuTime();
@@ -727,7 +727,7 @@ bool designTiming::checkSize(string filename) {
     else if(program == OS) {
         _tclInputString = "OSGetCurSize " + filename;
         printf("Error: don't have OSGetCurSize !\n");
-        exit(0);
+        exit(1);
     }
     //_tclExpression = (char *)_tclInputString.c_str();
     double begin = cpuTime();
@@ -816,7 +816,7 @@ void designTiming::getPinMinSlack(double &riseSlack, double &fallSlack,
     }
     else {
         printf("error: no getPinMinSlack !");
-        exit(0);
+        exit(1);
     }
     // cout << _tclInputString << endl;
     //_tclExpression = (char *)_tclInputString.c_str();
@@ -887,7 +887,7 @@ bool designTiming::writePinSlack(string infile, string outfile) {
     else if(program == OS) {
         _tclInputString = "OSWritePinSlack " + infile + " " + outfile;
         printf("Error: don't have OSWritePinSlack !\n");
-        exit(0);
+        exit(1);
     }
     // cout << _tclInputString << endl;
     //_tclExpression = (char *)_tclInputString.c_str();
@@ -1247,7 +1247,7 @@ bool designTiming::writePinCeff(string infile, string outfile) {
     }
     else {
         printf("error: no writePinCeff !");
-        exit(0);
+        exit(1);
     }
     //_tclExpression = (char *)_tclInputString.c_str();
     double begin = cpuTime();

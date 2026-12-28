@@ -647,7 +647,11 @@ struct LibCellInfo {
     bool isMemory : 1;      // Liberty is_memory or memory() group
     bool isPad : 1;         // Liberty is_pad or pad_cell
     bool isInterfaceTiming : 1;  // Liberty interface_timing
-    bool hasCoreMaster : 1;      // Physical LEF master exists and is CLASS CORE
+    bool hasCoreMaster : 1;      // LEF master is in the CORE class family
+    bool isDontUseLib : 1;
+    bool isPhysicalOrTie : 1;
+    bool hasTimingArcs : 1;
+    bool isSpecialPowerCell : 1;
     double le_fall;
     double le_rise;
     double Ron;
@@ -663,20 +667,24 @@ struct LibCellInfo {
 
     LibCellInfo()
         : c_vtype(s),
+          c_size(0),
+          cap_size(0),
           leakagePower(0.0),
           area(0.0),
           width(0.0),
           isSequential(false),
-          c_size(0),
-          cap_size(0),
-          hasQN(false),
           dontTouch(false),
           dontUse(false),
+          hasQN(false),
           isMacro(false),
           isMemory(false),
           isPad(false),
           isInterfaceTiming(false),
           hasCoreMaster(true),
+          isDontUseLib(false),
+          isPhysicalOrTie(false),
+          hasTimingArcs(true),
+          isSpecialPowerCell(false),
           le_fall(0.0),
           le_rise(0.0),
           Ron(0.0),
@@ -686,36 +694,46 @@ struct LibCellInfo {
 
     LibCellInfo(const LibCellInfo& orig)
         : name(orig.name),
+          libname(orig.libname),
           footprint(orig.footprint),
           c_vtype(orig.c_vtype),
-          leakagePower(orig.leakagePower),
-          area(orig.area),
-          max_tran(orig.max_tran),
-          partial_order(orig.partial_order),
-          width(orig.width),
           c_size(orig.c_size),
           cap_size(orig.cap_size),
-          hasQN(orig.hasQN),
+          leakagePower(orig.leakagePower),
+          area(orig.area),
+          width(orig.width),
           isSequential(orig.isSequential),
           dontTouch(orig.dontTouch),
           dontUse(orig.dontUse),
+          hasQN(orig.hasQN),
           isMacro(orig.isMacro),
           isMemory(orig.isMemory),
           isPad(orig.isPad),
           isInterfaceTiming(orig.isInterfaceTiming),
           hasCoreMaster(orig.hasCoreMaster),
+          isDontUseLib(orig.isDontUseLib),
+          isPhysicalOrTie(orig.isPhysicalOrTie),
+          hasTimingArcs(orig.hasTimingArcs),
+          isSpecialPowerCell(orig.isSpecialPowerCell),
           le_fall(orig.le_fall),
           le_rise(orig.le_rise),
           Ron(orig.Ron),
+          max_tran(orig.max_tran),
+          partial_order(orig.partial_order),
           output(orig.output),
           lib_pin2id_map(orig.lib_pin2id_map),
           pins(orig.pins),
           timingArcs(orig.timingArcs),
-          powerTables(orig.powerTables),
-          libname(orig.libname) {
+          powerTables(orig.powerTables) {
     }
 
     LibCellInfo& operator=(const LibCellInfo&) = default;
+
+    bool isVtCandidate() const {
+        return !isMacro && !isMemory && !isPad && !isInterfaceTiming &&
+               !isDontUseLib && !isPhysicalOrTie && !isSpecialPowerCell &&
+               hasCoreMaster && hasTimingArcs;
+    }
 };
 
 // Table template information

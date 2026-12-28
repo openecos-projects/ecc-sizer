@@ -1,4 +1,11 @@
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <ctime>
 #include "replay_capture.h"
+#include "ecos_diag/CrashSignalHandler.hpp"
+#include "ecos_diag/OutputValidation.hpp"
+#include "ecos_diag/ToolResultWriter.hpp"
 ///////////////////////////////////////////////////////////////////////////////
 // Authors: Hyein Lee and Jiajia Li
 //          (Ph.D. advisor: Andrew B. Kahng)
@@ -755,15 +762,19 @@ LibCellInfo *Sizer::getLibCellInfo(CELL &cell, unsigned corner) {
     if(isff(cell) && cell.clock_pin == UINT_MAX) {
         return nullptr;
     }
-    assert(main_lib_cell_tables.size());
+    if(main_lib_cell_tables.empty()) {
+        throw std::runtime_error("Sizer::getLibCellInfo: main_lib_cell_tables is empty");
+    }
     return getLibCellInfo(cell.main_lib_cell_id, cell.c_size,
                           static_cast< cell_vtypes >(cell.c_vtype), corner);
 }
 
 LibCellInfo *Sizer::getLibCellInfo(string type, unsigned corner) {
+    if(type.empty()) {
+        throw std::invalid_argument("Sizer::getLibCellInfo: cell type name must not be empty");
+    }
     unordered_map< string, LibCellInfo >::iterator temp_iter =
         libs[corner].find(type);
-    assert(type != "");
     if(temp_iter != libs[corner].end()) {
         return &(temp_iter->second);
     }
@@ -1413,7 +1424,7 @@ designTiming *Sizer::LaunchPTimer(unsigned thread_id, unsigned view) {
     }
     else {
         printf("Error: OpenSTA is not enabled\n");
-        exit(0);
+        exit(1);
     }
 #if 0
     else if(!useETS) {
@@ -1459,7 +1470,7 @@ designTiming *Sizer::LaunchPTimer(unsigned thread_id, unsigned view) {
     ofstream fout(clientTcl.c_str());
     if(!fout) {
         printf("Error: Open file failed");
-        exit(0);
+        exit(1);
     }
     fout << "proc GetData {} {" << endl;
     fout << "  global chan" << endl;
@@ -1659,7 +1670,9 @@ void Sizer::UpdatePTSizes(vector< CELL > &cells, unsigned option) {
                 if(!PT_FULL_UPDATE && !cells[i].isChanged)
                     continue;
                 auto inst = block->findInst(cells[i].name.c_str());
-                assert(inst);
+                if(!inst) {
+                    throw std::runtime_error("Sizer: instance not found in OpenDB: " + cells[i].name);
+                }
                 auto new_master = db->findMaster(cells[i].type.c_str());
                 if(new_master) {
                     inst->swapMaster(new_master);
@@ -1848,7 +1861,9 @@ void Sizer::UpdatePTSizes(unsigned option, int &count) {
                 if(!PT_FULL_UPDATE && !cells[i].isChanged)
                     continue;
                 auto inst = block->findInst(cells[i].name.c_str());
-                assert(inst);
+                if(!inst) {
+                    throw std::runtime_error("Sizer: instance not found in OpenDB: " + cells[i].name);
+                }
                 auto new_master = db->findMaster(cells[i].type.c_str());
                 if(new_master == NULL) {
                     string type = inst->getMaster()->getName();
@@ -2567,7 +2582,7 @@ void Sizer::exePTServer(string &serverName, int &port, unsigned view) {
         flag = false;
         if(port > 9999) {
             cout << "Error: cannot open PT socket" << endl;
-            exit(0);
+            exit(1);
         }
         std::ostringstream ostr;
         ostr.str("");
@@ -2633,7 +2648,7 @@ void Sizer::exeETSServer(string &serverName, int &port, unsigned view) {
         flag = false;
         if(port > 9999) {
             cout << "Error: cannot open ETS socket" << endl;
-            exit(0);
+            exit(1);
         }
         exeETSServerOne(port, view);
         bool flag2 = true;
@@ -2703,7 +2718,7 @@ void Sizer::exeOSServer(string &serverName, int &port, unsigned view) {
         flag = false;
         if(port > 9999) {
             cout << "Error: cannot open OpenSTA socket" << endl;
-            exit(0);
+            exit(1);
         }
         std::ostringstream ostr;
         ostr.str("");
@@ -6678,7 +6693,9 @@ void Sizer::Post_PowerOpt(int thread_id) {
         pins[i] = new PIN[numpins];
         for(unsigned j = 0; j < numpins; j++) {
             pins[i][j] = g_pins[i][j];
-            assert(pins[i][j].cap < 1e31);
+            if (!(pins[i][j].cap < 1e31)) {
+                throw std::runtime_error("Invalid pin capacitance >= 1e31 detected in sizer");
+            }
         }
     }
 
@@ -9366,7 +9383,7 @@ void Sizer::readMMMCFile(string envFileStr) {
     file.open(envFileStr.c_str());
     if(!file) {
         cout << "Cannot open file:" << envFileStr << endl;
-        exit(0);
+        exit(1);
     }
 
     vector< string > mmmcLibs;
@@ -9477,7 +9494,7 @@ void Sizer::readEnvFile(string envFileStr) {
     file.open(envFileStr.c_str());
     if(!file) {
         cout << "Cannot open file:" << envFileStr << endl;
-        exit(0);
+        exit(1);
     }
 
     // default environments
@@ -9570,7 +9587,7 @@ void Sizer::readCmdFile(string cmdFileStr) {
     file.open(cmdFileStr.c_str());
     if(!file) {
         cout << "Cannot open file :" << cmdFileStr << endl;
-        exit(0);
+        exit(1);
     }
 
     string line, temp;
@@ -10256,7 +10273,7 @@ void Sizer::readCmdFile(string cmdFileStr) {
     if(benchname == "") {
         cout << "Error: design name (-top design) should be specified!!"
              << endl;
-        exit(0);
+        exit(1);
     }
     if(defFile == "")
         defFile = benchname + ".def";
@@ -10278,7 +10295,7 @@ void Sizer::readCmdFile(string cmdFileStr) {
         file.open(dontTouchFile.c_str());
         if(!file) {
             cout << "Cannot open file :" << dontTouchFile << endl;
-            exit(0);
+            exit(1);
         }
         while(std::getline(file, line)) {
             if(line != "")
@@ -10291,7 +10308,7 @@ void Sizer::readCmdFile(string cmdFileStr) {
         file.open(dontUseFile.c_str());
         if(!file) {
             cout << "Cannot open file :" << dontUseFile << endl;
-            exit(0);
+            exit(1);
         }
         while(std::getline(file, line)) {
             if(line != "")
@@ -10304,7 +10321,7 @@ void Sizer::readCmdFile(string cmdFileStr) {
         file.open(dontTouchCellFile.c_str());
         if(!file) {
             cout << "Cannot open file :" << dontTouchCellFile << endl;
-            exit(0);
+            exit(1);
         }
         while(std::getline(file, line)) {
             if(line != "")
@@ -10735,7 +10752,137 @@ void Sizer::Profile() {
          << timer_time / 60 << " min.)" << endl;
 }
 
+namespace {
+std::string escapeTclWord(const std::string& raw) {
+    std::string out = "{";
+    for (char c : raw) {
+        if (c == '{' || c == '}' || c == '\\') {
+            out.push_back('\\');
+        }
+        out.push_back(c);
+    }
+    out.push_back('}');
+    return out;
+}
+
+struct timespec g_invocation_start_ts {0, 0};
+
+bool verifyWrittenOutputFile(const std::string& path, const char* label, std::string& sha256_out) {
+    return ecos::diag::verifyWrittenOutputFile(path, label, g_invocation_start_ts, sha256_out);
+}
+
+std::string toSafeRelArtifactPath(const std::string& raw) {
+    if (raw.empty()) return "";
+    if (ecos::diag::ToolResultWriter::IsSafeRelPath(raw)) {
+        return raw;
+    }
+    const auto slash = raw.find_last_of('/');
+    const std::string base = (slash == std::string::npos) ? raw : raw.substr(slash + 1);
+    return ecos::diag::ToolResultWriter::IsSafeRelPath(base) ? base : "";
+}
+
+bool publishSizerToolResult(const std::string& status,
+                            const std::string& rule_id = "",
+                            const std::string& summary = "",
+                            const std::string& def_path = "",
+                            const std::string& verilog_path = "",
+                            const std::string& def_sha256 = "",
+                            const std::string& verilog_sha256 = "") {
+    const char* dir_fd_env = std::getenv("ECOS_TOOL_RESULT_DIR_FD");
+    const char* out_env = std::getenv("ECOS_TOOL_RESULT_PATH");
+    const char* att_env = std::getenv("ECOS_ATTEMPT_ID");
+    // P0-21 / R6-10 / F10: Skip ONLY when ALL THREE env vars are literally unset (nullptr).
+    // Even if ECOS_TOOL_RESULT_DIR_FD is valid, an empty ECOS_ATTEMPT_ID="" MUST fail closed!
+    if (dir_fd_env == nullptr && out_env == nullptr && att_env == nullptr) {
+        return true;
+    }
+    if (att_env != nullptr && att_env[0] == '\0') {
+        cerr << "Error: ECOS_ATTEMPT_ID is set but empty" << endl;
+        return false;
+    }
+    const char* inv_env = std::getenv("ECOS_INVOCATION_ID");
+    const char* pass_env = std::getenv("ECOS_PASS_ID");
+    ecos::diag::ToolResultPayload payload;
+    payload.attempt_id = (att_env && att_env[0] != '\0') ? att_env : "att_local";
+    payload.invocation_id = (inv_env && inv_env[0] != '\0') ? inv_env : "inv_01";
+    if (pass_env && pass_env[0] != '\0') {
+        payload.pass_id = pass_env;
+    }
+    payload.tool_id = "sizer";
+    payload.tool_version = "0.2.0-alpha.1";
+    payload.backend = "cpu";
+    payload.status = status;
+    if (!rule_id.empty()) {
+        ecos::diag::Observation obs;
+        obs.rule_id = rule_id;
+        obs.rule_version = 1;
+        obs.severity = (status == "ok") ? "info" : "error";
+        obs.summary = summary.empty() ? rule_id : summary.substr(0, 512);
+        payload.observations.push_back(std::move(obs));
+    }
+    const std::string rel_def = toSafeRelArtifactPath(def_path);
+    if (!rel_def.empty()) {
+        payload.artifacts.push_back({"def", rel_def, def_sha256});
+    }
+    const std::string rel_v = toSafeRelArtifactPath(verilog_path);
+    if (!rel_v.empty()) {
+        payload.artifacts.push_back({"verilog", rel_v, verilog_sha256});
+    }
+    std::string write_err;
+    if (!ecos::diag::ToolResultWriter::PublishFromEnv(payload, write_err)) {
+        cerr << "Error: failed to publish tool-result.v1.json: " << write_err << endl;
+        return false;
+    }
+    return true;
+}
+
+int publishVerifiedSizerOutputs(const std::string& mode, const std::string& def_path,
+                                const std::string& verilog_path) {
+    std::string def_sha, verilog_sha;
+    if (!verifyWrittenOutputFile(def_path, "DEF", def_sha)) {
+        publishSizerToolResult("failed", "sizer.def_write_failed", mode + " failed DEF verification");
+        return 1;
+    }
+    if (!verifyWrittenOutputFile(verilog_path, "Verilog", verilog_sha)) {
+        publishSizerToolResult("failed", "sizer.verilog_write_failed", mode + " failed Verilog verification");
+        return 1;
+    }
+    return publishSizerToolResult("ok", "", "", def_path, verilog_path, def_sha, verilog_sha) ? 0 : 1;
+}
+}  // namespace
+
 int main(int argc, char **argv) {
+    ::clock_gettime(CLOCK_REALTIME, &g_invocation_start_ts);
+    const char* crash_pipe_fd_env = std::getenv("ECOS_CRASH_PIPE_FD");
+    const char* crash_fifo_env = std::getenv("ECOS_CRASH_RAW_PATH");
+    bool crash_guard_ok = false;
+    if (crash_pipe_fd_env != nullptr && crash_pipe_fd_env[0] != '\0') {
+        char* endptr = nullptr;
+        const long parsed_fd = std::strtol(crash_pipe_fd_env, &endptr, 10);
+        if (endptr == crash_pipe_fd_env || *endptr != '\0' || parsed_fd < 0 || parsed_fd > 65535) {
+            cerr << "Error: invalid ECOS_CRASH_PIPE_FD value" << endl;
+            return 2;
+        }
+        crash_guard_ok = ecos::diag::CrashSignalGuard::InstallWithPipeFd(static_cast<int>(parsed_fd), true);
+        if (!crash_guard_ok) {
+            cerr << "Error: failed to install CrashSignalGuard on ECOS_CRASH_PIPE_FD" << endl;
+            return 2;
+        }
+    } else if (crash_fifo_env != nullptr && crash_fifo_env[0] != '\0') {
+        crash_guard_ok = ecos::diag::CrashSignalGuard::InstallProcessHandlers(crash_fifo_env, true);
+        if (!crash_guard_ok) {
+            cerr << "Error: failed to install CrashSignalGuard on ECOS_CRASH_RAW_PATH" << endl;
+            return 2;
+        }
+    } else {
+        crash_guard_ok = ecos::diag::CrashSignalGuard::InstallWithPipeFd(-1, true);
+        if (!crash_guard_ok) {
+            cerr << "Error: failed to install default CrashSignalGuard (RLIMIT_CORE=0 / altstack)" << endl;
+            return 2;
+        }
+    }
+    ecos::diag::CrashSignalGuard::SetStageId(1);
+    try {
     ecc::replay::initialize();
     int agc = 0;
     char **arv = nullptr;
@@ -10748,15 +10895,23 @@ int main(int argc, char **argv) {
 
     if(argc < 3) {
         cout << "Usage : sizer -env <env_file> -f <cmd_file>" << endl;
-        exit(1);
+        return 2;
     }
 
     for(int i = 1; i < argc; i++) {
         string input_option = string(argv[i]);
         if(input_option == "-env") {
+            if(i + 1 >= argc || string(argv[i + 1]).empty()) {
+                cerr << "Error: -env requires a non-empty argument" << endl;
+                return 2;
+            }
             ENV_FI = string(argv[++i]);
         }
         else if(input_option == "-f") {
+            if(i + 1 >= argc || string(argv[i + 1]).empty()) {
+                cerr << "Error: -f requires a non-empty argument" << endl;
+                return 2;
+            }
             CMD_FI = string(argv[++i]);
         }
         else if(input_option == "-profile") {
@@ -10770,14 +10925,19 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        else if(input_option == "-h") {
+        else if(input_option == "-h" || input_option == "--help") {
             cout << "Usage : sizer -env <env_file> -f <cmd_file>" << endl;
-            exit(1);
+            return 0;
         }
         else {
-            cout << "Invalid option " << input_option << endl;
-            exit(1);
+            cerr << "Invalid option: " << input_option << endl;
+            return 2;
         }
+    }
+
+    if(ENV_FI.empty() || CMD_FI.empty()) {
+        cerr << "Error: both -env <env_file> and -f <cmd_file> are required" << endl;
+        return 2;
     }
 
     if(VERBOSE != 0)
@@ -10913,17 +11073,17 @@ int main(int argc, char **argv) {
 
     if(_sizer.preplaceMode) {
         _sizer.runPreplace();
-        return 0;
+        return publishVerifiedSizerOutputs("Preplace", _sizer.resultDefFile, _sizer.resultVerilogFile);
     }
 
     if(_sizer.holdOnlyMode) {
         _sizer.runHoldOnly();
-        return 0;
+        return publishVerifiedSizerOutputs("Hold-only", _sizer.resultDefFile, _sizer.resultVerilogFile);
     }
 
     if(_sizer.legalizeOnlyMode) {
         _sizer.runLegalizeOnly();
-        return 0;
+        return publishVerifiedSizerOutputs("Legalize-only", _sizer.resultDefFile, _sizer.resultVerilogFile);
     }
 
     if(GTR_IN) {
@@ -11076,12 +11236,33 @@ int main(int argc, char **argv) {
     if(_sizer.resultVerilogFile == "") {
         _sizer.resultVerilogFile = _sizer.benchname + ".size.v";
     }
+    std::string def_sha, v_sha;
     _sizer._ckt->_ord_design->writeDef(_sizer.resultDefFile);
+    if(!verifyWrittenOutputFile(_sizer.resultDefFile, "DEF", def_sha)) {
+        publishSizerToolResult("failed", "sizer.def_write_failed", "Failed to verify written DEF file");
+        return 1;
+    }
     _sizer._ckt->_ord_design->evalTclString("write_verilog " +
-                                            _sizer.resultVerilogFile);
+                                            escapeTclWord(_sizer.resultVerilogFile));
+    if(!verifyWrittenOutputFile(_sizer.resultVerilogFile, "Verilog", v_sha)) {
+        publishSizerToolResult("failed", "sizer.verilog_write_failed", "Failed to verify written Verilog file");
+        return 1;
+    }
     // Tcl_Main(1, argv, ord::tclAppInit);
     if(NO_LOG)
         _sizer.CleanIntFiles();
 
+    if (!publishSizerToolResult("ok", "", "", _sizer.resultDefFile, _sizer.resultVerilogFile, def_sha, v_sha)) {
+        return 1;
+    }
     return 0;
+    } catch (const std::exception& exc) {
+        cerr << "Fatal exception in ecc-sizer: " << exc.what() << endl;
+        publishSizerToolResult("failed", "sizer.unhandled_cpp_exception", exc.what());
+        return 1;
+    } catch (...) {
+        cerr << "Fatal unknown exception in ecc-sizer" << endl;
+        publishSizerToolResult("failed", "sizer.unhandled_cpp_exception", "Unknown C++ exception");
+        return 1;
+    }
 }

@@ -53,9 +53,7 @@ struct FamilyCell {
 };
 
 // One loaded Liberty cell, as threshold-voltage library derivation sees it.
-// Non-standard cells (SRAM memories, hard macros, IO pads, interface-timing
-// models, or cells without a CORE physical master) ship in dedicated libraries
-// rather than threshold-voltage flavours and must not introduce VT groups.
+// Only usable standard logic cells contribute to the VT axis.
 struct VtLibraryCell {
     std::string libname;
     double leakage = 0.0;
@@ -64,10 +62,15 @@ struct VtLibraryCell {
     bool is_pad = false;
     bool is_interface_timing = false;
     bool has_core_master = true;
+    bool is_dont_use = false;
+    bool is_physical_or_tie = false;
+    bool has_timing_arcs = true;
+    bool is_special_power_cell = false;
 
     bool is_vt_candidate() const {
         return !is_macro && !is_memory && !is_pad && !is_interface_timing &&
-               has_core_master;
+               !is_dont_use && !is_physical_or_tie && !is_special_power_cell &&
+               has_core_master && has_timing_arcs;
     }
 };
 

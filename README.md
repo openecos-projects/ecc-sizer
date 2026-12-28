@@ -254,7 +254,6 @@ remain explicit inputs. Deriving the groups does not certify timing or physical
 signoff for a process; the integration qualification for this revision uses
 ICS55 v2.
 
-One assumption is worth stating: a library is taken to hold one threshold
-flavour. That is how ICS55 v1 and v2 ship, and it matches how iSTA derives its
-own VT axis, so the two tools agree by construction. A library mixing
-thresholds would collapse into a single group.
+ICS55 v2 ships separate HVT, SVT and LVT libraries. Both Sizer and iSTA assume
+one threshold per library. A library mixing thresholds would collapse into a
+single group.
