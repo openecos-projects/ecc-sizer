@@ -10809,7 +10809,7 @@ bool publishSizerToolResult(const std::string& status,
         payload.pass_id = pass_env;
     }
     payload.tool_id = "sizer";
-    payload.tool_version = "0.1.0-alpha";
+    payload.tool_version = "0.2.0-alpha.1";
     payload.backend = "cpu";
     payload.status = status;
     if (!rule_id.empty()) {
